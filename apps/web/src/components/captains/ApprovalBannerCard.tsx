@@ -1,0 +1,951 @@
+import {
+  ArrowUpRightIcon,
+  BanIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  CircleCheckIcon,
+  CircleXIcon,
+  ClockIcon,
+  HourglassIcon,
+  LoaderCircleIcon,
+  RotateCwIcon,
+  ServerIcon,
+  ShieldAlertIcon,
+  TerminalIcon,
+  TriangleAlertIcon,
+  XIcon,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import { cn } from "~/lib/utils";
+import {
+  decideV3Approval,
+  listPendingApprovals,
+  subscribeApprovalCards,
+  type V3ApprovalCard,
+} from "./v3Client";
+
+/** 风险等级（与 V3ApprovalCard.presentation.riskLevel 对齐）。 */
+export type ApprovalRiskLevel = "low" | "medium" | "high";
+
+const RISK_RANK: Record<ApprovalRiskLevel, number> = { high: 3, medium: 2, low: 1 };
+
+const RISK_META: Record<ApprovalRiskLevel, { label: string; className: string }> = {
+  low: {
+    label: "低风险",
+    className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  },
+  medium: {
+    label: "中风险",
+    className: "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  },
+  high: {
+    label: "高风险",
+    className: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
+  },
+};
+
+const STATUS_META: Record<V3ApprovalCard["status"], { label: string; className: string }> = {
+  pending: {
+    label: "待确认",
+    className: "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  },
+  allowed: {
+    label: "已批准",
+    className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  },
+  denied: {
+    label: "已拒绝",
+    className: "border-red-500/35 bg-red-500/10 text-red-700 dark:text-red-300",
+  },
+  expired: {
+    label: "已过期",
+    className: "border-border bg-muted text-muted-foreground",
+  },
+  cancelled: {
+    label: "已取消",
+    className: "border-border bg-muted text-muted-foreground",
+  },
+};
+
+type DecisionTone = "primary" | "secondary" | "danger";
+
+interface DecisionSpec {
+  decision: string;
+  label: string;
+  tone: DecisionTone;
+}
+
+const KNOWN_DECISIONS: readonly DecisionSpec[] = [
+  { decision: "allow-once", label: "批准一次", tone: "primary" },
+  { decision: "allow-always", label: "始终允许", tone: "secondary" },
+  { decision: "deny", label: "拒绝", tone: "danger" },
+];
+
+const DECISION_TONE_CLASS: Record<DecisionTone, string> = {
+  primary: "border border-transparent bg-primary text-primary-foreground hover:bg-primary/90",
+  secondary: "border border-border bg-background text-foreground hover:bg-accent",
+  danger: "border border-destructive/40 bg-background text-destructive hover:bg-destructive/10",
+};
+
+/** 操作员 UI 审批身份（后端会拒绝 env-worker 角色）。 */
+const OPERATOR_UI_ROLE = "operator-ui";
+
+const TICK_INTERVAL_MS = 1000;
+/** 本地到期后保留「已过期」禁点态的宽限时长，随后从队列移除。 */
+const LOCAL_EXPIRY_GRACE_MS = 6000;
+/** 剩余时间进入该阈值后倒计时切换为醒目色。 */
+const URGENT_TTL_THRESHOLD_MS = 60_000;
+
+// ============================================================================
+// Pure helpers（导出便于单测）
+// ============================================================================
+
+/**
+ * 返回卡片在当前时刻的有效状态：`pending` 且已超过 `expiresAtMs` 时视为 `expired`，
+ * 从而在无需等待后端推送的情况下即时切换为「已过期」禁点态。
+ */
+export function getEffectiveApprovalStatus(
+  card: V3ApprovalCard,
+  nowMs: number = Date.now(),
+): V3ApprovalCard["status"] {
+  if (!card || card.status !== "pending") return card?.status ?? "pending";
+  if (Number.isFinite(card.expiresAtMs) && Number.isFinite(nowMs) && nowMs >= card.expiresAtMs) {
+    return "expired";
+  }
+  return "pending";
+}
+
+/**
+ * 将到期时间格式化为人类可读的剩余倒计时。
+ * 已过期返回「已过期」；不足 1 分钟按秒向上取整；更大单位依次为「分 / 小时 / 天」。
+ */
+export function formatRemainingTtl(expiresAtMs: number, nowMs: number = Date.now()): string {
+  if (!Number.isFinite(expiresAtMs)) return "—";
+  const reference = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const remainingMs = expiresAtMs - reference;
+  if (remainingMs <= 0) return "已过期";
+
+  const totalSeconds = Math.ceil(remainingMs / 1000);
+  if (totalSeconds < 60) return `${totalSeconds} 秒`;
+
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (totalMinutes < 60) {
+    return seconds === 0 ? `${totalMinutes} 分钟` : `${totalMinutes} 分 ${seconds} 秒`;
+  }
+
+  const totalHours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (totalHours < 24) {
+    return minutes === 0 ? `${totalHours} 小时` : `${totalHours} 小时 ${minutes} 分`;
+  }
+
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return hours === 0 ? `${days} 天` : `${days} 天 ${hours} 小时`;
+}
+
+function normalizeRiskLevel(value: unknown): ApprovalRiskLevel | null {
+  return value === "low" || value === "medium" || value === "high" ? value : null;
+}
+
+function compareApprovalIds(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+/**
+ * 审批队列排序：待处理（pending）优先；同组内按到期时间升序（最紧急在前），
+ * 再按风险等级降序（高 → 中 → 低），最后按 approvalId 字典序稳定排序。
+ * 不修改入参。
+ */
+export function sortApprovalCards(cards: readonly V3ApprovalCard[]): V3ApprovalCard[] {
+  return [...cards].sort((a, b) => {
+    const pendingDelta =
+      (a.status === "pending" ? 0 : 1) - (b.status === "pending" ? 0 : 1);
+    if (pendingDelta !== 0) return pendingDelta;
+
+    const expiryA = Number.isFinite(a.expiresAtMs) ? a.expiresAtMs : Number.POSITIVE_INFINITY;
+    const expiryB = Number.isFinite(b.expiresAtMs) ? b.expiresAtMs : Number.POSITIVE_INFINITY;
+    if (expiryA !== expiryB) return expiryA - expiryB;
+
+    const riskDelta =
+      RISK_RANK[normalizeRiskLevel(b.presentation?.riskLevel) ?? "low"] -
+      RISK_RANK[normalizeRiskLevel(a.presentation?.riskLevel) ?? "low"];
+    if (riskDelta !== 0) return riskDelta;
+
+    return compareApprovalIds(a.approvalId ?? "", b.approvalId ?? "");
+  });
+}
+
+function shouldAcceptIncoming(existing: V3ApprovalCard, incoming: V3ApprovalCard): boolean {
+  if (existing === incoming) return false;
+  const epochDelta = (incoming.runtimeEpoch ?? 0) - (existing.runtimeEpoch ?? 0);
+  if (epochDelta !== 0) return epochDelta > 0;
+  const revisionDelta = (incoming.revision ?? 0) - (existing.revision ?? 0);
+  if (revisionDelta !== 0) return revisionDelta > 0;
+  // 同一 revision 下，绝不允许迟到的 pending 回声把已终态卡片「复活」。
+  return !(existing.status !== "pending" && incoming.status === "pending");
+}
+
+/**
+ * 按 approvalId 合并审批卡片，并按 (runtimeEpoch, revision) 拒绝过期事件，
+ * 保证多端并发批准/拒绝时最终收敛到更高 revision 的权威状态。
+ * 无变化时返回原数组引用（便于 React 状态跳过重渲染）。
+ */
+export function mergeApprovalCards(
+  current: readonly V3ApprovalCard[],
+  incoming: readonly V3ApprovalCard[],
+): V3ApprovalCard[] {
+  if (!incoming || incoming.length === 0) return current as V3ApprovalCard[];
+  const byId = new Map<string, V3ApprovalCard>();
+  for (const card of current ?? []) {
+    if (card && typeof card.approvalId === "string" && card.approvalId) {
+      byId.set(card.approvalId, card);
+    }
+  }
+  let changed = false;
+  for (const card of incoming) {
+    if (!card || typeof card.approvalId !== "string" || !card.approvalId) continue;
+    const existing = byId.get(card.approvalId);
+    if (!existing || shouldAcceptIncoming(existing, card)) {
+      byId.set(card.approvalId, card);
+      changed = true;
+    }
+  }
+  return changed ? [...byId.values()] : (current as V3ApprovalCard[]);
+}
+
+function pruneStaleCards(cards: readonly V3ApprovalCard[], nowMs: number): V3ApprovalCard[] {
+  let changed = false;
+  const next = cards.filter((card) => {
+    const stale =
+      card.status === "pending" &&
+      Number.isFinite(card.expiresAtMs) &&
+      nowMs >= card.expiresAtMs + LOCAL_EXPIRY_GRACE_MS;
+    if (stale) changed = true;
+    return !stale;
+  });
+  return changed ? next : (cards as V3ApprovalCard[]);
+}
+
+function resolveDecisionSpecs(allowedDecisions: readonly string[] | undefined): DecisionSpec[] {
+  const allowed = new Set<string>();
+  for (const decision of allowedDecisions ?? []) {
+    if (typeof decision === "string" && decision.trim() !== "") allowed.add(decision);
+  }
+  const specs: DecisionSpec[] = [];
+  for (const spec of KNOWN_DECISIONS) {
+    if (allowed.has(spec.decision)) {
+      specs.push(spec);
+      allowed.delete(spec.decision);
+    }
+  }
+  // 未知但后端允许的决策按原顺序兜底展示，避免静默丢操作。
+  for (const extra of allowed) {
+    specs.push({ decision: extra, label: extra.trim(), tone: "secondary" });
+  }
+  return specs;
+}
+
+function isApprovalCardLike(value: unknown): value is V3ApprovalCard {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.approvalId === "string" && typeof record.status === "string";
+}
+
+function extractApprovalCards(payload: unknown): V3ApprovalCard[] {
+  if (Array.isArray(payload)) return payload.filter(isApprovalCardLike);
+  if (isApprovalCardLike(payload)) return [payload];
+  if (payload && typeof payload === "object") {
+    const record = payload as Record<string, unknown>;
+    if (isApprovalCardLike(record.approval)) return [record.approval];
+    if (isApprovalCardLike(record.card)) return [record.card];
+  }
+  return [];
+}
+
+function optimisticTerminalCard(card: V3ApprovalCard, decision: string): V3ApprovalCard {
+  const status: V3ApprovalCard["status"] = decision === "deny" ? "denied" : "allowed";
+  return {
+    ...card,
+    status,
+    decision,
+    resolvedAtMs: Date.now(),
+  };
+}
+
+interface DecisionResolution {
+  card: V3ApprovalCard | null;
+  error: string | null;
+}
+
+function resolveDecisionResult(
+  result: unknown,
+  previous: V3ApprovalCard,
+  decision: string,
+): DecisionResolution {
+  const returned = extractApprovalCards(result)[0] ?? null;
+  if (returned) {
+    if (returned.status === "pending") {
+      // 服务端没有推进状态（冲突/绑定不匹配），保留卡片并提示重试。
+      return { card: returned, error: "审批尚未生效，请确认后重试" };
+    }
+    return { card: returned, error: null };
+  }
+  if (result && typeof result === "object" && (result as Record<string, unknown>).ok === false) {
+    return { card: null, error: "审批未生效，请重试" };
+  }
+  // 成功但未回传卡片：先本地落终态防重复点击，订阅事件随后校准为权威状态。
+  return { card: optimisticTerminalCard(previous, decision), error: null };
+}
+
+function describeDecisionError(error: unknown): string {
+  let raw = "";
+  let status: number | null = null;
+  let code = "";
+  if (error && typeof error === "object") {
+    const record = error as { message?: unknown; status?: unknown; code?: unknown };
+    if (typeof record.message === "string") raw = record.message;
+    if (typeof record.status === "number") status = record.status;
+    if (typeof record.code === "string") code = record.code;
+  } else if (typeof error === "string") {
+    raw = error;
+  }
+  const message = raw.trim();
+  const haystack = `${code} ${message}`.toLowerCase();
+  if (status === 403 || haystack.includes("forbidden") || haystack.includes("无权")) {
+    return "当前身份无权审批";
+  }
+  if (haystack.includes("expired") || haystack.includes("过期")) return "审批已过期";
+  if (haystack.includes("404") || haystack.includes("not found")) return "审批不存在或已失效";
+  if (
+    haystack.includes("already") ||
+    haystack.includes("conflict") ||
+    haystack.includes("binding") ||
+    haystack.includes("已处理")
+  ) {
+    return "审批状态已变化，请确认后重试";
+  }
+  if (message) return message.length > 96 ? `${message.slice(0, 96)}…` : message;
+  return "操作失败，请重试";
+}
+
+function formatDetailValue(value: unknown): string {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+    return String(value);
+  }
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function formatDetailsLines(details: V3ApprovalCard["presentation"]["details"]): string[] {
+  if (!details || typeof details !== "object") return [];
+  const lines: string[] = [];
+  for (const [key, value] of Object.entries(details)) {
+    if (key.trim() === "" || value === undefined || value === null || value === "") continue;
+    lines.push(`${key}: ${formatDetailValue(value)}`);
+  }
+  return lines;
+}
+
+function formatClockTime(ms: number | null | undefined): string | null {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return null;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return null;
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const ss = String(date.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+function omitRecordKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record;
+  const next: Record<string, T> = {};
+  for (const [entryKey, value] of Object.entries(record)) {
+    if (entryKey !== key) next[entryKey] = value;
+  }
+  return next;
+}
+
+// ============================================================================
+// ApprovalCardItem — 单张审批卡
+// ============================================================================
+
+export interface ApprovalCardItemProps {
+  /** 审批卡片数据（V3ApprovalCard 冻结契约）。 */
+  card: V3ApprovalCard;
+  /** 当前时间（毫秒），驱动倒计时与本地过期判定；缺省取 Date.now()。 */
+  nowMs?: number | undefined;
+  /** 正在提交的决策：非空时所有按钮乐观禁用防双击。 */
+  pendingDecision?: string | null | undefined;
+  /** 内联错误文案。 */
+  error?: string | null | undefined;
+  /** 点击决策按钮回调；缺省时仅作纯展示（按钮禁用）。 */
+  onDecide?: ((card: V3ApprovalCard, decision: string) => void) | undefined;
+  /** 失败后的「重试」回调。 */
+  onRetry?: (() => void) | undefined;
+  /** 点击「跳到来源线程」。 */
+  onJumpToSource?: ((sourceSessionKey: string) => void) | undefined;
+  className?: string | undefined;
+}
+
+function ApprovalStatusIcon(props: {
+  status: V3ApprovalCard["status"];
+  className?: string | undefined;
+}) {
+  const { status, className } = props;
+  if (status === "allowed") return <CircleCheckIcon className={className} />;
+  if (status === "denied") return <CircleXIcon className={className} />;
+  if (status === "cancelled") return <BanIcon className={className} />;
+  return <HourglassIcon className={className} />;
+}
+
+/**
+ * 单张结构化审批卡片：标题、风险徽章、命令/主机预览、来源跳转、实时倒计时与决策按钮。
+ * 卡片本身无状态（除命令展开外），可直接用于纯展示与测试。
+ */
+export function ApprovalCardItem(props: ApprovalCardItemProps) {
+  const {
+    card,
+    nowMs = Date.now(),
+    pendingDecision = null,
+    error = null,
+    onDecide,
+    onRetry,
+    onJumpToSource,
+    className,
+  } = props;
+
+  const [commandExpanded, setCommandExpanded] = useState(false);
+
+  const presentation: V3ApprovalCard["presentation"] = card.presentation ?? {};
+  const effectiveStatus = getEffectiveApprovalStatus(card, nowMs);
+  const isPending = effectiveStatus === "pending";
+  const isBusy = pendingDecision !== null;
+  const canDecide = isPending && !isBusy && typeof onDecide === "function";
+
+  const risk = normalizeRiskLevel(presentation.riskLevel);
+  const riskMeta = risk ? RISK_META[risk] : null;
+  const statusMeta = STATUS_META[effectiveStatus];
+
+  const title = presentation.title?.trim() || card.kind?.trim() || "待确认操作";
+  const summary = presentation.summary?.trim() || "";
+  const command = presentation.command?.trim() || "";
+  const host = presentation.host?.trim() || "";
+  const detailLines = formatDetailsLines(presentation.details);
+  const hasCodeBlock = command !== "" || host !== "";
+  const commandIsLong = command.includes("\n") || command.length > 56;
+
+  const ttlText = formatRemainingTtl(card.expiresAtMs, nowMs);
+  const expiryClock = formatClockTime(card.expiresAtMs);
+  const resolvedClock = formatClockTime(card.resolvedAtMs);
+  const ttlUrgent =
+    isPending && Number.isFinite(card.expiresAtMs) && card.expiresAtMs - nowMs <= URGENT_TTL_THRESHOLD_MS;
+
+  const decisionSpecs = isPending ? resolveDecisionSpecs(card.allowedDecisions) : [];
+  const hasTerminalMeta = !isPending && (Boolean(card.resolvedBy) || Boolean(resolvedClock));
+  const showFooter = isPending || Boolean(error) || hasTerminalMeta;
+  const canJump = typeof onJumpToSource === "function" && card.sourceSessionKey !== "";
+
+  return (
+    <article
+      data-approval-card="true"
+      data-approval-id={card.approvalId}
+      data-approval-status={effectiveStatus}
+      aria-busy={isBusy || undefined}
+      className={cn(
+        "rounded-lg border border-border/70 bg-background px-3 py-2.5 transition-opacity",
+        !isPending && "opacity-75",
+        className,
+      )}
+    >
+      <header className="flex items-start gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+          {riskMeta && risk ? (
+            <span
+              data-approval-risk={risk}
+              className={cn(
+                "inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-medium text-[10px] leading-none",
+                riskMeta.className,
+              )}
+            >
+              <ShieldAlertIcon className="size-2.5" />
+              <span>{riskMeta.label}</span>
+            </span>
+          ) : null}
+          <h3
+            className="min-w-0 break-words font-medium text-foreground text-sm leading-snug"
+            dir="auto"
+          >
+            {title}
+          </h3>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {isPending ? (
+            <span
+              data-approval-countdown="true"
+              title={expiryClock ? `到期时间 ${expiryClock}` : undefined}
+              className={cn(
+                "inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium text-[11px] tabular-nums",
+                ttlUrgent
+                  ? "bg-red-500/10 text-red-700 dark:text-red-300"
+                  : "bg-muted text-muted-foreground",
+              )}
+            >
+              <ClockIcon className={cn("size-3", ttlUrgent && "animate-pulse")} />
+              <span>{ttlText}</span>
+            </span>
+          ) : (
+            <span
+              data-approval-status-pill={effectiveStatus}
+              className={cn(
+                "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium text-[11px]",
+                statusMeta.className,
+              )}
+            >
+              <ApprovalStatusIcon status={effectiveStatus} className="size-3" />
+              <span>{statusMeta.label}</span>
+            </span>
+          )}
+        </div>
+      </header>
+
+      <div className="mt-1.5 space-y-2">
+        {summary ? (
+          <p className="break-words text-muted-foreground text-xs leading-relaxed" dir="auto">
+            {summary}
+          </p>
+        ) : null}
+
+        {card.botKey || canJump ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {card.botKey ? (
+              <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                {card.botKey}
+              </span>
+            ) : null}
+            {canJump && onJumpToSource ? (
+              <button
+                type="button"
+                data-approval-jump="true"
+                onClick={() => onJumpToSource(card.sourceSessionKey)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border/70 bg-background px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <ArrowUpRightIcon className="size-3" />
+                <span>跳到来源线程</span>
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {hasCodeBlock ? (
+          <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/40 px-2.5 py-2 font-mono text-[11px]">
+            {host ? (
+              <div className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
+                <ServerIcon className="size-3 shrink-0" />
+                <span className="truncate" dir="ltr" title={host}>
+                  {host}
+                </span>
+              </div>
+            ) : null}
+            {command ? (
+              <div className="flex min-w-0 items-start gap-1.5 text-foreground/90">
+                <TerminalIcon className="mt-0.5 size-3 shrink-0 text-muted-foreground" />
+                <code
+                  data-approval-command="true"
+                  className={cn(
+                    "min-w-0 flex-1",
+                    commandExpanded
+                      ? "whitespace-pre-wrap break-all"
+                      : "block truncate whitespace-pre",
+                  )}
+                  dir="ltr"
+                >
+                  {command}
+                </code>
+              </div>
+            ) : null}
+            {command && commandIsLong ? (
+              <button
+                type="button"
+                aria-expanded={commandExpanded}
+                onClick={() => setCommandExpanded((value) => !value)}
+                className="inline-flex cursor-pointer items-center gap-0.5 font-sans text-[11px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <ChevronDownIcon
+                  className={cn("size-3 transition-transform", commandExpanded && "rotate-180")}
+                />
+                <span>{commandExpanded ? "收起命令" : "展开完整命令"}</span>
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {detailLines.length > 0 ? (
+          <ul className="space-y-0.5 rounded-lg border border-border/50 bg-muted/20 px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground">
+            {detailLines.map((line, index) => (
+              <li
+                key={`${index}-${line.slice(0, 24)}`}
+                className="whitespace-pre-wrap break-all"
+                dir="auto"
+              >
+                {line}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
+
+      {showFooter ? (
+        <div className="mt-2.5 flex flex-wrap items-center gap-2 border-border/50 border-t pt-2">
+          {error ? (
+            <div
+              role="alert"
+              className="flex min-w-0 flex-1 basis-40 items-center gap-1.5 text-destructive text-xs"
+            >
+              <TriangleAlertIcon className="size-3.5 shrink-0" />
+              <span className="min-w-0 break-words">{error}</span>
+              {onRetry ? (
+                <button
+                  type="button"
+                  data-approval-retry="true"
+                  disabled={isBusy || !isPending}
+                  onClick={onRetry}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-destructive/40 px-1.5 py-0.5 font-medium text-[11px] text-destructive transition-colors hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <RotateCwIcon className={cn("size-3", isBusy && "animate-spin")} />
+                  <span>重试</span>
+                </button>
+              ) : null}
+            </div>
+          ) : (
+            <div className="min-w-0 flex-1" />
+          )}
+
+          {isPending ? (
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              {decisionSpecs.length === 0 ? (
+                <span className="text-[11px] text-muted-foreground">当前没有可执行的审批操作</span>
+              ) : (
+                decisionSpecs.map((spec) => {
+                  const isThisDecision = pendingDecision === spec.decision;
+                  return (
+                    <button
+                      key={spec.decision}
+                      type="button"
+                      data-approval-decision={spec.decision}
+                      disabled={!canDecide}
+                      aria-busy={isThisDecision || undefined}
+                      onClick={() => onDecide?.(card, spec.decision)}
+                      className={cn(
+                        "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 font-medium text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+                        DECISION_TONE_CLASS[spec.tone],
+                      )}
+                    >
+                      {isThisDecision ? (
+                        <LoaderCircleIcon className="size-3.5 animate-spin" />
+                      ) : spec.tone === "primary" ? (
+                        <CheckIcon className="size-3.5" />
+                      ) : spec.tone === "danger" ? (
+                        <XIcon className="size-3.5" />
+                      ) : null}
+                      <span>{isThisDecision ? `${spec.label}…` : spec.label}</span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          ) : hasTerminalMeta ? (
+            <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+              {card.resolvedBy ? <span>操作人：{card.resolvedBy}</span> : null}
+              {card.resolvedBy && resolvedClock ? <span aria-hidden="true">·</span> : null}
+              {resolvedClock ? <span>{resolvedClock}</span> : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </article>
+  );
+}
+
+// ============================================================================
+// ApprovalBannerTray — Needs You 聚合横幅 + 折叠/展开审批队列
+// ============================================================================
+
+export interface ApprovalBannerTrayProps {
+  /** 当前会话 key：订阅该会话可见的全部审批卡片（来源 + 受众会话）。 */
+  sessionKey: string;
+  className?: string | undefined;
+  onJumpToSource?: ((sourceSessionKey: string) => void) | undefined;
+  /** 初始卡片快照（纯展示与测试用）；后续仍以实时订阅为准。 */
+  initialCards?: readonly V3ApprovalCard[] | undefined;
+}
+
+interface ApprovalCardError {
+  message: string;
+  decision: string;
+}
+
+/**
+ * `Needs You` 聚合审批横幅：
+ * - 无待处理审批时返回 `null`（零占位、零视觉噪音）；
+ * - 顶部紧凑横幅显示待确认数量，可折叠/展开审批队列；
+ * - 自动拉取 + 订阅 `sessionKey` 的审批流，多端实时同步（一端批准，其余端立刻切终态并收起）；
+ * - 决策请求携带 `expectedRequestBinding` 与 `resolvedRole: "operator-ui"`，乐观禁用防双击。
+ */
+export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
+  const { sessionKey, className, onJumpToSource, initialCards } = props;
+
+  const initialCardsRef = useRef<readonly V3ApprovalCard[] | undefined>(initialCards);
+  initialCardsRef.current = initialCards;
+
+  const mountedRef = useRef(true);
+  const busyRef = useRef<Set<string>>(new Set());
+
+  const [cards, setCards] = useState<V3ApprovalCard[]>(() =>
+    mergeApprovalCards([], initialCards ?? []),
+  );
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [expanded, setExpanded] = useState(true);
+  const [busyDecisions, setBusyDecisions] = useState<Record<string, string>>({});
+  const [cardErrors, setCardErrors] = useState<Record<string, ApprovalCardError>>({});
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // —— 初始快照 + 实时订阅（三台 Mac 通过网关 SSE 同步同一份审批状态） ——
+  useEffect(() => {
+    setCards(mergeApprovalCards([], initialCardsRef.current ?? []));
+    setBusyDecisions({});
+    setCardErrors({});
+    busyRef.current.clear();
+    setNowMs(Date.now());
+    if (!sessionKey) return;
+
+    let disposed = false;
+    const applyIncoming = (payload: unknown) => {
+      if (disposed) return;
+      const incoming = extractApprovalCards(payload);
+      if (incoming.length === 0) return;
+      setCards((previous) => mergeApprovalCards(previous, incoming));
+      setNowMs(Date.now());
+    };
+    const refreshPending = () => {
+      if (disposed) return;
+      void listPendingApprovals(sessionKey).then(applyIncoming, () => undefined);
+    };
+
+    refreshPending();
+
+    let unsubscribe: (() => void) | null = null;
+    try {
+      unsubscribe = subscribeApprovalCards(
+        sessionKey,
+        (event) => {
+          applyIncoming(event.approval);
+        },
+        {
+          onResync: () => {
+            refreshPending();
+          },
+          onError: () => undefined,
+        },
+      );
+    } catch {
+      unsubscribe = null;
+    }
+
+    return () => {
+      disposed = true;
+      try {
+        unsubscribe?.();
+      } catch {
+        // 取消订阅失败不应影响卸载。
+      }
+    };
+  }, [sessionKey]);
+
+  const hasRawPending = useMemo(
+    () => cards.some((card) => card.status === "pending"),
+    [cards],
+  );
+
+  // —— 1s 心跳：驱动倒计时；本地到期后保留短暂「已过期」态再清理 ——
+  useEffect(() => {
+    if (!hasRawPending) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      const tickNow = Date.now();
+      setNowMs(tickNow);
+      setCards((previous) => pruneStaleCards(previous, tickNow));
+    }, TICK_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [hasRawPending]);
+
+  const visibleCards = useMemo(
+    () => sortApprovalCards(cards.filter((card) => card.status === "pending")),
+    [cards],
+  );
+
+  const pendingCards = useMemo(
+    () => visibleCards.filter((card) => getEffectiveApprovalStatus(card, nowMs) === "pending"),
+    [visibleCards, nowMs],
+  );
+
+  const handleDecide = useCallback((card: V3ApprovalCard, decision: string) => {
+    const approvalId = card?.approvalId;
+    if (!approvalId || busyRef.current.has(approvalId)) return;
+    if (getEffectiveApprovalStatus(card, Date.now()) !== "pending") return;
+
+    busyRef.current.add(approvalId);
+    setBusyDecisions((previous) => ({ ...previous, [approvalId]: decision }));
+    setCardErrors((previous) => omitRecordKey(previous, approvalId));
+
+    void (async () => {
+      try {
+        const result = await decideV3Approval(approvalId, {
+          decision,
+          expectedRequestBinding: card.requestBinding,
+          resolvedRole: OPERATOR_UI_ROLE,
+        });
+        if (!mountedRef.current) return;
+        const { card: nextCard, error: errorMessage } = resolveDecisionResult(
+          result,
+          card,
+          decision,
+        );
+        if (nextCard) {
+          setCards((previous) => mergeApprovalCards(previous, [nextCard]));
+          setNowMs(Date.now());
+        }
+        if (errorMessage) {
+          setCardErrors((previous) => ({
+            ...previous,
+            [approvalId]: { message: errorMessage, decision },
+          }));
+        }
+      } catch (error) {
+        if (!mountedRef.current) return;
+        setCardErrors((previous) => ({
+          ...previous,
+          [approvalId]: { message: describeDecisionError(error), decision },
+        }));
+      } finally {
+        busyRef.current.delete(approvalId);
+        if (mountedRef.current) {
+          setBusyDecisions((previous) => omitRecordKey(previous, approvalId));
+        }
+      }
+    })();
+  }, []);
+
+  const pendingCount = pendingCards.length;
+  if (pendingCount === 0 || visibleCards.length === 0) return null;
+
+  const soonestPending = pendingCards[0];
+  const collapsedTtl = soonestPending ? formatRemainingTtl(soonestPending.expiresAtMs, nowMs) : "";
+  const collapsedUrgent = Boolean(
+    soonestPending &&
+      Number.isFinite(soonestPending.expiresAtMs) &&
+      soonestPending.expiresAtMs - nowMs <= URGENT_TTL_THRESHOLD_MS,
+  );
+
+  return (
+    <section
+      data-w9-approval-tray="true"
+      data-session-key={sessionKey}
+      aria-label="待确认审批"
+      className={cn("w-full", className)}
+    >
+      <div className="overflow-hidden rounded-xl border border-amber-500/35 bg-amber-50/80 shadow-sm backdrop-blur-sm dark:border-amber-400/25 dark:bg-amber-950/25">
+        <button
+          type="button"
+          data-approval-banner-toggle="true"
+          onClick={() => setExpanded((value) => !value)}
+          aria-expanded={expanded}
+          className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-amber-500/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+        >
+          <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300">
+            <ShieldAlertIcon className="size-3.5" />
+          </span>
+          <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+            <span className="font-semibold text-[13px] text-amber-950 tracking-tight dark:text-amber-50">
+              Needs You
+            </span>
+            <span aria-hidden="true" className="text-amber-700/60 dark:text-amber-200/50">
+              ·
+            </span>
+            <span className="text-amber-900/90 text-xs dark:text-amber-100/90">
+              {pendingCount} 项待确认
+            </span>
+          </span>
+          <span className="ml-auto flex shrink-0 items-center gap-2">
+            {!expanded && soonestPending ? (
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-medium text-[11px] tabular-nums",
+                  collapsedUrgent
+                    ? "bg-red-500/10 text-red-700 dark:text-red-300"
+                    : "bg-amber-500/10 text-amber-800 dark:text-amber-200",
+                )}
+              >
+                <ClockIcon className="size-3" />
+                <span>{collapsedTtl}</span>
+              </span>
+            ) : null}
+            <span className="inline-flex items-center gap-0.5 text-[11px] text-amber-800/80 dark:text-amber-200/80">
+              <span>{expanded ? "收起" : "展开"}</span>
+              <ChevronDownIcon
+                className={cn("size-3.5 transition-transform", expanded && "rotate-180")}
+              />
+            </span>
+          </span>
+        </button>
+
+        {expanded ? (
+          <div
+            data-approval-queue="true"
+            className="max-h-[min(70vh,36rem)] space-y-2 overflow-y-auto border-amber-500/20 border-t px-2.5 py-2.5"
+          >
+            {visibleCards.map((card) => {
+              const cardError = cardErrors[card.approvalId];
+              return (
+                <ApprovalCardItem
+                  key={card.approvalId}
+                  card={card}
+                  nowMs={nowMs}
+                  pendingDecision={busyDecisions[card.approvalId] ?? null}
+                  error={cardError?.message ?? null}
+                  onDecide={handleDecide}
+                  onRetry={
+                    cardError
+                      ? () => {
+                          handleDecide(card, cardError.decision);
+                        }
+                      : undefined
+                  }
+                  onJumpToSource={onJumpToSource}
+                />
+              );
+            })}
+          </div>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+export default ApprovalBannerTray;

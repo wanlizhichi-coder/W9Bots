@@ -4,6 +4,7 @@ import { useMemo } from "react";
 
 import { lookOf, parseCaptainGroupName, threadPresence, urgentPresence } from "./captains.logic";
 import { PixelAvatar } from "./PixelAvatar";
+import { ApprovalBannerTray } from "./ApprovalBannerCard";
 import type { BotDirectChatController } from "./useBotDirectChat";
 
 type Thread = EnvironmentThreadShell;
@@ -72,6 +73,7 @@ export function BotThreadBanner(props: {
           </div>
         ) : null}
       </div>
+      <ApprovalBannerTray sessionKey={thread.id} className="mx-auto w-full max-w-3xl px-4 pb-2.5" />
     </div>
   );
 }

@@ -22,7 +22,7 @@ import type {
   ScopedThreadRef,
   ThreadGroup,
 } from "@t3tools/contracts";
-import { PlusIcon } from "lucide-react";
+import { KanbanSquareIcon, MessagesSquareIcon, PlusIcon } from "lucide-react";
 import {
   type CSSProperties,
   type KeyboardEvent,
@@ -72,6 +72,8 @@ import { nextRun, routinesOf, useRoutines } from "./routines";
 import { RoutinesDialog } from "./RoutinesDialog";
 import { LOOK_COLORS } from "./sprites";
 import { useCaptainActions } from "./useCaptainActions";
+import { GroupRoomView } from "./GroupRoomView";
+import { MissionKanbanBoard } from "./MissionBoardAndDock";
 
 type Thread = EnvironmentThreadShell;
 
@@ -112,7 +114,33 @@ const POST_DRAG_CLICK_SUPPRESS_MS = 240;
 type ModalState =
   | { readonly kind: "bot"; readonly captain: Captain | null }
   | { readonly kind: "routines"; readonly captain: Captain }
+  | { readonly kind: "rooms" }
+  | { readonly kind: "kanban" }
   | null;
+
+function ModalFrame(props: { readonly onClose: () => void; readonly children: ReactNode }) {
+  const { onClose, children } = props;
+  useEffect(() => {
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+  return createPortal(
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="max-h-[90vh] w-full max-w-5xl overflow-auto rounded-xl border border-border bg-background shadow-2xl">
+        {children}
+      </div>
+    </div>,
+    document.body,
+  );
+}
 
 function BotTileFace(props: {
   readonly captain: Captain;
@@ -463,6 +491,24 @@ export function BloomBotDock(props: {
         >
           <PlusIcon className="size-3.5" />
         </button>
+        <button
+          type="button"
+          title="多 Bot 群聊室"
+          aria-label="多 Bot 群聊室"
+          onClick={() => setModal({ kind: "rooms" })}
+          className="inline-flex size-5.5 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <MessagesSquareIcon className="size-3.5" />
+        </button>
+        <button
+          type="button"
+          title="协作任务看板"
+          aria-label="协作任务看板"
+          onClick={() => setModal({ kind: "kanban" })}
+          className="inline-flex size-5.5 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <KanbanSquareIcon className="size-3.5" />
+        </button>
       </div>
       <div role="status" aria-live="polite" className="sr-only">
         {announcement}
@@ -586,6 +632,12 @@ export function BloomBotDock(props: {
       ) : null}
       {modal?.kind === "routines" ? (
         <RoutinesDialog captain={modal.captain} onClose={() => setModal(null)} />
+      ) : null}
+      {modal?.kind === "rooms" ? (
+        <ModalFrame onClose={() => setModal(null)}><GroupRoomView onClose={() => setModal(null)} /></ModalFrame>
+      ) : null}
+      {modal?.kind === "kanban" ? (
+        <ModalFrame onClose={() => setModal(null)}><MissionKanbanBoard onClose={() => setModal(null)} /></ModalFrame>
       ) : null}
     </div>
   );
