@@ -51,3 +51,13 @@ node_modules/
 .pnpm-store/
 
 /packages/ssh/.ssh-launcher-test-*/
+
+# W9Bots runtime state, personal configs, and local release snapshots
+USER.md
+apps/w9-gateway/data/
+bots/*/MEMORY.md
+bots/*/state/
+bots/*/logs/
+frontend/dist/
+releases/
+
