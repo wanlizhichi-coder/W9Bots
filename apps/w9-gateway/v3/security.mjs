@@ -9,6 +9,10 @@ import { sha256Hex, hmacSha256Base64Url, timingSafeEqualStr, looksLikeCredential
 const DEFAULT_ALLOWED_ORIGINS = Object.freeze([
   "http://127.0.0.1:*",
   "http://localhost:*",
+  "http://100.*:*",
+  "t3code://*",
+  "t3code-dev://*",
+  "file://*",
   "app://.",
   "tauri://localhost",
 ]);
@@ -40,7 +44,13 @@ function matchesOrigin(origin, allowed) {
   if (!o || !a) return false;
   if (a === o) return true;
   if (a === "*") return false;
-  if (a.endsWith(":*")) return o.startsWith(a.slice(0, -1)) && o.length > a.length - 1;
+  if (a.endsWith(":*")) {
+    if (a === "http://100.*:*") {
+      return /^http:\/\/100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?::\d+)?$/.test(o);
+    }
+    const prefix = a.slice(0, -2);
+    return o.startsWith(`${prefix}:`) && o.length > prefix.length + 1;
+  }
   if (a === "app://.") return o === "app://." || o.startsWith("app://");
   if (a.endsWith("*")) return o.startsWith(a.slice(0, -1));
   return false;
