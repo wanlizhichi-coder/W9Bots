@@ -41,6 +41,14 @@ import {
 } from "./contextHandoff.mjs";
 import { createReportOutbox, summarizeOpenWorkerWaits } from "./reportOutbox.mjs";
 import { createSharedDataStore } from "./sharedData.mjs";
+import { createV3Runtime } from "./v3/router.mjs";
+import {
+  createIncrementalMessageStore,
+  createTwoPhaseReporter,
+  createKeepAliveAgentPool,
+  createSseDeltaBatcher,
+  createMcpSessionPool,
+} from "./v3/syncAndPerf.mjs";
 
 const PORT = Number(process.env.W9_GATEWAY_PORT || 8319);
 const BIND_HOSTS = (process.env.W9_GATEWAY_HOSTS || "127.0.0.1")
@@ -798,6 +806,16 @@ async function synthesizeProactiveReport(bot, eventKind, worker, botContext, run
   }
 }
 
+function isV3SurfacePath(pathname) {
+  return (
+    pathname === "/.well-known/agent-card.json" ||
+    pathname === "/api/v3" ||
+    pathname.startsWith("/api/v3/") ||
+    pathname === "/a2a" ||
+    pathname.startsWith("/a2a/")
+  );
+}
+
 export function createGatewayServer(options = {}) {
   const startedAtMs = Date.now();
   const customDataDir = options.dataDir || undefined;
@@ -809,6 +827,78 @@ export function createGatewayServer(options = {}) {
       : sharedRuntimeState;
   const { activeStreams, inFlightProactiveReports, inFlightWorkerSettles, eventSubscribers } = state;
   const logger = options.logger || console;
+
+  // ---- v3 runtime mounting (non-invasive; legacy routes stay untouched) -----
+  const v3Enabled = options.enableV3 !== false;
+  const v3AuthMode = options.v3AuthMode ?? process.env.W9_AUTH_MODE ?? "permissive";
+  const v3DbPath =
+    options.v3DbPath ??
+    (options.dataDir ? path.join(options.dataDir, "v3-authority.sqlite") : ":memory:");
+  let v3Sync = null;
+  let v3Runtime = null;
+  if (v3Enabled) {
+    try {
+      v3Runtime = createV3Runtime({
+        dbPath: v3DbPath,
+        authMode: v3AuthMode,
+        allowedOrigins: options.v3AllowedOrigins ?? options.allowedOrigins ?? [],
+        localHostName: options.v3LocalHostName ?? options.localHostName,
+        syncAndPerf: (rt) => {
+          const messageStore = createIncrementalMessageStore({ store: rt.store });
+          const agentPool = createKeepAliveAgentPool();
+          const sseBatcher = createSseDeltaBatcher({ onFlush: () => {} });
+          const twoPhaseReporter = createTwoPhaseReporter({ messageStore });
+          const mcpPool = createMcpSessionPool({ createSession: async () => null });
+          const metrics = {
+            snapshot: () => ({
+              sseBatcher: { closed: false },
+              mcpPoolSize: mcpPool.size(),
+              messageStore: { incremental: true },
+              twoPhaseReporter: { enabled: true },
+            }),
+          };
+          v3Sync = { messageStore, agentPool, sseBatcher, twoPhaseReporter, mcpPool, metrics };
+          return v3Sync;
+        },
+      });
+    } catch (err) {
+      // A v3 boot failure must never take down the legacy gateway.
+      v3Runtime = null;
+      v3Sync = null;
+      logger.warn?.(
+        "[W9Bots Gateway] v3 runtime disabled after boot error:",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  /**
+   * Best-effort mirror of a legacy bot message into the v3 incremental message store.
+   * Never throws into legacy request handling.
+   */
+  const mirrorMessageToV3 = (botKey, message) => {
+    try {
+      const store = v3Sync?.messageStore;
+      if (!store || !message || typeof message !== "object") return;
+      const messageId = typeof message.id === "string" && message.id ? message.id : null;
+      if (!messageId) return;
+      store.appendMessage({
+        botKey: String(botKey),
+        messageId,
+        role: message.role === "user" || message.role === "assistant" || message.role === "system" ? message.role : "event",
+        content: typeof message.content === "string" ? message.content : String(message.content ?? ""),
+        status: "final",
+        metadata: {
+          source: "legacy-gateway",
+          ...(message.createdAt ? { createdAt: message.createdAt } : {}),
+          ...(message.meta && typeof message.meta === "object" ? { meta: message.meta } : {}),
+        },
+      });
+    } catch {
+      // Incremental sync mirroring is strictly best-effort.
+    }
+  };
+
   const t3McpClient = options.t3McpClient || createT3McpClient(options.t3McpOptions);
   const cliproxyBase = options.cliproxyBase || CLIPROXY_BASE;
   const resolveApiKey = () => (options.apiKey !== undefined ? options.apiKey : readCliProxyApiKey());
@@ -1345,15 +1435,22 @@ export function createGatewayServer(options = {}) {
 
   const server = http.createServer(async (req, res) => {
     try {
+      const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+      const pathname = url.pathname;
+
+      // v3 surface (/api/v3/*, /.well-known/agent-card.json, /a2a/*) is owned by
+      // the unified v3 router; every other path continues to the legacy routes.
+      if (v3Runtime && isV3SurfacePath(pathname)) {
+        const handled = await v3Runtime.handleRequest(req, res, url);
+        if (handled) return;
+      }
+
       if (req.method === "OPTIONS") {
         setCors(req, res);
         res.writeHead(204);
         res.end();
         return;
       }
-
-      const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
-      const pathname = url.pathname;
 
       if (req.method === "GET" && pathname === "/health") {
         const keyPresent = Boolean(resolveApiKey());
@@ -1371,6 +1468,7 @@ export function createGatewayServer(options = {}) {
           backgroundModel: selectBackgroundModel(),
           outboxPending: reportOutbox.status().pendingCount,
           memoryReviewer: memoryReviewer.status(),
+          v3: { enabled: Boolean(v3Runtime), authMode: v3AuthMode },
         });
         return;
       }
@@ -1470,6 +1568,55 @@ export function createGatewayServer(options = {}) {
       if (req.method === "GET" && sub === "") {
         const bot = await loadBot(botKey, customDataDir);
         sendJson(req, res, 200, { bot, models: FAST_MODELS });
+        return;
+      }
+
+      // GET /api/bots/:botKey/messages — incremental delta sync (afterSeq / updatedSinceMs / ETag 304)
+      if (req.method === "GET" && sub === "messages") {
+        const messageStore = v3Sync?.messageStore;
+        if (!messageStore) {
+          sendJson(req, res, 501, { error: "Incremental message sync is unavailable", code: "SYNC_NOT_CONFIGURED" });
+          return;
+        }
+        const q = url.searchParams;
+        const toFiniteInt = (raw, fallback) => {
+          if (raw === null || raw === undefined || raw === "") return fallback;
+          const n = Number(raw);
+          return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : fallback;
+        };
+        const afterSeq = toFiniteInt(q.get("afterSeq") ?? q.get("after_seq") ?? q.get("sinceSeq"), 0);
+        const updatedSinceMs = toFiniteInt(
+          q.get("sinceUpdatedAtMs") ??
+            q.get("updatedSinceMs") ??
+            q.get("updated_since_ms") ??
+            q.get("since_updated_at_ms") ??
+            q.get("updatedSince"),
+          0,
+        );
+        const limit = toFiniteInt(q.get("limit"), 100) || 100;
+        const ifNoneMatch = req.headers["if-none-match"] ?? null;
+        const delta = messageStore.getDelta({ botKey, afterSeq, updatedSinceMs, limit, ifNoneMatch });
+        setCors(req, res);
+        if (delta.notModified) {
+          res.writeHead(304, { ETag: delta.etag });
+          res.end();
+          return;
+        }
+        const nextSeq = Number(delta.latestSeq) || 0;
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          ...(delta.etag ? { ETag: delta.etag } : {}),
+        });
+        res.end(
+          JSON.stringify({
+            botKey,
+            messages: delta.messages,
+            updatedMessages: delta.updatedMessages,
+            nextSeq,
+            latestSeq: nextSeq,
+            etag: delta.etag,
+          }),
+        );
         return;
       }
 
@@ -1577,6 +1724,7 @@ export function createGatewayServer(options = {}) {
 
       if (req.method === "POST" && sub === "messages") {
         const body = await readBody(req);
+        let pushedMessage = null;
         const updated = await withBotLock(
           botKey,
           async () => {
@@ -1626,7 +1774,7 @@ export function createGatewayServer(options = {}) {
               const id = body.id || `evt_${crypto.randomBytes(6).toString("hex")}`;
               if (!bot.messages.some((m) => m.id === id)) {
                 const savedImages = await persistIncomingImages(body.images, customDataDir);
-                bot.messages.push({
+                pushedMessage = {
                   id,
                   role: body.role === "user" || body.role === "assistant" ? body.role : "event",
                   content: String(body.content || ""),
@@ -1644,10 +1792,13 @@ export function createGatewayServer(options = {}) {
                     : {}),
                   ...(Array.isArray(body.actions) ? { actions: body.actions } : {}),
                   meta: body.meta || undefined,
-                });
+                };
+                bot.messages.push(pushedMessage);
               }
             }
-            return persistBot(bot);
+            const saved = await persistBot(bot);
+            if (pushedMessage) mirrorMessageToV3(botKey, pushedMessage);
+            return saved;
           },
           lockPrefix,
         );
@@ -1718,14 +1869,17 @@ export function createGatewayServer(options = {}) {
             if (typeof body.model === "string" && body.model.trim() && !isDisallowedModel(body.model)) {
               bot.model = body.model.trim();
             }
-            bot.messages.push({
+            const userMessage = {
               id: userMsgId,
               role: "user",
               content: text,
               createdAt: new Date().toISOString(),
               ...(persistedImages.length > 0 ? { images: persistedImages } : {}),
-            });
-            return persistBot(bot);
+            };
+            bot.messages.push(userMessage);
+            const saved = await persistBot(bot);
+            mirrorMessageToV3(botKey, userMessage);
+            return saved;
           },
           lockPrefix,
         );
@@ -1985,7 +2139,9 @@ export function createGatewayServer(options = {}) {
                 if (!bot.memory.includes(fact)) bot.memory.push(fact);
               }
               bot.messages.push(assistantMessage);
-              return persistBot(bot);
+              const saved = await persistBot(bot);
+              mirrorMessageToV3(botKey, assistantMessage);
+              return saved;
             },
             lockPrefix,
           );
@@ -2037,9 +2193,46 @@ export function createGatewayServer(options = {}) {
   server.reportOutbox = reportOutbox;
   server.sharedData = sharedDataStore;
   server.memoryReviewer = memoryReviewer;
+  server.v3Runtime = v3Runtime;
+  server.v3SyncAndPerf = v3Sync;
   if (options.enableOutboxRestore !== false && (options.enableWorkerPoller === true || options.autoRestoreOutbox === true)) {
     void reportOutbox.restore({ autoProcess: true }).catch((err) => logger.warn?.("[W9Bots Gateway] outbox restore failed", err));
   }
+
+  // Tear down the v3 runtime + sync/perf helpers exactly once. Must run BEFORE
+  // `server.close()` waits on open connections: Node only emits "close" after
+  // every connection has ended, so an open v3 SSE stream would otherwise keep
+  // close() pending forever.
+  let v3Disposed = false;
+  const disposeV3 = () => {
+    if (v3Disposed) return;
+    v3Disposed = true;
+    try {
+      v3Runtime?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      v3Sync?.sseBatcher?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      v3Sync?.agentPool?.destroy();
+    } catch {
+      // ignore
+    }
+    try {
+      v3Sync?.mcpPool?.clear();
+    } catch {
+      // ignore
+    }
+  };
+  const originalServerClose = server.close.bind(server);
+  server.close = function closeWithV3Teardown(...args) {
+    disposeV3();
+    return originalServerClose(...args);
+  };
 
   server.on("close", () => {
     if (workerPollTimer) {
@@ -2056,6 +2249,7 @@ export function createGatewayServer(options = {}) {
       }
     }
     eventSubscribers.clear();
+    disposeV3();
   });
 
   return server;

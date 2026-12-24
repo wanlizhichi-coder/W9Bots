@@ -1,0 +1,361 @@
+/**
+ * W9Bots v3 — incremental message sync and low-latency runtime helpers.
+ * Node.js v26 built-ins only.
+ */
+
+import crypto from "node:crypto";
+import http from "node:http";
+import https from "node:https";
+
+const MESSAGE_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS v3_bot_messages (
+  bot_key TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  message_id TEXT NOT NULL UNIQUE,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (bot_key, seq)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_v3_msg_updated ON v3_bot_messages(bot_key, updated_at_ms);
+`;
+
+function getDb(store) {
+  if (store?.db) return store.db;
+  if (store?.prepare && store?.exec) return store;
+  throw new TypeError("store must be an openV3Database result or a DatabaseSync instance");
+}
+
+function writeTx(store, fn) {
+  if (typeof store?.withWriteTx === "function") return store.withWriteTx(fn);
+  const db = getDb(store);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn(db);
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw error;
+  }
+}
+
+function finiteInt(value, fallback, min = -Infinity) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.trunc(n));
+}
+
+function parseMetadata(value) {
+  if (value && typeof value === "object") return value;
+  try { return value ? JSON.parse(value) : {}; } catch { return {}; }
+}
+
+function rowToMessage(row) {
+  if (!row) return null;
+  return {
+    botKey: row.bot_key,
+    seq: Number(row.seq),
+    messageId: row.message_id,
+    role: row.role,
+    content: row.content,
+    revision: Number(row.revision),
+    status: row.status,
+    metadata: parseMetadata(row.metadata_json),
+    createdAtMs: Number(row.created_at_ms),
+    updatedAtMs: Number(row.updated_at_ms),
+  };
+}
+
+function botHash(botKey) {
+  return crypto.createHash("sha256").update(String(botKey)).digest("hex").slice(0, 16);
+}
+
+function calculateEtag(botKey, latestSeq, maxRevisionSum) {
+  return `W/"${botHash(botKey)}:${latestSeq}:${maxRevisionSum}"`;
+}
+
+/** Durable per-bot, row-oriented incremental message store. */
+export function createIncrementalMessageStore({ store, now = () => Date.now() } = {}) {
+  const db = getDb(store);
+  db.exec(MESSAGE_TABLE_SQL);
+
+  function appendMessage({ botKey, messageId, role, content, status = "final", metadata = {} } = {}) {
+    if (botKey == null || messageId == null) throw new TypeError("botKey and messageId are required");
+    return writeTx(store, (tx) => {
+      const existing = tx.prepare("SELECT * FROM v3_bot_messages WHERE message_id = ?").get(String(messageId));
+      if (existing) return rowToMessage(existing);
+      const next = tx.prepare("SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM v3_bot_messages WHERE bot_key = ?").get(String(botKey));
+      const timestamp = finiteInt(now(), Date.now());
+      tx.prepare(`INSERT INTO v3_bot_messages
+        (bot_key, seq, message_id, role, content, revision, status, metadata_json, created_at_ms, updated_at_ms)
+        VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`)
+        .run(String(botKey), Number(next.next_seq), String(messageId), String(role ?? "assistant"), String(content ?? ""), String(status ?? "final"), JSON.stringify(metadata ?? {}), timestamp, timestamp);
+      return rowToMessage(tx.prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND seq = ?").get(String(botKey), Number(next.next_seq)));
+    });
+  }
+
+  function patchMessage({ botKey, messageId, content, status, metadataPatch } = {}) {
+    if (botKey == null || messageId == null) throw new TypeError("botKey and messageId are required");
+    return writeTx(store, (tx) => {
+      const old = tx.prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND message_id = ?").get(String(botKey), String(messageId));
+      if (!old) return null;
+      const metadata = { ...parseMetadata(old.metadata_json), ...(metadataPatch && typeof metadataPatch === "object" ? metadataPatch : {}) };
+      const timestamp = Math.max(finiteInt(now(), Date.now()), Number(old.updated_at_ms) + 1);
+      tx.prepare(`UPDATE v3_bot_messages
+        SET content = ?, status = ?, metadata_json = ?, revision = revision + 1, updated_at_ms = ?
+        WHERE bot_key = ? AND message_id = ?`)
+        .run(content === undefined ? old.content : String(content), status === undefined ? old.status : String(status), JSON.stringify(metadata), timestamp, String(botKey), String(messageId));
+      return rowToMessage(tx.prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND message_id = ?").get(String(botKey), String(messageId)));
+    });
+  }
+
+  function getDelta({ botKey, afterSeq = 0, updatedSinceMs = 0, limit = 100, ifNoneMatch = null } = {}) {
+    if (botKey == null) throw new TypeError("botKey is required");
+    const key = String(botKey);
+    const after = finiteInt(afterSeq, 0, 0);
+    const since = finiteInt(updatedSinceMs, 0, 0);
+    const pageSize = finiteInt(limit, 100, 0);
+    const latest = db.prepare("SELECT COALESCE(MAX(seq), 0) AS latest_seq, COALESCE(SUM(revision), 0) AS max_revision_sum FROM v3_bot_messages WHERE bot_key = ?").get(key);
+    const latestSeq = Number(latest.latest_seq);
+    const etag = calculateEtag(key, latestSeq, Number(latest.max_revision_sum));
+    const newRows = db.prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?").all(key, after, pageSize);
+    const updatedRows = db.prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND updated_at_ms > ? AND seq <= ? ORDER BY seq ASC LIMIT ?").all(key, since, after, pageSize);
+    if (ifNoneMatch != null && String(ifNoneMatch) === etag && newRows.length === 0 && updatedRows.length === 0) {
+      return { notModified: true, etag, latestSeq, messages: [], updatedMessages: [] };
+    }
+    return {
+      notModified: false,
+      etag,
+      latestSeq,
+      messages: newRows.map(rowToMessage),
+      updatedMessages: updatedRows.map(rowToMessage),
+    };
+  }
+
+  return { appendMessage, patchMessage, getDelta };
+}
+
+/** Fast provisional report plus an optional asynchronous in-place refinement. */
+export function createTwoPhaseReporter({ messageStore, onBroadcast, refineFn = null, refineTimeoutMs = 5_000, now = () => Date.now() } = {}) {
+  if (!messageStore?.appendMessage || !messageStore?.patchMessage) throw new TypeError("messageStore is required");
+  const broadcast = typeof onBroadcast === "function" ? onBroadcast : () => {};
+  function reportWorkerEvent({ botKey, reportId, eventKind, title, rawConclusion, threadUrl, metadata = {} } = {}) {
+    const started = now();
+    const message = messageStore.appendMessage({
+      botKey,
+      messageId: `report:${String(botKey)}:${String(reportId)}`,
+      role: "assistant",
+      content: [title, rawConclusion].filter((x) => x != null && String(x) !== "").join("\n"),
+      status: "provisional",
+      metadata: { ...metadata, reportId, eventKind, threadUrl },
+    });
+    try { broadcast({ type: "proactive_fast", botKey, seq: message.seq, message }); } catch {}
+    const fastMs = Math.max(0, Number(now()) - Number(started));
+    let refinementPromise = Promise.resolve(null);
+    if (typeof refineFn === "function") {
+      refinementPromise = Promise.resolve().then(async () => {
+        let timedOut = false;
+        let timeoutHandle;
+        const timeout = Math.max(1, finiteInt(refineTimeoutMs, 5_000, 1));
+        let refined;
+        try {
+          refined = await Promise.race([
+            Promise.resolve().then(() => refineFn({ botKey, reportId, eventKind, title, rawConclusion, threadUrl, metadata, message })),
+            new Promise((resolve) => { timeoutHandle = setTimeout(() => { timedOut = true; resolve(null); }, timeout); }),
+          ]);
+        } finally {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+        }
+        if (timedOut || refined == null) return null;
+        const patch = typeof refined === "string" ? { content: refined } : refined;
+        const updated = messageStore.patchMessage({
+          botKey,
+          messageId: message.messageId,
+          content: patch.content === undefined ? message.content : patch.content,
+          status: patch.status === undefined ? "refined" : patch.status,
+          metadataPatch: patch.metadataPatch || patch.metadata,
+        });
+        if (updated) {
+          try { broadcast({ type: "proactive_refined", botKey, seq: updated.seq, revision: updated.revision, message: updated }); } catch {}
+        }
+        return updated;
+      }).catch(() => null);
+    }
+    return { message, fastMs, refinementPromise };
+  }
+  return { reportWorkerEvent };
+}
+
+function percentile(values, p) {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1))];
+}
+
+/** Reusable HTTP/HTTPS keep-alive agents with endpoint latency metrics. */
+export function createKeepAliveAgentPool({ maxSockets = 16, keepAliveMsecs = 30_000 } = {}) {
+  const agents = {
+    http: new http.Agent({ keepAlive: true, maxSockets: finiteInt(maxSockets, 16, 1), keepAliveMsecs: finiteInt(keepAliveMsecs, 30_000, 0) }),
+    https: new https.Agent({ keepAlive: true, maxSockets: finiteInt(maxSockets, 16, 1), keepAliveMsecs: finiteInt(keepAliveMsecs, 30_000, 0) }),
+  };
+  const metrics = new Map();
+  function getAgent(url) {
+    const protocol = url instanceof URL ? url.protocol : new URL(String(url)).protocol;
+    if (protocol === "http:") return agents.http;
+    if (protocol === "https:") return agents.https;
+    throw new TypeError(`unsupported URL protocol: ${protocol}`);
+  }
+  function recordMetric(endpoint, { ttftMs = 0, totalMs = 0, ok = false } = {}) {
+    const key = String(endpoint);
+    if (!metrics.has(key)) metrics.set(key, []);
+    metrics.get(key).push({ ttftMs: Math.max(0, Number(ttftMs) || 0), totalMs: Math.max(0, Number(totalMs) || 0), ok: Boolean(ok) });
+  }
+  function summarize(rows) {
+    const n = rows.length;
+    return {
+      count: n,
+      okCount: rows.reduce((sum, row) => sum + (row.ok ? 1 : 0), 0),
+      successRate: n ? rows.reduce((sum, row) => sum + (row.ok ? 1 : 0), 0) / n : 0,
+      p50Ms: percentile(rows.map((row) => row.totalMs), 0.5),
+      p95Ms: percentile(rows.map((row) => row.totalMs), 0.95),
+      p50: percentile(rows.map((row) => row.totalMs), 0.5),
+      p95: percentile(rows.map((row) => row.totalMs), 0.95),
+      ttftP50Ms: percentile(rows.map((row) => row.ttftMs), 0.5),
+      ttftP95Ms: percentile(rows.map((row) => row.ttftMs), 0.95),
+    };
+  }
+  function getStats() {
+    const result = {};
+    const all = [];
+    for (const [endpoint, rows] of metrics) { result[endpoint] = summarize(rows); all.push(...rows); }
+    result.total = summarize(all);
+    return result;
+  }
+  function destroy() { agents.http.destroy(); agents.https.destroy(); }
+  return { getAgent, recordMetric, getStats, destroy };
+}
+
+/** 24 ms SSE token micro-batcher preserving control-frame order. */
+export function createSseDeltaBatcher({ flushIntervalMs = 24, maxBatchBytes = 512, onFlush } = {}) {
+  if (typeof onFlush !== "function") throw new TypeError("onFlush is required");
+  const interval = Math.max(1, finiteInt(flushIntervalMs, 24, 1));
+  const maxBytes = Math.max(1, finiteInt(maxBatchBytes, 512, 1));
+  let chunks = [];
+  let bytes = 0;
+  let timer = null;
+  let closed = false;
+  function clearTimer() { if (timer !== null) { clearTimeout(timer); timer = null; } }
+  function emit(frame) { try { onFlush(frame); } catch {} }
+  function flush() {
+    if (!chunks.length) { clearTimer(); return null; }
+    clearTimer();
+    const frame = { type: "delta", text: chunks.join(""), mergedChunks: chunks.length };
+    chunks = []; bytes = 0; emit(frame); return frame;
+  }
+  function schedule() { if (timer === null) timer = setTimeout(() => { timer = null; flush(); }, interval); }
+  function pushDelta(text) {
+    if (closed) return false;
+    const value = String(text ?? "");
+    if (!value) return true;
+    chunks.push(value); bytes += Buffer.byteLength(value);
+    if (bytes >= maxBytes) flush(); else schedule();
+    return true;
+  }
+  function pushControl(frame) {
+    if (closed) return false;
+    flush();
+    emit(frame);
+    return true;
+  }
+  function close() { if (closed) return; flush(); clearTimer(); closed = true; }
+  return { pushDelta, pushControl, flush, close };
+}
+
+/** TTL-scoped, single-flight MCP session reuse pool. */
+export function createMcpSessionPool({ createSession, ttlMs = 300_000, now = () => Date.now() } = {}) {
+  if (typeof createSession !== "function") throw new TypeError("createSession is required");
+  const sessions = new Map();
+  const pending = new Map();
+  const ttl = Math.max(1, finiteInt(ttlMs, 300_000, 1));
+  async function getSession(environmentId) {
+    const key = String(environmentId);
+    const current = sessions.get(key);
+    const timestamp = Number(now());
+    if (current && timestamp - current.createdAt < ttl) return current.session;
+    if (pending.has(key)) return pending.get(key);
+    const promise = Promise.resolve().then(() => createSession(environmentId)).then((session) => {
+      sessions.set(key, { session, createdAt: Number(now()) });
+      pending.delete(key);
+      return session;
+    }, (error) => {
+      pending.delete(key);
+      sessions.delete(key);
+      throw error;
+    });
+    pending.set(key, promise);
+    return promise;
+  }
+  function invalidate(environmentId) { sessions.delete(String(environmentId)); }
+  async function call(environmentId, fn) {
+    const key = String(environmentId);
+    const session = await getSession(key);
+    try { return await fn(session); } catch (error) { invalidate(key); throw error; }
+  }
+  function clear() { sessions.clear(); pending.clear(); }
+  return { getSession, get: getSession, getOrCreate: getSession, acquire: getSession, call, withSession: call, execute: call, invalidate, clear, size: () => sessions.size };
+}
+
+/** Bounded concurrent worker polling with per-worker exponential backoff. */
+export function createBoundedConcurrentPoller({ maxConcurrency = 4, baseBackoffMs = 5_000, maxBackoffMs = 120_000, now = () => Date.now() } = {}) {
+  const concurrency = Math.max(1, finiteInt(maxConcurrency, 4, 1));
+  const base = Math.max(1, finiteInt(baseBackoffMs, 5_000, 1));
+  const max = Math.max(base, finiteInt(maxBackoffMs, 120_000, base));
+  const failures = new Map();
+  const keyOf = (worker) => String(worker?.key ?? `${worker?.envId ?? worker?.environmentId ?? ""}:${worker?.threadId ?? ""}`);
+  async function poll(workers, workerFn) {
+    if (!Array.isArray(workers)) throw new TypeError("workers must be an array");
+    if (typeof workerFn !== "function") throw new TypeError("workerFn is required");
+    const output = new Array(workers.length);
+    let cursor = 0;
+    async function consume() {
+      while (true) {
+        const index = cursor++;
+        if (index >= workers.length) return;
+        const worker = workers[index];
+        const key = keyOf(worker);
+        const state = failures.get(key) || { count: 0, nextAt: 0 };
+        const currentTime = Number(now());
+        if (currentTime < state.nextAt) {
+          output[index] = { worker, skipped: true, retryAtMs: state.nextAt };
+          continue;
+        }
+        try {
+          const value = await workerFn(worker);
+          failures.delete(key);
+          output[index] = { worker, ok: true, value };
+        } catch (error) {
+          const count = state.count + 1;
+          const delay = Math.min(max, base * (2 ** Math.min(count - 1, 30)));
+          failures.set(key, { count, nextAt: Number(now()) + delay, lastError: error });
+          output[index] = { worker, ok: false, error, retryAtMs: Number(now()) + delay };
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(concurrency, workers.length) }, () => consume()));
+    return output;
+  }
+  return {
+    poll,
+    pollWorkers: poll,
+    run: poll,
+    scan: poll,
+    getBackoff(worker) { return failures.get(keyOf(worker)) || { count: 0, nextAt: 0 }; },
+    reset(worker) { failures.delete(keyOf(worker)); },
+    resetAll() { failures.clear(); },
+  };
+}
