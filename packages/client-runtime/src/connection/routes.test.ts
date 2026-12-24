@@ -281,6 +281,27 @@ describe("learned routes", () => {
     ).toBeNull();
   });
 
+  it("never learns RFC 2544 fake-IP routes and ignores previously saved learned fake-IP routes", () => {
+    expect(
+      mergeLearnedRoutes({
+        entry: relayOnly,
+        activeRoute: RELAY,
+        reported: [
+          { httpBaseUrl: "http://198.18.0.1:3773/" },
+          { httpBaseUrl: "http://198.19.12.34:3773/" },
+        ],
+        allowInsecure: true,
+      }),
+    ).toBeNull();
+
+    const staleFakeIp = learned(
+      `learned:${ENVIRONMENT_ID}:http://198.18.0.1:3773`,
+      "http://198.18.0.1:3773/",
+    );
+    const entry = entryWithRoutes(relayOnly, [staleFakeIp, LAN, RELAY]);
+    expect(ids(usableRoutes(entry))).toEqual(["lan", "relay"]);
+  });
+
   it("removes learned routes along with the route whose credential they borrow", () => {
     const overRelay = mergeLearnedRoutes({
       entry: relayOnly,

@@ -40,7 +40,11 @@ function createResizeDrag<T extends HTMLElement>() {
   const flush = () => {
     const active = drag;
     if (!active) return;
-    const delta = (active.pendingX - active.startX) * (active.session.edge === "left" ? -1 : 1);
+    const isSwappedInline =
+      active.target.ownerDocument.documentElement.dataset.t3PanelsSwapped === "true" &&
+      Boolean(active.target.closest('[data-preview-panel-mode="inline"]'));
+    const delta =
+      (active.pendingX - active.startX) * ((active.session.edge === "left") !== isSwappedInline ? -1 : 1);
     if (Math.abs(delta) > 2) active.moved = true;
     const rawWidth = active.session.width + delta;
     active.width = active.session.resize(clampToBounds(rawWidth, active.session.bounds), rawWidth);

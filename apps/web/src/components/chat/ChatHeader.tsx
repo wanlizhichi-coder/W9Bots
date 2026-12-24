@@ -101,7 +101,7 @@ export const ChatHeader = memo(function ChatHeader({
   const iconFallbacks = useProjectIconFallbacks(activeProject, projectGroupingSettings);
   const activeProjectName = activeProject
     ? activeProject.isScratch
-      ? gt`No project`
+      ? "individ"
       : resolveProjectDisplayTitle(activeProject, projects, projectGroupingSettings)
     : undefined;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
@@ -277,19 +277,12 @@ export const ChatHeader = memo(function ChatHeader({
     }
   };
   const projectLabel = activeProject ? (
-    <>
-      <ProjectFavicon
-        project={activeProject}
-        fallbackProjects={iconFallbacks}
-        className="size-3.5"
-      />
-      <MiddleTruncate
-        data-slot="workspace-breadcrumb-text"
-        value={activeProjectName ?? ""}
-        showTitle={false}
-        variant="cap-aligned"
-      />
-    </>
+    <MiddleTruncate
+      data-slot="workspace-breadcrumb-text"
+      value={activeProjectName ?? ""}
+      showTitle={false}
+      variant="cap-aligned"
+    />
   ) : null;
   return (
     <div

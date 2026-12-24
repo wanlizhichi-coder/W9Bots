@@ -33,6 +33,7 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
   const gt = useGT();
   const messages = useMessages();
   const size = props.size ?? "sm";
+  return null;
   const accessDisplay = props.accessDisplay ?? "label";
   const composerFloatingLayerProps = useComposerMenuProps();
   const [open, setOpen] = useComposerMenuState(props.hidden);

@@ -392,9 +392,19 @@ function SidebarThreadTooltip({
             ) : null}
             <div
               className="min-w-0 truncate text-foreground/75"
-              dir={textDirection(projectDisplayName)}
+              dir={textDirection(
+                (project as { isScratch?: boolean } | undefined)?.isScratch ||
+                  projectDisplayName === "无项目" ||
+                  projectDisplayName === "No project"
+                  ? "individ"
+                  : projectDisplayName,
+              )}
             >
-              {projectDisplayName}
+              {(project as { isScratch?: boolean } | undefined)?.isScratch ||
+              projectDisplayName === "无项目" ||
+              projectDisplayName === "No project"
+                ? "individ"
+                : projectDisplayName}
             </div>
           </div>
         ) : null}
@@ -862,7 +872,7 @@ export function ThreadTopStatusLabel(props: {
         ? (thread.latestRun?.completedAt ?? null)
         : null;
   return (
-    <span className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}>
+    <span data-t3-thread-status={topStatus.icon} className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}>
       <TopStatusIcon icon={topStatus.icon} />
       {/* Not a live region: a collapsed sidebar is inert, so
           BackgroundThreadAnnouncer and the open thread's
@@ -1123,16 +1133,19 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     ? resolveThreadCurrentPullRequestLink(thread.pullRequests)
     : null;
 
-  const { isUnread, status, isWoke, topStatus } = resolveSidebarThreadStatus(
+  const isBotGroupThread = thread.group?.id.startsWith("captain-") === true;
+  const resolvedRowStatus = resolveSidebarThreadStatus(
     thread,
     lastVisitedAt,
     props.wokeAt,
     gt,
   );
+  const { isUnread, status, isWoke } = resolvedRowStatus;
+  const topStatus = isBotGroupThread ? null : resolvedRowStatus.topStatus;
   const shouldRecede = shouldRecedeThreadListRow({
-    status,
-    isUnread,
-    isWoke,
+    status: isBotGroupThread ? "ready" : status,
+    isUnread: isBotGroupThread ? false : isUnread,
+    isWoke: isBotGroupThread ? false : isWoke,
     isActive: props.isActive,
     isSelected,
   });
@@ -1625,7 +1638,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     },
   )}`;
   const subagentsBadge =
-    runningSubagents > 0 ? (
+    !isBotGroupThread && runningSubagents > 0 ? (
       <SharedTooltipTrigger
         render={
           <span
@@ -1651,18 +1664,25 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     switch (token.id) {
       case "projectIcon":
         return projectFavicon;
-      case "projectName":
-        return props.projectDisplayName ? (
+      case "projectName": {
+        const displayName =
+          props.project?.isScratch ||
+          props.projectDisplayName === "无项目" ||
+          props.projectDisplayName === "No project"
+            ? "individ"
+            : props.projectDisplayName;
+        return displayName ? (
           <span
             className={cn(
               "truncate font-normal text-secondary-label text-xs",
               sidebarRowItemFlexClassName(token, titleStretches),
             )}
-            dir={textDirection(props.projectDisplayName)}
+            dir={textDirection(displayName)}
           >
-            {props.projectDisplayName}
+            {displayName}
           </span>
         ) : null;
+      }
       case "environment":
         if (props.environmentLabel === null) return null;
         return token.form === "compact" ? (
@@ -1982,7 +2002,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         >
           {/* `contents` keeps one-line rows a single flex row. */}
           <div className={multiline ? "flex h-6 min-w-0 items-center gap-2.5" : "contents"}>
-            {inFolder ? null : (
+            {inFolder || !shows("projectIcon") ? null : (
               <span
                 className={cn(
                   "flex shrink-0 items-center transition-opacity",
@@ -1999,7 +2019,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 ) : null}
               </span>
             )}
-            {outline ? projectFavicon : null}
+            {outline && shows("projectIcon") ? projectFavicon : null}
             {draftIndicator}
             {title}
             {outline ? (
@@ -2048,7 +2068,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       <PendingSyncLabel />
                     </span>
                   ) : variantAction === "unsnooze" && props.snoozedUntil !== null ? (
-                    <span className="inline-flex items-center gap-1 text-xs text-info-foreground tabular-nums">
+                    <span data-t3-thread-status="snooze" className="inline-flex items-center gap-1 text-xs text-info-foreground tabular-nums">
                       {/* The clock tells a wake time from an age at a glance. */}
                       <AlarmClockIcon aria-hidden className="size-3" />
                       <SnoozeWakeLabel snoozedUntil={props.snoozedUntil} />
@@ -2057,13 +2077,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     // Folder rows have no status line, so the status takes the time slot.
                     // Outline rows keep the room for the title and show the icon alone.
                     <span
+                      data-t3-thread-status={topStatus.icon}
                       className={cn(
                         "inline-flex items-center gap-1 text-xs font-medium",
                         topStatus.className,
                       )}
                     >
                       <TopStatusIcon icon={topStatus.icon} />
-                      {outline ? null : topStatus.label}
+                      {topStatus.label}
                     </span>
                   ) : outline ? null : (
                     <span className="text-xs">
@@ -2135,14 +2156,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     ) : null}
                     {props.settlementSupported ? (
                       <SharedTooltipTrigger
-                        side="right"
                         render={
                           <button
                             type="button"
                             aria-label={gt`Settle thread`}
                             onClick={handleSettleClick}
                             onPointerDown={handleActionPointerDown}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-2 text-xs text-muted-foreground hover:text-foreground"
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
                           />
                         }
                         label={
@@ -2152,6 +2172,40 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                         }
                       >
                         <CheckIcon className="size-3" />
+                      </SharedTooltipTrigger>
+                    ) : null}
+                    {showSnoozeButton ? (
+                      <SharedTooltipTrigger
+                        side="right"
+                        render={
+                          <button
+                            type="button"
+                            aria-label="无限期待处理"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              handleSnoozePreset({ snoozedUntil: "9999-12-31T23:59:59.000Z" });
+                            }}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                          />
+                        }
+                        label="无限期待处理"
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth={2}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          className="size-3.5"
+                          aria-hidden
+                        >
+                          <path d="M6 16c5 0 7-8 12-8a4 4 0 0 1 0 8c-5 0-7-8-12-8a4 4 0 1 0 0 8" />
+                        </svg>
                       </SharedTooltipTrigger>
                     ) : null}
                   </span>
@@ -2308,14 +2362,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     ) : null}
                     {props.settlementSupported ? (
                       <SharedTooltipTrigger
-                        side="right"
                         render={
                           <button
                             type="button"
                             aria-label={gt`Settle thread`}
                             onClick={handleSettleClick}
                             onPointerDown={handleActionPointerDown}
-                            className="-mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
                           />
                         }
                         label={
@@ -2326,6 +2379,40 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       >
                         <CheckIcon className="size-3.5" />
                         <T>Settle</T>
+                      </SharedTooltipTrigger>
+                    ) : null}
+                    {showSnoozeButton ? (
+                      <SharedTooltipTrigger
+                        side="right"
+                        render={
+                          <button
+                            type="button"
+                            aria-label="无限期待处理"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              handleSnoozePreset({ snoozedUntil: "9999-12-31T23:59:59.000Z" });
+                            }}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                            className="-mr-1 inline-flex h-full cursor-pointer items-center gap-0.5 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                          />
+                        }
+                        label="无限期待处理"
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth={2}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          className="size-3.5"
+                          aria-hidden
+                        >
+                          <path d="M6 16c5 0 7-8 12-8a4 4 0 0 1 0 8c-5 0-7-8-12-8a4 4 0 1 0 0 8" />
+                        </svg>
                       </SharedTooltipTrigger>
                     ) : null}
                   </span>

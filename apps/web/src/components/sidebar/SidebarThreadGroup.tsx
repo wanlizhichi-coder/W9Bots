@@ -311,8 +311,9 @@ export function SidebarThreadGroup(props: {
     if (!snoozed) setPresets(resolveSnoozePresets(now, props.timestampFormat, environmentId, m));
   };
   const sharedWake = props.outline.sharedWakeAt;
+  const isBotGroup = group.id.startsWith("captain-");
   const localLastVisitedAtById = useUiStateStore((state) =>
-    collapsed ? state.threadLastVisitedAtById : null,
+    collapsed && !isBotGroup ? state.threadLastVisitedAtById : null,
   );
   const headingStatus = localLastVisitedAtById
     ? resolveHeadingStatus(members, localLastVisitedAtById)
@@ -434,6 +435,7 @@ export function SidebarThreadGroup(props: {
           </span>
         ) : null}
         <span
+          data-t3-group-status={status ? status.icon : undefined}
           className={cn(
             "flex min-w-3 justify-center text-xs font-normal text-secondary-label tabular-nums not-any-pointer-coarse:group-has-[[data-sidebar-action-for]:focus-visible]/thread-group:opacity-0 not-any-pointer-coarse:group-any-hover/thread-group:opacity-0",
             menuOpen && "not-any-pointer-coarse:opacity-0",

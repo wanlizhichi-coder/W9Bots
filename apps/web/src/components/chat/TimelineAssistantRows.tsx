@@ -65,14 +65,28 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
               void reading.then(() => toastReadAloudError(readAloudId, gt`Could not read aloud`));
           }}
         >
-          <AssistantCitationSource
-            messageId={row.message.id}
-            {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
-            itemKey={row.id}
-            request={ctx.citationRequest}
-            listRef={ctx.listRef}
-          >
-            <ChatMarkdown
+          {row.message.streaming &&
+          text.trim().length === 0 &&
+          row.projectedItem === undefined ? (
+            <span
+              data-w9-bot-typing="true"
+              role="status"
+              aria-label="正在回复"
+              className="w9-typing-dots"
+            >
+              <span />
+              <span />
+              <span />
+            </span>
+          ) : (
+            <AssistantCitationSource
+              messageId={row.message.id}
+              {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
+              itemKey={row.id}
+              request={ctx.citationRequest}
+              listRef={ctx.listRef}
+            >
+              <ChatMarkdown
               text={messageText}
               renderInsights
               previewMarkdownFences
@@ -108,7 +122,8 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
               onImageExpand={ctx.onImageExpand}
               mediaSizes={row.message.mediaSizes}
             />
-          </AssistantCitationSource>
+            </AssistantCitationSource>
+          )}
         </div>
         {!row.showAssistantMeta &&
         !row.assistantMetaBelow &&

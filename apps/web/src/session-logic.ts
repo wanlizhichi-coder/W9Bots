@@ -900,7 +900,7 @@ export function selectMessageImageResources(
   for (const attachment of attachments ?? []) {
     if (!isImageAttachment(attachment)) continue;
     const previewUrl = attachment.previewUrl;
-    if (previewUrl?.startsWith("blob:") || previewUrl?.startsWith("data:")) continue;
+    if (previewUrl?.startsWith("blob:") || previewUrl?.startsWith("data:") || previewUrl?.startsWith("http://") || previewUrl?.startsWith("https://")) continue;
     attachmentIds.add(attachment.id);
   }
   return attachmentIds.size === 0

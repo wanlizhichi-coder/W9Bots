@@ -736,6 +736,412 @@
     </script>
     <!-- vite.config.ts stamps the web build's channel into this title. -->
     <title>T3 Code</title>
+    <style data-t3-custom-frontend-patch>
+      /* 1. Hide project icon in chat header breadcrumb */
+      [data-chat-header] nav ol > li:not([aria-current="page"]):first-child > :is(button, span) > :not([data-slot="workspace-breadcrumb-text"]):not([data-parent-breadcrumb-ellipsis]) {
+        display: none !important;
+      }
+
+      /* 2. Hide composer bottom-left attach file/folder button */
+      [data-chat-composer-footer="true"] > :not([data-chat-composer-actions="right"]) {
+        display: none !important;
+      }
+
+      /* 2b. Hide composer permissions / runtime-mode button ("完全访问" / "Full access") */
+      [data-composer-context-control][aria-label^="权限："],
+      [data-composer-context-control][aria-label^="Permissions:"],
+      button[data-composer-context-control].ms-auto,
+      [data-composer-shortcut="composer.mode"][aria-label^="权限："],
+      [data-composer-shortcut="composer.mode"][aria-label^="Permissions:"] {
+        display: none !important;
+      }
+
+      /* 3. Reserve extra right padding for the 4th (swap) top-right toolbar button */
+      [data-right-panel-tabbar] {
+        padding-right: 9rem;
+      }
+      div:has(> [data-chat-column]):not(:has(> [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"]))) [data-chat-header] > div:last-child {
+        padding-right: 9rem !important;
+      }
+
+      /* 4. Swap middle chat panel and right inline panel when enabled */
+      html[data-t3-panels-swapped="true"] div:has(> [data-chat-column][data-chat-column-maximized-away="false"]):has(> [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"]) {
+        flex-direction: row-reverse !important;
+      }
+      html[data-t3-panels-swapped="true"] div:has(> [data-chat-column][data-chat-column-maximized-away="false"]) > [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"] {
+        border-left-width: 0 !important;
+        border-right-width: 1px !important;
+      }
+      html[data-t3-panels-swapped="true"] div:has(> [data-chat-column][data-chat-column-maximized-away="false"]) > [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"] > [role="separator"] {
+        left: auto !important;
+        right: 0 !important;
+      }
+      html[data-t3-panels-swapped="true"] div:has(> [data-chat-column][data-chat-column-maximized-away="false"]) > [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"] > [role="separator"] > span {
+        left: auto !important;
+        right: 0 !important;
+        transform: translateX(50%) !important;
+      }
+      html[data-t3-panels-swapped="true"] div:has(> [data-chat-column][data-chat-column-maximized-away="false"]) > [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"] [data-right-panel-tabbar] {
+        padding-right: 0.75rem !important;
+      }
+      html[data-t3-panels-swapped="true"] [data-sidebar-state="collapsed"]:not([data-sidebar-drag-state="expanded"]) div:has(> [data-chat-column][data-chat-column-maximized-away="false"]) > [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"] [data-right-panel-tabbar],
+      html[data-t3-panels-swapped="true"] [data-sidebar-drag-state="collapsed"] div:has(> [data-chat-column][data-chat-column-maximized-away="false"]) > [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"] [data-right-panel-tabbar] {
+        padding-left: var(--workspace-titlebar-content-left) !important;
+      }
+      html[data-t3-panels-swapped="true"] div:has(> [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"]) > [data-chat-column][data-chat-column-maximized-away="false"] [data-chat-header] {
+        padding-left: 1rem !important;
+      }
+      html[data-t3-panels-swapped="true"] div:has(> [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"]) > [data-chat-column][data-chat-column-maximized-away="false"] [data-chat-header] > [data-workspace-titlebar-controls] {
+        right: calc(var(--workspace-controls-right, 0.75rem) + 8rem) !important;
+      }
+      html[data-t3-panels-swapped="true"] div:has(> [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"]) > [data-chat-column][data-chat-column-maximized-away="false"] [data-chat-header] > div:last-child {
+        padding-right: 10.5rem !important;
+      }
+
+      /* 5. Slightly enlarge sidebar thread status indicators */
+      [data-sidebar-row] [data-t3-thread-status] {
+        font-size: 0.8125rem !important;
+        line-height: 1.2 !important;
+        font-weight: 500 !important;
+        gap: 0.25rem !important;
+        white-space: nowrap !important;
+      }
+      [data-sidebar-row] [data-t3-thread-status] svg {
+        width: 0.9375rem !important;
+        height: 0.9375rem !important;
+        transform: none !important;
+      }
+      [data-sidebar-row] [data-t3-thread-status="snooze"] {
+        font-size: 0.78125rem !important;
+        gap: 0.2rem !important;
+      }
+      [data-sidebar-row] [data-t3-thread-status="snooze"] svg {
+        width: 0.875rem !important;
+        height: 0.875rem !important;
+      }
+      [data-testid="sidebar-row-outline"] [data-t3-thread-status],
+      [data-testid="sidebar-row-folder"] [data-t3-thread-status],
+      [data-testid="sidebar-row-slim"] [data-t3-thread-status] {
+        font-size: 0.78125rem !important;
+        gap: 0.2rem !important;
+      }
+      [data-testid="sidebar-row-outline"] [data-t3-thread-status] svg,
+      [data-testid="sidebar-row-folder"] [data-t3-thread-status] svg,
+      [data-testid="sidebar-row-slim"] [data-t3-thread-status] svg {
+        width: 0.875rem !important;
+        height: 0.875rem !important;
+      }
+      [data-t3-group-status] {
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+      }
+      [data-t3-group-status] svg {
+        width: 0.9375rem !important;
+        height: 0.9375rem !important;
+        transform: none !important;
+      }
+
+      /* 6. Replace cached "无项目" / "No project" text with "individ" in chat header breadcrumb */
+      [data-t3-individ-label="true"] {
+        font-size: 0 !important;
+        line-height: 0 !important;
+      }
+      [data-t3-individ-label="true"] > * {
+        display: none !important;
+      }
+      [data-t3-individ-label="true"]::after {
+        content: "individ";
+        font-size: var(--t3-individ-fs, var(--text-sm, 0.875rem));
+        line-height: var(--t3-individ-lh, 1.25rem);
+      }
+
+      /* 7. Bot threads in native ChatView: keep T3 native user bubble untouched; give Bot replies the exact same native bubble geometry (rounded-2xl / p-3 / max-w-[80%]) with a distinct soft tinted surface */
+      [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"] {
+        width: fit-content;
+        max-width: 80%;
+        border-radius: 1rem;
+        padding: 0.75rem;
+        border: none;
+        box-shadow: none;
+        background-color: color-mix(in srgb, var(--primary) 9%, var(--background));
+        color: var(--message-foreground, var(--foreground));
+      }
+      html.dark [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"],
+      .dark [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"] {
+        background-color: color-mix(in srgb, var(--primary) 16%, var(--background));
+      }
+      [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"] .chat-markdown > :first-child {
+        margin-top: 0;
+      }
+      [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"] .chat-markdown > :last-child {
+        margin-bottom: 0;
+      }
+      [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"]:has([data-w9-bot-typing="true"]) {
+        padding: 0.75rem 0.9375rem;
+        min-height: 2.5rem;
+        display: inline-flex;
+        align-items: center;
+      }
+      /* 7b. Subtle bubble entrance micro-animations, strictly scoped to Bot threads.
+         User bubbles receive ONLY the entrance animation — never override native color, border, radius, padding or geometry. */
+      [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"] {
+        animation: w9-bot-bubble-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+      [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="user"] > div > [data-thread-find-text="true"] {
+        animation: w9-user-bubble-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+      @keyframes w9-bot-bubble-in {
+        from {
+          opacity: 0;
+          transform: translateY(6px) scale(0.985);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0) scale(1);
+        }
+      }
+      @keyframes w9-user-bubble-in {
+        from {
+          opacity: 0;
+          transform: translateY(5px) scale(0.99);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0) scale(1);
+        }
+      }
+      .w9-typing-dots {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.3125rem;
+        height: 1rem;
+      }
+      .w9-typing-dots > span {
+        width: 0.4375rem;
+        height: 0.4375rem;
+        border-radius: 9999px;
+        background-color: color-mix(in srgb, var(--message-foreground, var(--foreground)) 52%, transparent);
+        animation: w9-typing-bounce 1.25s infinite ease-in-out both;
+      }
+      .w9-typing-dots > span:nth-child(2) {
+        animation-delay: 0.16s;
+      }
+      .w9-typing-dots > span:nth-child(3) {
+        animation-delay: 0.32s;
+      }
+      @keyframes w9-typing-bounce {
+        0%, 80%, 100% {
+          transform: translateY(0) scale(0.82);
+          opacity: 0.38;
+        }
+        40% {
+          transform: translateY(-3px) scale(1);
+          opacity: 0.92;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .w9-typing-dots > span {
+          animation: none;
+          opacity: 0.65;
+        }
+        [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"],
+        [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="user"] > div > [data-thread-find-text="true"] {
+          animation: none !important;
+        }
+      }
+    </style>
+    <script data-t3-custom-frontend-swap>
+      (() => {
+        const MAP_KEY = "t3code:custom-swap-panels-by-thread:v2";
+        const getThreadKey = () => {
+          const hash = window.location.hash || "";
+          const raw = hash.startsWith("#/")
+            ? (hash.split("#")[1] || "/").split("?")[0]
+            : window.location.pathname || "/";
+          return raw.replace(/^\/threads(?=\/[^/]+\/[^/]+(?:\/|$))/, "").replace(/\/+$/, "") || "/";
+        };
+        const readMap = () => {
+          try {
+            const raw = localStorage.getItem(MAP_KEY);
+            if (!raw) return {};
+            const parsed = JSON.parse(raw);
+            return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+          } catch {
+            return {};
+          }
+        };
+        const writeMap = (map) => {
+          try {
+            localStorage.setItem(MAP_KEY, JSON.stringify(map));
+          } catch {}
+        };
+        const isCurrentSwapped = () => readMap()[getThreadKey()] === true;
+        const slotRects = new WeakMap();
+        const layoutTimers = new Set();
+        let layoutRaf1 = 0;
+        let layoutRaf2 = 0;
+        let lastAppliedKey = null;
+        let lastAppliedSwapped = null;
+        const dispatchResize = () => window.dispatchEvent(new Event("resize"));
+        const syncSlotRects = (force) => {
+          const slots = document.querySelectorAll("[data-browser-surface-slot]");
+          let changed = false;
+          slots.forEach((slot) => {
+            const r = slot.getBoundingClientRect();
+            const sig = `${Math.round(r.x)},${Math.round(r.y)},${Math.round(r.width)},${Math.round(r.height)}`;
+            if (slotRects.get(slot) !== sig) {
+              slotRects.set(slot, sig);
+              changed = true;
+            }
+          });
+          if (force || changed) dispatchResize();
+        };
+        const scheduleLayoutSync = (forceImmediate) => {
+          if (forceImmediate) syncSlotRects(true);
+          if (layoutRaf1) cancelAnimationFrame(layoutRaf1);
+          if (layoutRaf2) cancelAnimationFrame(layoutRaf2);
+          layoutRaf1 = requestAnimationFrame(() => {
+            layoutRaf1 = 0;
+            syncSlotRects(true);
+            layoutRaf2 = requestAnimationFrame(() => {
+              layoutRaf2 = 0;
+              syncSlotRects(false);
+            });
+          });
+          layoutTimers.forEach((id) => clearTimeout(id));
+          layoutTimers.clear();
+          for (const delay of [80, 220, 450]) {
+            const id = setTimeout(() => {
+              layoutTimers.delete(id);
+              syncSlotRects(false);
+            }, delay);
+            layoutTimers.add(id);
+          }
+        };
+        const applyState = (swapped, forceSync = false) => {
+          const key = getThreadKey();
+          const swappedChanged = lastAppliedSwapped !== swapped;
+          const keyChanged = lastAppliedKey !== key;
+          lastAppliedKey = key;
+          lastAppliedSwapped = swapped;
+          document.documentElement.dataset.t3PanelsSwapped = swapped ? "true" : "false";
+          document.querySelectorAll("[data-t3-swap-panels-btn]").forEach((btn) => {
+            btn.setAttribute("aria-pressed", swapped ? "true" : "false");
+            if (swapped) btn.setAttribute("data-pressed", "");
+            else btn.removeAttribute("data-pressed");
+          });
+          if (forceSync || swappedChanged || keyChanged) scheduleLayoutSync(forceSync || swappedChanged);
+        };
+        const syncCurrentThread = () => applyState(isCurrentSwapped());
+        syncCurrentThread();
+        for (const method of ["pushState", "replaceState"]) {
+          const orig = history[method];
+          if (typeof orig === "function") {
+            history[method] = function (...args) {
+              const ret = orig.apply(this, args);
+              syncCurrentThread();
+              return ret;
+            };
+          }
+        }
+        window.addEventListener("popstate", syncCurrentThread);
+        window.addEventListener("hashchange", syncCurrentThread);
+        try {
+          window.navigation?.addEventListener?.("currententrychange", syncCurrentThread);
+        } catch {}
+        document.addEventListener(
+          "transitionend",
+          (ev) => {
+            const t = ev.target;
+            if (
+              t instanceof Element &&
+              t.matches('[data-preview-panel-mode="inline"], [data-slot^="sidebar"], [data-chat-column]')
+            ) {
+              syncSlotRects(false);
+            }
+          },
+          true,
+        );
+        const createSwapButton = (refBtn) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.dataset.t3SwapPanelsBtn = "true";
+          btn.dataset.slot = "toggle";
+          btn.className = `${refBtn.className} pointer-events-auto`;
+          btn.setAttribute("aria-label", "切换当前线程面板位置");
+          btn.title = "切换当前线程面板位置";
+          btn.innerHTML =
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-4" aria-hidden="true">' +
+            '<path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg>';
+          btn.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const key = getThreadKey();
+            const map = readMap();
+            const next = map[key] !== true;
+            if (next) map[key] = true;
+            else delete map[key];
+            writeMap(map);
+            applyState(next, true);
+          });
+          return btn;
+        };
+        let raf = 0;
+        const ensureButton = () => {
+          raf = 0;
+          const swapped = isCurrentSwapped();
+          const key = getThreadKey();
+          const stateChanged = lastAppliedSwapped !== swapped || lastAppliedKey !== key;
+          lastAppliedKey = key;
+          lastAppliedSwapped = swapped;
+          document.documentElement.dataset.t3PanelsSwapped = swapped ? "true" : "false";
+          document.querySelectorAll("[data-workspace-titlebar-controls]").forEach((bar) => {
+            const refBtn = bar.querySelector("[data-right-panel-toggle]");
+            if (!refBtn) return;
+            let btn = bar.querySelector(":scope > [data-t3-swap-panels-btn]");
+            if (!btn) {
+              btn = createSwapButton(refBtn);
+              bar.appendChild(btn);
+            }
+            btn.setAttribute("aria-pressed", swapped ? "true" : "false");
+            if (swapped) btn.setAttribute("data-pressed", "");
+            else btn.removeAttribute("data-pressed");
+          });
+          document
+            .querySelectorAll(
+              '[data-chat-header] nav ol > li:not([aria-current="page"]):first-child [data-slot="workspace-breadcrumb-text"]',
+            )
+            .forEach((el) => {
+              const txt = el.textContent?.trim() || "";
+              if (txt === "无项目" || txt === "No project") {
+                if (el.dataset.t3IndividLabel !== "true") {
+                  const cs = getComputedStyle(el);
+                  el.style.setProperty("--t3-individ-fs", cs.fontSize);
+                  el.style.setProperty("--t3-individ-lh", cs.lineHeight);
+                  el.dataset.t3IndividLabel = "true";
+                }
+              } else if (el.dataset.t3IndividLabel) {
+                delete el.dataset.t3IndividLabel;
+                el.style.removeProperty("--t3-individ-fs");
+                el.style.removeProperty("--t3-individ-lh");
+              }
+            });
+          if (stateChanged) scheduleLayoutSync(true);
+          else syncSlotRects(false);
+        };
+        const schedule = () => {
+          if (!raf) raf = requestAnimationFrame(ensureButton);
+        };
+        const start = () => {
+          ensureButton();
+          const obs = new MutationObserver(schedule);
+          obs.observe(document.body, { childList: true, subtree: true });
+        };
+        if (document.body) start();
+        else document.addEventListener("DOMContentLoaded", start, { once: true });
+      })();
+    </script>
   </head>
   <body>
     <div id="root">

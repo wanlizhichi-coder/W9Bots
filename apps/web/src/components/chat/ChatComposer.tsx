@@ -5285,7 +5285,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     "hidden sm:flex",
                 )}
               >
-                {composerAttachButton ? <div className="me-2">{composerAttachButton}</div> : null}
+                {null}
                 {keys.length > 0 ? (
                   <Button
                     type="button"

@@ -256,7 +256,11 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
               className="min-w-0 flex-1 truncate text-xs font-medium text-secondary-label"
               dir={props.projectDisplayName ? textDirection(props.projectDisplayName) : undefined}
             >
-              {props.projectDisplayName}
+              {(props.project as { isScratch?: boolean } | undefined)?.isScratch ||
+              props.projectDisplayName === "无项目" ||
+              props.projectDisplayName === "No project"
+                ? "individ"
+                : props.projectDisplayName}
             </span>
             <span
               className={cn(

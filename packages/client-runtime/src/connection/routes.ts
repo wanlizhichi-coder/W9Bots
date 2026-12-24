@@ -1,4 +1,5 @@
 import {
+  isBenchmarkingAddressHost,
   isLocalLoopbackHost,
   isPrivateNetworkHost,
   isSharedAddressSpaceHost,
@@ -335,8 +336,8 @@ export function mergeLearnedRoutes(input: {
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") continue;
     if (url.protocol === "http:" && !input.allowInsecure) continue;
-    // A loopback address names whichever device opens it, never the server.
-    if (isLocalLoopbackHost(url.hostname)) continue;
+    // A loopback or RFC 2544 proxy/TUN fake-IP address names a local interface, never a remote server.
+    if (isLocalLoopbackHost(url.hostname) || isBenchmarkingAddressHost(url.hostname)) continue;
     reported.set(url.origin, url);
     if (endpoint.kind === "tailnet") tailscaleOrigins.add(url.origin);
   }
@@ -447,10 +448,17 @@ export function sendsTokenInClear(
   );
 }
 
-/** Routes a connect may use: none sends a paired token over plain HTTP it wasn't paired over. */
+/** Routes a connect may use: none sends a paired token over plain HTTP it wasn't paired over, and stale proxy/TUN fake-IP learned routes are ignored. */
 export function usableRoutes(entry: ConnectionCatalogEntry): ReadonlyArray<ConnectionRoute> {
   const routes = connectionRoutes(entry);
-  return routes.filter((route) => !sendsTokenInClear(routes, route));
+  return routes.filter((route) => {
+    if (sendsTokenInClear(routes, route)) return false;
+    if (isLearned(route)) {
+      const hostname = routeHostname(route);
+      if (hostname !== null && isBenchmarkingAddressHost(hostname)) return false;
+    }
+    return true;
+  });
 }
 
 export interface ReportedEndpoint {

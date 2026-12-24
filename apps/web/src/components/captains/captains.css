@@ -1,0 +1,104 @@
+/* Quiet, dignified motion for Kanchuang Bloom avatars: resting tiles stay still to avoid visual noise. */
+.bloom-avatar {
+  transform-origin: center 75%;
+}
+
+.bloom-avatar[data-mood="asleep"] {
+  opacity: 0.84;
+  filter: saturate(0.82);
+}
+
+/* While something is dragged, the rows under it show no hover actions and open no cards. */
+[data-sidebar-drag] :is([data-thread-item], [data-drop-captain] button) {
+  pointer-events: none;
+}
+
+[data-sidebar-drag],
+[data-sidebar-drag] * {
+  cursor: grabbing !important;
+}
+
+[data-drag-source] {
+  opacity: 0.35;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .bloom-avatar[data-mood="working"] {
+    will-change: transform;
+    animation: bloom-float 2s ease-in-out infinite;
+  }
+
+  .bloom-avatar[data-mood="attention"] {
+    will-change: transform;
+    animation: bloom-nudge 2.8s ease-in-out infinite;
+  }
+
+  .bloom-avatar[data-mood="asleep"] {
+    will-change: transform;
+    animation: bloom-breathe 4.8s ease-in-out infinite;
+  }
+
+  .captain-ghost {
+    animation: captain-lift 0.16s ease-out both;
+  }
+
+  .captain-glow {
+    animation: captain-glow 3.4s ease-in-out infinite;
+  }
+}
+
+@keyframes bloom-float {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+  }
+
+  50% {
+    transform: translateY(-4%) scale(1.02);
+  }
+}
+
+@keyframes bloom-nudge {
+  0%,
+  70%,
+  100% {
+    transform: rotate(0deg);
+  }
+
+  76%,
+  86% {
+    transform: rotate(5deg) translateY(-1.5%);
+  }
+
+  81% {
+    transform: rotate(-5deg) translateY(-1.5%);
+  }
+}
+
+@keyframes bloom-breathe {
+  0%,
+  100% {
+    transform: translateY(0) scaleY(1);
+  }
+
+  50% {
+    transform: translateY(2.5%) scaleY(0.97);
+  }
+}
+
+@keyframes captain-lift {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+
+  to {
+    transform: rotate(-1.2deg);
+  }
+}
+
+@keyframes captain-glow {
+  50% {
+    opacity: 0.5;
+  }
+}

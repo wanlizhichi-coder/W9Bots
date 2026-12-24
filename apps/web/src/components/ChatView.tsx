@@ -6,6 +6,9 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { msg, useGT, useMessages, plural, part as gtPart } from "gt-react";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
+import { isBloomBotThread } from "./captains/BloomBotDock";
+import { BotThreadBanner } from "./captains/BotThreadBanner";
+import { useBotDirectChat } from "./captains/useBotDirectChat";
 import {
   draftRuntimeModeLimitsInstance,
   draftSupportedRuntimeModes,
@@ -1320,6 +1323,11 @@ export default function ChatView(props: ChatViewProps) {
   );
   const browserAvailable = isPreviewSupportedInRuntime() || activeEnvironmentServerBrowser;
   const activeThreadShell = serverThread;
+  const isBotThread = activeThreadShell != null && isBloomBotThread(activeThreadShell);
+  const botDirectChat = useBotDirectChat({
+    enabled: isBotThread,
+    thread: activeThreadShell ?? null,
+  });
   const limitRecoveryRun =
     serverRuntime?.status === "failed" && serverRuntime.lastErrorClass === "usage_limit"
       ? (activeThreadShell?.latestRun ?? null)
@@ -2298,6 +2306,10 @@ export default function ChatView(props: ChatViewProps) {
   const canInterruptRunningThread =
     canOperateThread && deriveCanInterruptRunningThread(activeThread !== undefined, activeRuntime);
   const onInterrupt = async () => {
+    if (isBotThread) {
+      botDirectChat.interrupt();
+      return;
+    }
     if (
       !activeThread ||
       !readEnvironmentScope(activeThread.environmentId, AuthOrchestrationOperateScope)
@@ -3712,12 +3724,42 @@ export default function ChatView(props: ChatViewProps) {
     });
   };
   const onWorktreeSetupWorkLocallyStable = useStableCallback(onWorktreeSetupWorkLocally);
-  const onComposerSendStable = useStableCallback(onSend);
+  const onComposerSend = (...args: Parameters<typeof onSend>) => {
+    if (isBotThread) {
+      const promptText = promptRef.current;
+      const composerImages = [...composerImagesRef.current];
+      const directImage = args[3]?.image ?? null;
+      if (directImage) composerImages.push(directImage);
+      const trimmed = promptText.trim();
+      if (!trimmed && composerImages.length === 0) return;
+      const sendCtx = composerRef.current?.getSendContext();
+      const pickedModel = sendCtx?.selectedModel?.trim() || undefined;
+      const pickedModelSelection = sendCtx?.selectedModelSelection;
+      const pickedEffort = sendCtx?.selectedPromptEffort?.trim() || undefined;
+      useComposerDraftStore.getState().clearComposerContent(composerDraftTarget);
+      promptRef.current = "";
+      composerImagesRef.current = [];
+      composerFilesRef.current = [];
+      composerTerminalContextsRef.current = [];
+      composerRef.current?.resetCursorState();
+      scrollToEnd(true);
+      void botDirectChat.sendFromNativeComposer({
+        text: trimmed,
+        images: composerImages,
+        ...(pickedModel ? { model: pickedModel } : {}),
+        ...(pickedModelSelection ? { modelSelection: pickedModelSelection } : {}),
+        ...(pickedEffort ? { reasoningEffort: pickedEffort } : {}),
+      });
+      return;
+    }
+    return onSend(...args);
+  };
+  const onComposerSendStable = useStableCallback(onComposerSend);
   const sendPreviewAnnotation = (
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
   ) => {
-    void onSend(undefined, "auto", "foreground", { annotation, image });
+    void onComposerSend(undefined, "auto", "foreground", { annotation, image });
   };
   const sendPreviewAnnotationStable = useStableCallback(sendPreviewAnnotation);
   const onComposerResumeStable = useStableCallback(onResume);
@@ -4152,9 +4194,11 @@ export default function ChatView(props: ChatViewProps) {
         )}
         data-chat-column-maximized-away={rightPanelMaximized ? "true" : "false"}
         data-chat-column
+        data-w9-bot-thread={isBotThread ? "true" : undefined}
         style={
           {
             "--chat-header-height": embedded ? "0px" : "var(--workspace-topbar-height)",
+            ...(isBotThread ? { "--w9-bot-accent": botDirectChat.accentHex } : {}),
           } as CSSProperties
         }
         inert={rightPanelMaximized}
@@ -4208,6 +4252,9 @@ export default function ChatView(props: ChatViewProps) {
             />
           </header>
         )}
+        {!embedded && isBotThread && activeThreadShell != null ? (
+          <BotThreadBanner thread={activeThreadShell} directChat={botDirectChat} />
+        ) : null}
 
         <div className="relative flex min-h-0 min-w-0 flex-1">
           <ThreadFindCanvas
@@ -4267,8 +4314,15 @@ export default function ChatView(props: ChatViewProps) {
                   threadDetailRef={routeThreadDetailRef}
                   entriesInput={timelineEntriesInput}
                   draftEntries={isServerThread ? null : draftTimelineEntries}
+                  extraEntries={isBotThread ? botDirectChat.timelineEntries : undefined}
                   activeThreadKey={activeThreadKey}
-                  syncing={threadSyncPhase !== null}
+                  syncing={
+                    isBotThread
+                      ? threadSyncPhase !== null ||
+                        (botDirectChat.gatewayState === "loading" &&
+                          botDirectChat.timelineEntries.length === 0)
+                      : threadSyncPhase !== null
+                  }
                   detailLoading={threadDetailLoading}
                   citationRequest={citationRequest}
                   citationHistory={citationHistory}
@@ -4281,8 +4335,8 @@ export default function ChatView(props: ChatViewProps) {
                   {...(activeProject && !runsOutsideHostCheckout
                     ? { onRunShellCommand: parentPanel?.runShellCommand ?? runShellCommandStable }
                     : {})}
-                  isWorking={isWorking}
-                  runlessWorkActive={runlessWorkStartedAt !== null}
+                  isWorking={isBotThread ? false : isWorking}
+                  runlessWorkActive={isBotThread ? false : runlessWorkStartedAt !== null}
                   isCompacting={isCompacting}
                   awaitingUser={
                     activePendingApproval !== null
@@ -4368,7 +4422,11 @@ export default function ChatView(props: ChatViewProps) {
                   onIsAtEndChange={onIsAtEndChangeStable}
                   onViewportAttach={attachTimelineViewport}
                   onFooterGrow={onTimelineFooterGrowStable}
-                  hideEmptyPlaceholder={isDraftHeroState || threadDetailLoading}
+                  hideEmptyPlaceholder={
+                    isDraftHeroState ||
+                    threadDetailLoading ||
+                    (isBotThread && botDirectChat.gatewayState === "loading")
+                  }
                   emptyPlaceholderInset={composerReservedHeight}
                   topFadeEnabled={!hasTimelineTopBanner}
                   {...(threadHistoryControls === undefined
@@ -4499,36 +4557,48 @@ export default function ChatView(props: ChatViewProps) {
                                 projectSelectionRequired={
                                   isLocalDraftThread && activeProject === null
                                 }
-                                phase={phase}
-                                canSteer={canSteer}
-                                canInterrupt={canInterruptRunningThread}
-                                isSendBusy={
-                                  (isSendBusy && !sendQueuesBehindSetup) ||
-                                  (setupQueueSendThreadKey !== null &&
-                                    setupQueueSendThreadKey === activeThreadKey) ||
-                                  queuedRunEdit.isSaving ||
-                                  isResuming
+                                phase={
+                                  isBotThread
+                                    ? botDirectChat.isStreaming
+                                      ? "running"
+                                      : "ready"
+                                    : phase
                                 }
-                                canResume={canResume && missingWorkspace === null}
-                                isRevertingCheckpoint={isRevertingCheckpoint}
+                                canSteer={isBotThread ? true : canSteer}
+                                canInterrupt={
+                                  isBotThread ? botDirectChat.isStreaming : canInterruptRunningThread
+                                }
+                                isSendBusy={
+                                  isBotThread
+                                    ? false
+                                    : (isSendBusy && !sendQueuesBehindSetup) ||
+                                      (setupQueueSendThreadKey !== null &&
+                                        setupQueueSendThreadKey === activeThreadKey) ||
+                                      queuedRunEdit.isSaving ||
+                                      isResuming
+                                }
+                                canResume={isBotThread ? false : canResume && missingWorkspace === null}
+                                isRevertingCheckpoint={isBotThread ? false : isRevertingCheckpoint}
                                 sendDisabledReason={
-                                  !canOperateThread
-                                    ? gt`This connection cannot change threads.`
-                                    : ((missingWorkspace && !queuedRunEdit.isEditing
-                                        ? gt`Workspace folder missing`
-                                        : null) ??
-                                      threadHandoffSendBlockReason(activeThreadShell, messages) ??
-                                      (isEnvironmentChanging
-                                        ? gt`Preparing machine`
-                                        : isRevertingCheckpoint
-                                          ? gt`Rewinding conversation`
-                                          : feedbackUploading
-                                            ? gt`Sending feedback`
-                                            : threadDetailLoading
-                                              ? gt`Messages loading`
-                                              : worktreeSetupBlocksSend
-                                                ? gt`Preparing worktree`
-                                                : projectCloneSendBlockReason))
+                                  isBotThread
+                                    ? null
+                                    : !canOperateThread
+                                      ? gt`This connection cannot change threads.`
+                                      : ((missingWorkspace && !queuedRunEdit.isEditing
+                                          ? gt`Workspace folder missing`
+                                          : null) ??
+                                        threadHandoffSendBlockReason(activeThreadShell, messages) ??
+                                        (isEnvironmentChanging
+                                          ? gt`Preparing machine`
+                                          : isRevertingCheckpoint
+                                            ? gt`Rewinding conversation`
+                                            : feedbackUploading
+                                              ? gt`Sending feedback`
+                                              : threadDetailLoading
+                                                ? gt`Messages loading`
+                                                : worktreeSetupBlocksSend
+                                                  ? gt`Preparing worktree`
+                                                  : projectCloneSendBlockReason))
                                 }
                                 isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
                                 scrollToEndShown={showScrollToBottom && !isThreadFindActive}

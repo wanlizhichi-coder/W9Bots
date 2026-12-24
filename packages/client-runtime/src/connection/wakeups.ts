@@ -19,7 +19,11 @@ function isApplicationActiveWakeup(reason: ConnectionWakeup): boolean {
 }
 
 export function resetsRetryBackoff(reason: ConnectionWakeup): boolean {
-  return isApplicationActiveWakeup(reason) || reason === "network-changed";
+  return (
+    isApplicationActiveWakeup(reason) ||
+    reason === "network-changed" ||
+    reason === "credentials-changed"
+  );
 }
 
 // A resume from suspension leaves freshness to the supervisor's probe: a socket that answers it has

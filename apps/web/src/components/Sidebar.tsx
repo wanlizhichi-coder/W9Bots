@@ -268,6 +268,8 @@ import {
   useSidebarOutlines,
 } from "./sidebar/SidebarThreadGroup";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
+import { BloomBotDock, isBloomBotThread } from "./captains/BloomBotDock";
+import { ActivityHeatmap } from "./captains/ActivityHeatmap";
 import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
 import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
@@ -1494,7 +1496,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     serverConfigs,
     connectedEnvironmentIds,
     optimisticDrop,
-    threads: listedThreads,
+    threads: listedThreads.filter((thread) => !isBloomBotThread(thread)),
     delegatedUnderParent,
     routeRowThreadKey,
     departingThreadKey,
@@ -3958,6 +3960,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               </p>
             )
           ) : null}
+          {showThreadList ? (
+            <BloomBotDock
+              threads={listedThreads}
+              routeThreadKey={routeRowThreadKey}
+              environments={environments}
+              connectedEnvironmentIds={connectedEnvironmentIds}
+              primaryEnvironmentId={primaryEnvironmentId}
+              onOpen={(ref) => {
+                void navigateToThread(ref);
+              }}
+              onNewThread={(projectRef, group) => {
+                if (isMobile) setOpenMobile(false);
+                void handleNewThread(projectRef, { group });
+              }}
+              onArchive={(ref) => {
+                void archiveThread(ref);
+              }}
+            />
+          ) : null}
           {/* A scope can hide every active thread; say so even when its project still has settled ones. */}
           {showEmptyState ? (
             <div className="flex flex-col items-center gap-2 px-2 py-6 text-center text-xs text-muted-foreground/60">
@@ -4404,7 +4425,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               key="snoozed-shelf-header"
                               marker="snoozed-header"
                               className={cn(workingThreads.length === 0 && "mt-auto")}
-                              label={gt({ context: "sidebar section" })`Snoozed`}
+                              label="待处理" 
                               count={snoozedThreads.length}
                               toggle={{
                                 expanded: snoozedShelfExpanded,
@@ -4496,6 +4517,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           ) : null}
         </SidebarGroup>
       </SidebarContent>
+      <ActivityHeatmap />
       <SidebarChromeFooter isElectron={isElectron} />
     </SidebarFolderDrop>
   );
