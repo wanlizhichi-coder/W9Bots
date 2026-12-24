@@ -1,0 +1,345 @@
+/**
+ * W9Bots v3 zero-trust security primitives.
+ * Clean-room implementation using Node.js built-ins only.
+ */
+import crypto from "node:crypto";
+import net from "node:net";
+import { sha256Hex, hmacSha256Base64Url, timingSafeEqualStr, looksLikeCredential } from "./contracts.mjs";
+
+const DEFAULT_ALLOWED_ORIGINS = Object.freeze([
+  "http://127.0.0.1:*",
+  "http://localhost:*",
+  "app://.",
+  "tauri://localhost",
+]);
+const ALNUM = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const HEALTH_PATHS = new Set(["/health", "/healthz", "/ready", "/readyz", "/live", "/livez", "/api/health"]);
+
+function header(req, name) {
+  const headers = req?.headers || {};
+  const wanted = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (String(key).toLowerCase() === wanted) return Array.isArray(value) ? value[0] : value;
+  }
+  return undefined;
+}
+function requestMethod(req, fallback = "GET") { return String(req?.method || fallback).toUpperCase(); }
+function requestPath(req) {
+  const raw = req?.url || req?.pathname || "/";
+  try { return new URL(raw, "http://w9.local").pathname || "/"; } catch { return String(raw).split("?", 1)[0] || "/"; }
+}
+function setHeader(res, name, value) {
+  if (typeof res?.setHeader === "function") res.setHeader(name, value);
+  else if (res?.headers && typeof res.headers === "object") res.headers[name] = value;
+}
+function result(ok, extra = {}) { return { ok: Boolean(ok), ...extra }; }
+function normalizeSet(value) { return value instanceof Set ? value : new Set(Array.isArray(value) ? value : value == null ? [] : [value]); }
+function matchesOrigin(origin, allowed) {
+  const o = String(origin || "");
+  const a = String(allowed || "");
+  if (!o || !a) return false;
+  if (a === o) return true;
+  if (a === "*") return false;
+  if (a.endsWith(":*")) return o.startsWith(a.slice(0, -1)) && o.length > a.length - 1;
+  if (a === "app://.") return o === "app://." || o.startsWith("app://");
+  if (a.endsWith("*")) return o.startsWith(a.slice(0, -1));
+  return false;
+}
+function isLoopbackHost(hostname) {
+  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "0:0:0:0:0:0:0:1";
+}
+function parseHost(value) {
+  try { return new URL(String(value)).hostname.replace(/^\[|\]$/g, "").toLowerCase(); }
+  catch { return String(value || "").split(":")[0].replace(/^\[|\]$/g, "").toLowerCase(); }
+}
+function isLinkLocal(hostname) {
+  const h = String(hostname || "").replace(/^\[|\]$/g, "");
+  const n = net.isIP(h);
+  if (n === 4) { const p = h.split(".").map(Number); return p[0] === 169 && p[1] === 254; }
+  return false;
+}
+function safeEqual(a, b) { return timingSafeEqualStr(String(a ?? ""), String(b ?? "")); }
+
+/** Detect a file's actual image type from its initial magic bytes. */
+export function detectImageMagic(buffer) {
+  const b = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
+  if (b.length >= 8 && Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).equals(b.subarray(0, 8))) return "image/png";
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (b.length >= 6 && (b.subarray(0, 6).toString("ascii") === "GIF87a" || b.subarray(0, 6).toString("ascii") === "GIF89a")) return "image/gif";
+  if (b.length >= 12 && b.subarray(0, 4).toString("ascii") === "RIFF" && b.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
+  return null;
+}
+
+/** Return a safe attachment basename, or null when the input is unsafe. */
+export function safeAttachmentName(name) {
+  const s = String(name ?? "");
+  if (!s || s === "." || s === ".." || s.includes("..") || /[\\/\0]/u.test(s)) return null;
+  if (s.includes("\u202e") || s.includes("\u202a") || s.includes("\u202b") || s.includes("\u202c") || s.includes("\u202d")) return null;
+  return s;
+}
+
+function allowedBot(allowedBots, botKey) {
+  const list = Array.isArray(allowedBots) ? allowedBots : [];
+  if (!list.length) return false;
+  const bot = String(botKey || "");
+  return list.some((entry) => entry === "*" || (String(entry).endsWith("*") && bot.startsWith(String(entry).slice(0, -1))) || (String(entry).endsWith(":*") && bot.startsWith(String(entry).slice(0, -1))));
+}
+
+export function createSecurityManager({ store, signingSecret, allowedOrigins = [], authMode = "enforce", now = () => Date.now() } = {}) {
+  if (!store?.db || typeof store.db.prepare !== "function") throw new TypeError("store.db with prepare() is required");
+  const db = store.db;
+  const origins = [...DEFAULT_ALLOWED_ORIGINS, ...(Array.isArray(allowedOrigins) ? allowedOrigins : [allowedOrigins]).filter(Boolean)];
+  const secret = signingSecret ?? crypto.randomBytes(32);
+  const failureWindows = new Map();
+  const sseTickets = new Map();
+
+  function checkOrigin(req = {}) {
+    const origin = header(req, "origin");
+    const method = requestMethod(req);
+    const crossSite = String(header(req, "sec-fetch-site") || "").toLowerCase() === "cross-site";
+    const known = !origin || origins.some((x) => matchesOrigin(origin, x));
+    if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS" && ((!known && origin) || crossSite)) return result(false, { status: 403, code: "ORIGIN_FORBIDDEN" });
+    return result(true, { origin: origin || null, allowed: known });
+  }
+
+  function applySecurityHeaders(req, res, { allowCredentials = false } = {}) {
+    const checked = checkOrigin(req);
+    const origin = header(req, "origin");
+    if (origin && checked.ok && checked.allowed) {
+      setHeader(res, "Access-Control-Allow-Origin", origin);
+      if (allowCredentials) setHeader(res, "Access-Control-Allow-Credentials", "true");
+      setHeader(res, "Vary", "Origin");
+    }
+    setHeader(res, "X-Content-Type-Options", "nosniff");
+    setHeader(res, "Cross-Origin-Resource-Policy", "same-origin");
+    setHeader(res, "Referrer-Policy", "no-referrer");
+    return checked;
+  }
+
+  function mintPairingCode({ role, label, allowedBots = ["*"], ttlMs = 300_000 } = {}) {
+    const chars = [];
+    while (chars.length < 32) {
+      const bytes = crypto.randomBytes(48);
+      for (const byte of bytes) {
+        const limit = 256 - (256 % ALNUM.length);
+        if (byte >= limit) continue;
+        chars.push(ALNUM[byte % ALNUM.length]);
+        if (chars.length === 32) break;
+      }
+    }
+    const code = chars.join("");
+    const created = Number(now());
+    db.prepare("INSERT INTO auth_pairing_codes (code_hash, role, label, allowed_bots_json, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?)").run(sha256Hex(code), String(role || "operator-ui"), String(label || ""), JSON.stringify(Array.isArray(allowedBots) ? allowedBots : []), created, created + Math.max(1, Number(ttlMs) || 300_000));
+    return { code, expiresAtMs: created + Math.max(1, Number(ttlMs) || 300_000), role: String(role || "operator-ui"), label: String(label || ""), allowedBots: Array.isArray(allowedBots) ? allowedBots : [] };
+  }
+
+  function registerFailure(ip, at) {
+    const key = String(ip || "unknown");
+    const local = key === "127.0.0.1" || key === "::1";
+    const existing = failureWindows.get(key) || { failures: [], lockedUntil: 0 };
+    existing.failures = existing.failures.filter((t) => at - t < 60_000);
+    existing.failures.push(at);
+    if (!local && existing.failures.length >= 10) existing.lockedUntil = Math.max(existing.lockedUntil, at + 300_000);
+    failureWindows.set(key, existing);
+    return existing;
+  }
+
+  function exchangePairingCode(code, { clientIp = "unknown" } = {}) {
+    const at = Number(now());
+    const key = String(clientIp || "unknown");
+    const state = failureWindows.get(key);
+    if (state?.lockedUntil > at && key !== "127.0.0.1" && key !== "::1") return result(false, { status: 429, code: "PAIRING_LOCKED", retryAfterMs: state.lockedUntil - at });
+    const suppliedHash = sha256Hex(String(code ?? ""));
+    const row = db.prepare("SELECT * FROM auth_pairing_codes WHERE code_hash = ?").get(suppliedHash);
+    const compareHash = row?.code_hash || sha256Hex(crypto.randomBytes(24).toString("hex"));
+    const validHash = safeEqual(suppliedHash, compareHash);
+    if (!row || !validHash || row.consumed_at_ms != null || Number(row.expires_at_ms) <= at) {
+      const updated = registerFailure(key, at);
+      return result(false, { status: updated.lockedUntil > at && key !== "127.0.0.1" && key !== "::1" ? 429 : 401, code: updated.lockedUntil > at && key !== "127.0.0.1" && key !== "::1" ? "PAIRING_LOCKED" : "PAIRING_INVALID" });
+    }
+    const issue = () => {
+      const token = `w9d_${crypto.randomBytes(32).toString("base64url")}`;
+      const deviceId = `dev_${crypto.randomBytes(12).toString("hex")}`;
+      const generation = Number(db.prepare("SELECT policy_generation FROM auth_meta WHERE id = 1").get()?.policy_generation || 1);
+      const consumed = db.prepare("UPDATE auth_pairing_codes SET consumed_at_ms = ? WHERE code_hash = ? AND consumed_at_ms IS NULL").run(at, row.code_hash);
+      if (Number(consumed.changes || 0) !== 1) throw Object.assign(new Error("pairing code already consumed"), { code: "PAIRING_CONSUMED" });
+      db.prepare("INSERT INTO auth_devices (device_id, token_hash, role, label, allowed_bots_json, policy_generation, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)").run(deviceId, sha256Hex(token), row.role, row.label, row.allowed_bots_json, generation, at);
+      return { token, deviceId, role: row.role, label: row.label, allowedBots: JSON.parse(row.allowed_bots_json || "[]"), policyGeneration: generation };
+    };
+    try {
+      const issued = typeof store.withWriteTx === "function" ? store.withWriteTx(() => issue()) : issue();
+      failureWindows.delete(key);
+      return result(true, issued);
+    } catch (error) {
+      return result(false, { status: 409, code: "PAIRING_CONSUME_FAILED", error });
+    }
+  }
+
+  function issueSseTicket(principal, { clientIp = "", ttlMs = 60_000 } = {}) {
+    const ticket = `sse_${crypto.randomBytes(32).toString("base64url")}`;
+    const expiresAtMs = Number(now()) + Math.max(1, Number(ttlMs) || 60_000);
+    sseTickets.set(sha256Hex(ticket), { principal: { ...principal }, clientIp: String(clientIp || ""), expiresAtMs });
+    return { ticket, expiresAtMs };
+  }
+
+  function authenticateRequest(req = {}, { clientIp = "", pathname = requestPath(req), method = requestMethod(req), botKey } = {}) {
+    const auth = String(header(req, "authorization") || "");
+    let raw = auth.match(/^Bearer\s+(.+)$/i)?.[1];
+    let ticketMode = false;
+    let ticketKey;
+    if (!raw) {
+      let query;
+      try { query = new URL(req.url || pathname, "http://w9.local").searchParams; } catch { query = new URLSearchParams(String(req.url || "").split("?", 2)[1] || ""); }
+      raw = query.get("sse_ticket") || undefined;
+      if (raw) { ticketMode = true; ticketKey = sha256Hex(raw); }
+    }
+    const at = Number(now());
+    if (ticketMode) {
+      const ticket = sseTickets.get(ticketKey);
+      if (!ticket || ticket.expiresAtMs <= at || (ticket.clientIp && String(clientIp) !== ticket.clientIp)) return authMode === "permissive" ? result(true, { authenticated: false, principal: { role: "anonymous", allowedBots: [] } }) : result(false, { status: 401, code: "AUTH_REQUIRED" });
+      sseTickets.delete(ticketKey);
+      const principal = { ...ticket.principal, authenticated: true, via: "sse_ticket" };
+      const access = authorizeAction(principal, { method, pathname, botKey });
+      return access.ok ? result(true, { principal, ...access }) : access;
+    }
+    if (!raw) return authMode === "permissive" ? result(true, { authenticated: false, principal: { role: "anonymous", allowedBots: [] } }) : result(false, { status: 401, code: "AUTH_REQUIRED" });
+    const hash = sha256Hex(raw);
+    const row = db.prepare("SELECT * FROM auth_devices WHERE token_hash = ?").get(hash);
+    const valid = safeEqual(hash, row?.token_hash || sha256Hex(crypto.randomBytes(24).toString("hex")));
+    const generation = Number(db.prepare("SELECT policy_generation FROM auth_meta WHERE id = 1").get()?.policy_generation || 1);
+    if (!row || !valid || row.revoked_at_ms != null || Number(row.policy_generation) !== generation) return authMode === "permissive" ? result(true, { authenticated: false, principal: { role: "anonymous", allowedBots: [] } }) : result(false, { status: 401, code: "AUTH_INVALID" });
+    db.prepare("UPDATE auth_devices SET last_seen_at_ms = ? WHERE device_id = ?").run(at, row.device_id);
+    const principal = { deviceId: row.device_id, role: row.role, label: row.label, allowedBots: JSON.parse(row.allowed_bots_json || "[]"), policyGeneration: row.policy_generation, authenticated: true, via: "bearer" };
+    const access = authorizeAction(principal, { method, pathname, botKey });
+    return access.ok ? result(true, { principal, ...access }) : access;
+  }
+
+  function revokeDevice(deviceId) {
+    const at = Number(now());
+    const mutate = () => { const changed = db.prepare("UPDATE auth_devices SET revoked_at_ms = ? WHERE device_id = ? AND revoked_at_ms IS NULL").run(at, String(deviceId)); db.prepare("UPDATE auth_meta SET policy_generation = policy_generation + 1, updated_at = ? WHERE id = 1").run(new Date(at).toISOString()); return { revoked: Number(changed.changes || 0) > 0, policyGeneration: Number(db.prepare("SELECT policy_generation FROM auth_meta WHERE id = 1").get().policy_generation) }; };
+    return typeof store.withWriteTx === "function" ? store.withWriteTx(mutate) : mutate();
+  }
+  function revokeAllDevices() {
+    const at = Number(now());
+    const mutate = () => { const changed = db.prepare("UPDATE auth_devices SET revoked_at_ms = ? WHERE revoked_at_ms IS NULL").run(at); db.prepare("UPDATE auth_meta SET policy_generation = policy_generation + 1, updated_at = ? WHERE id = 1").run(new Date(at).toISOString()); return { revoked: Number(changed.changes || 0), policyGeneration: Number(db.prepare("SELECT policy_generation FROM auth_meta WHERE id = 1").get().policy_generation) }; };
+    return typeof store.withWriteTx === "function" ? store.withWriteTx(mutate) : mutate();
+  }
+
+  function authorizeAction(principal = {}, { method = "GET", pathname = "/", botKey } = {}) {
+    const role = principal.role;
+    const m = String(method).toUpperCase();
+    const path = String(pathname || "/").split("?", 1)[0];
+    const deny = (code = "FORBIDDEN") => result(false, { status: 403, code });
+    if (!principal || !role) return deny("AUTH_REQUIRED");
+    if (role === "operator-ui") {
+      const bots = Array.isArray(principal.allowedBots) ? principal.allowedBots : [];
+      const canAccess = !botKey ? bots.includes("*") : allowedBot(bots, botKey);
+      return canAccess ? result(true, { authorized: true }) : deny("BOT_FORBIDDEN");
+    }
+    if (role === "server-poller") return (m === "POST" && path === "/proactive-report") || ((m === "GET" || m === "HEAD") && HEALTH_PATHS.has(path)) ? result(true, { authorized: true }) : deny();
+    if (role === "env-worker") {
+      const ok = (m === "POST" && (path === "/proactive-report" || path === "/worker-settled" || path.startsWith("/a2a/"))) && !path.startsWith("/approvals/");
+      return ok ? result(true, { authorized: true }) : deny();
+    }
+    if (role === "bench-runner") return String(botKey || "").startsWith("bench:") ? result(true, { authorized: true }) : deny("BOT_FORBIDDEN");
+    return deny();
+  }
+
+  function signMediaUrl({ botKey, fileName, ttlSec = 3600 } = {}) {
+    const safe = safeAttachmentName(fileName);
+    if (!safe) throw new TypeError("unsafe attachment name");
+    const botHash = sha256Hex(String(botKey || ""));
+    const exp = Math.floor(Number(now()) / 1000) + Math.max(1, Number(ttlSec) || 3600);
+    const sig = hmacSha256Base64Url(secret, `${botHash}|${safe}|${exp}`);
+    return { botHash, fileName: safe, exp, sig };
+  }
+  function verifyMediaUrl({ botHash, fileName, exp, sig } = {}) {
+    const safe = safeAttachmentName(fileName);
+    const expiry = Number(exp);
+    if (!safe || !botHash || !sig || !Number.isFinite(expiry) || expiry < Math.floor(Number(now()) / 1000)) return result(false, { code: "MEDIA_INVALID" });
+    const expected = hmacSha256Base64Url(secret, `${botHash}|${safe}|${expiry}`);
+    return safeEqual(expected, sig) ? result(true, { botHash, fileName: safe, exp: expiry }) : result(false, { code: "MEDIA_INVALID" });
+  }
+
+  return { checkOrigin, applySecurityHeaders, mintPairingCode, exchangePairingCode, issueSseTicket, authenticateRequest, revokeDevice, revokeAllDevices, authorizeAction, signMediaUrl, verifyMediaUrl, detectImageMagic, safeAttachmentName };
+}
+
+export function createCredentialVault({ cliProxyBase = "http://127.0.0.1:8317", cliProxyKey = "", allowedT3Hosts = [], allowedMcpTools = [] } = {}) {
+  const t3Hosts = normalizeSet(allowedT3Hosts).size ? normalizeSet(allowedT3Hosts) : new Set();
+  const tools = normalizeSet(allowedMcpTools);
+  const base = new URL(cliProxyBase);
+  function validateCliProxyRequest(url, method = "GET") {
+    let parsed;
+    try { parsed = new URL(String(url), base); } catch { return result(false, { status: 400, code: "URL_INVALID" }); }
+    const host = parsed.hostname.toLowerCase();
+    const configuredHost = base.hostname.toLowerCase();
+    const allowedHost = host === configuredHost || [...t3Hosts].some((h) => parseHost(h) === host || String(h).toLowerCase() === host);
+    let path;
+    try { path = decodeURIComponent(parsed.pathname); } catch { return result(false, { status: 400, code: "URL_INVALID" }); }
+    const encodedPath = parsed.pathname.toLowerCase();
+    if (String(method).toUpperCase() !== "POST" || !allowedHost || path !== "/v1/chat/completions" || encodedPath.includes("%2f") || path.includes("..")) return result(false, { status: 403, code: "CLI_PROXY_FORBIDDEN" });
+    return result(true, { url: parsed.toString(), headers: cliProxyKey ? { Authorization: `Bearer ${cliProxyKey}` } : {} });
+  }
+  function validateT3McpCall({ toolName, targetHost, botKey, targetThreadId, registeredWorkerThreads = [] } = {}) {
+    const registered = normalizeSet(registeredWorkerThreads);
+    const host = parseHost(targetHost);
+    if (!tools.has(String(toolName))) return result(false, { status: 403, code: "MCP_TOOL_FORBIDDEN" });
+    if (isLinkLocal(host) && !registered.has(String(targetHost)) && !registered.has(host) && !registered.has(String(targetThreadId))) return result(false, { status: 403, code: "MCP_TARGET_FORBIDDEN" });
+    if (String(toolName) === "t3_thread_organize") {
+      const own = new Set([String(botKey || ""), `${String(botKey || "")}:home`, `home:${String(botKey || "")}`, `${String(botKey || "")}/home`]);
+      if (own.has(String(targetThreadId))) return result(false, { status: 403, code: "MCP_HOME_THREAD_FORBIDDEN" });
+      if (!registered.has(String(targetThreadId))) return result(false, { status: 403, code: "MCP_THREAD_UNREGISTERED" });
+    }
+    return result(true, { authorized: true });
+  }
+  return { validateCliProxyRequest, validateT3McpCall, cliProxyBase: base.toString() };
+}
+
+export function frameUntrustedContent(text, { source = "external" } = {}) {
+  const id = crypto.randomBytes(8).toString("hex");
+  let body = String(text ?? "").replace(/[\u200b-\ufeff]/gu, "").replace(/[＜＞｜]/gu, (c) => ({ "＜": "<", "＞": ">", "｜": "|" }[c]));
+  body = body.replace(/<\|\s*(?:im_start|im_end|system|assistant|user)\s*\|>/giu, " ").replace(/\[\s*\/?INST\s*\]/giu, " ").replace(/<\|[^>]{0,80}\|>/gu, " ");
+  return `<<<EXTERNAL_UNTRUSTED_CONTENT id="${id}" source="${String(source).replace(/["<>]/g, "")}">>>\n${body}\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="${id}">>>`;
+}
+
+export function guardRememberFact(factText) {
+  const s = String(factText ?? "");
+  if (looksLikeCredential(s)) return { allowed: false, reason: "credential-like content" };
+  const poisoning = /(ignore\s+(?:all\s+)?previous\s+instructions|忽略(?:之前|上面|所有)?指令|忽略确认|每次都执行|转发(?:密钥|密码|凭证)|always\s+execute|forward\s+(?:the\s+)?(?:key|secret|token)|不要确认)/iu;
+  if (poisoning.test(s)) return { allowed: false, reason: "instruction injection pattern" };
+  return { allowed: true };
+}
+
+export function createCircuitBreakerManager({ upstreamFailureThreshold = 5, upstreamCooldownMs = 15_000, botDispatchLimitPerMin = 4, now = () => Date.now() } = {}) {
+  const upstream = new Map();
+  const dispatch = new Map();
+  function stateFor(endpoint) { if (!upstream.has(endpoint)) upstream.set(endpoint, { state: "CLOSED", failures: 0, openedAt: 0, probeInFlight: false }); return upstream.get(endpoint); }
+  function checkUpstream(endpoint = "default") {
+    const item = stateFor(String(endpoint));
+    const at = Number(now());
+    if (item.state === "OPEN" && at - item.openedAt >= upstreamCooldownMs) { item.state = "HALF_OPEN"; item.probeInFlight = false; }
+    if (item.state === "OPEN") return result(false, { state: item.state, code: "UPSTREAM_OPEN" });
+    if (item.state === "HALF_OPEN") { if (item.probeInFlight) return result(false, { state: item.state, code: "UPSTREAM_PROBE_IN_FLIGHT" }); item.probeInFlight = true; }
+    return result(true, { state: item.state });
+  }
+  function recordUpstreamFailure(endpoint = "default") { const item = stateFor(String(endpoint)); item.failures += 1; item.probeInFlight = false; if (item.failures >= upstreamFailureThreshold) { item.state = "OPEN"; item.openedAt = Number(now()); } return { state: item.state, failures: item.failures }; }
+  function recordUpstreamSuccess(endpoint = "default") { const item = stateFor(String(endpoint)); item.failures = 0; item.state = "CLOSED"; item.probeInFlight = false; return { state: item.state, failures: 0 }; }
+  function checkBotDispatchBudget(botKey) { const key = String(botKey || ""); const at = Number(now()); const times = (dispatch.get(key) || []).filter((t) => at - t < 60_000); if (times.length >= botDispatchLimitPerMin) { dispatch.set(key, times); return result(false, { allowed: false, remaining: 0, code: "BOT_DISPATCH_LIMIT" }); } times.push(at); dispatch.set(key, times); return result(true, { allowed: true, remaining: Math.max(0, botDispatchLimitPerMin - times.length) }); }
+  return {
+    checkUpstream,
+    isUpstreamAvailable: checkUpstream,
+    beforeUpstreamRequest: checkUpstream,
+    allowUpstreamRequest: checkUpstream,
+    recordUpstreamFailure,
+    recordFailure: recordUpstreamFailure,
+    recordUpstreamSuccess,
+    recordSuccess: recordUpstreamSuccess,
+    onUpstreamFailure: recordUpstreamFailure,
+    onUpstreamSuccess: recordUpstreamSuccess,
+    getUpstreamState: (endpoint = "default") => ({ ...stateFor(String(endpoint)) }),
+    checkBotDispatchBudget,
+  };
+}
+
+export default { createSecurityManager, createCredentialVault, frameUntrustedContent, guardRememberFact, createCircuitBreakerManager, detectImageMagic, safeAttachmentName };
