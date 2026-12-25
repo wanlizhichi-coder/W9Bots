@@ -2049,13 +2049,16 @@ export function createV3Runtime({
       return true;
     }
     const originHeader = req?.headers?.origin;
-    if (originHeader && originState.allowed) {
+    if (originState.allowed) {
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
       res.setHeader(
         "Access-Control-Allow-Headers",
         "Content-Type, Authorization, Last-Event-ID, If-None-Match",
       );
       res.setHeader("Access-Control-Expose-Headers", "ETag, Retry-After");
+      if (!originHeader) {
+        res.setHeader("Access-Control-Max-Age", "86400");
+      }
     }
     if (method === "OPTIONS") {
       res.writeHead(204);

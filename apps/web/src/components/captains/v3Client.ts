@@ -245,10 +245,21 @@ const DEFAULT_GATEWAY_URL = "http://127.0.0.1:8319";
 const DEFAULT_RACE_CACHE_TTL_MS = 30_000;
 const AUTO_DISMISS_DELAY_MS = 3_000;
 
-function readImportMetaEnv(key: string): string {
+function readImportMetaEnv(
+  key: "VITE_W9_GATEWAY_URL" | "VITE_W9_GATEWAY_URLS" | "VITE_W9_GATEWAY_TOKEN",
+): string {
+  // Exact unparenthesized `import.meta.env.VITE_*` member expressions so Vite /
+  // Rolldown statically inlines build-time env vars into production bundles,
+  // while `try/catch` keeps Node.js ESM tests (where import.meta.env is undefined) safe.
   try {
-    const meta = import.meta as { env?: Record<string, string | undefined> };
-    const val = meta?.env?.[key];
+    let val: unknown;
+    if (key === "VITE_W9_GATEWAY_URL") {
+      val = import.meta.env.VITE_W9_GATEWAY_URL as string | undefined;
+    } else if (key === "VITE_W9_GATEWAY_URLS") {
+      val = import.meta.env.VITE_W9_GATEWAY_URLS as string | undefined;
+    } else if (key === "VITE_W9_GATEWAY_TOKEN") {
+      val = import.meta.env.VITE_W9_GATEWAY_TOKEN as string | undefined;
+    }
     return typeof val === "string" ? val.trim() : "";
   } catch {
     return "";

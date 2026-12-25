@@ -120,9 +120,20 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
       setHeader(res, "Access-Control-Allow-Origin", origin);
       if (allowCredentials) setHeader(res, "Access-Control-Allow-Credentials", "true");
       setHeader(res, "Vary", "Origin");
+      setHeader(res, "Cross-Origin-Resource-Policy", "cross-origin");
+    } else if (!origin && checked.ok && checked.allowed) {
+      // Desktop hosts such as Electron (T3 Code RemoteRequestHeaders) strip the
+      // synthetic `t3code://app` Origin header on outbound HTTP requests while
+      // Chromium still enforces CORS on the response. Browsers never omit Origin
+      // on cross-origin requests from web pages, so `*` (without credentials)
+      // keeps cross-site pages blocked while allowing Desktop clients.
+      setHeader(res, "Access-Control-Allow-Origin", "*");
+      setHeader(res, "Vary", "Origin");
+      setHeader(res, "Cross-Origin-Resource-Policy", "cross-origin");
+    } else {
+      setHeader(res, "Cross-Origin-Resource-Policy", "same-origin");
     }
     setHeader(res, "X-Content-Type-Options", "nosniff");
-    setHeader(res, "Cross-Origin-Resource-Policy", "same-origin");
     setHeader(res, "Referrer-Policy", "no-referrer");
     return checked;
   }
