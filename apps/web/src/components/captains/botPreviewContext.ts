@@ -1,9 +1,49 @@
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { PreviewSessionSnapshot, ScopedThreadRef } from "@t3tools/contracts";
 
 import { previewRuntimeTabId } from "../../browser/previewRuntimeTabId";
 import { readThreadPreviewState } from "../../previewStateStore";
 import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
 import type { BotChatOpenBrowserContext, BotChatOutgoingImage } from "./botChatClient";
+
+export const LIVE_BROWSER_CONTEXT_TTL_MS = 20_000;
+const MAX_PREVIEW_CACHE_ENTRIES = 16;
+
+export interface LiveOpenBrowserContextResult {
+  readonly openBrowser: BotChatOpenBrowserContext | undefined;
+  readonly contextImages: ReadonlyArray<BotChatOutgoingImage>;
+}
+
+const EMPTY_BROWSER_CONTEXT: LiveOpenBrowserContextResult = {
+  openBrowser: undefined,
+  contextImages: [],
+};
+
+interface CachedLiveBrowserEntry {
+  readonly openBrowser: BotChatOpenBrowserContext | undefined;
+  readonly contextImages: ReadonlyArray<BotChatOutgoingImage>;
+  readonly cachedAtMs: number;
+  readonly runtimeTabId: string | null;
+  readonly snapshotUrl: string;
+  readonly screenshotAttempted: boolean;
+}
+
+const liveBrowserContextCache = new Map<string, CachedLiveBrowserEntry>();
+const inFlightWarmByKey = new Map<string, Promise<LiveOpenBrowserContextResult>>();
+
+function cacheKeyForThread(threadRef: ScopedThreadRef): string {
+  return scopedThreadKey(threadRef);
+}
+
+function storeLiveBrowserCacheEntry(key: string, entry: CachedLiveBrowserEntry): void {
+  if (liveBrowserContextCache.has(key)) {
+    liveBrowserContextCache.delete(key);
+  } else if (liveBrowserContextCache.size >= MAX_PREVIEW_CACHE_ENTRIES) {
+    const oldest = liveBrowserContextCache.keys().next().value;
+    if (oldest !== undefined) liveBrowserContextCache.delete(oldest);
+  }
+  liveBrowserContextCache.set(key, entry);
+}
 
 function snapshotUrlAndTitle(snapshot: PreviewSessionSnapshot | null): {
   readonly url: string;
@@ -65,14 +105,14 @@ const VISUAL_OR_PAGE_HINT_RE =
 
 function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
   return new Promise<T>((resolve) => {
-    const timer = window.setTimeout(() => resolve(fallback), ms);
+    const timer = globalThis.setTimeout(() => resolve(fallback), ms);
     promise.then(
       (val) => {
-        window.clearTimeout(timer);
+        globalThis.clearTimeout(timer);
         resolve(val);
       },
       () => {
-        window.clearTimeout(timer);
+        globalThis.clearTimeout(timer);
         resolve(fallback);
       },
     );
@@ -140,23 +180,18 @@ async function captureLiveBrowserScreenshot(
   }
 }
 
-/**
- * Reads live context from T3 Code's open built-in Preview Browser panel beside the Bot chat:
- * - Instant DOM text, URL, title, selected text, and open tabs (~15ms, read-only)
- * - Optional transient viewport screenshot (~120ms) when the user asks about the open page/visuals
- *   or when the page has minimal text (image/meme/chart/PDF/app).
- */
-export async function readLiveOpenBrowserContext(
-  threadRef: ScopedThreadRef,
-  userPromptText: string,
-): Promise<{
-  readonly openBrowser: BotChatOpenBrowserContext | undefined;
-  readonly contextImages: ReadonlyArray<BotChatOutgoingImage>;
-}> {
-  if (typeof document === "undefined") {
-    return { openBrowser: undefined, contextImages: [] };
-  }
+interface VisiblePreviewInspection {
+  readonly isPreviewVisible: boolean;
+  readonly panelSide: string;
+  readonly activePreviewTabId: string | null;
+  readonly runtimeTabId: string | null;
+  readonly webview: ElectronWebviewElement | null;
+  readonly sessions: ReadonlyArray<PreviewSessionSnapshot>;
+  readonly activeSnapshot: PreviewSessionSnapshot | null;
+  readonly activeMeta: { readonly url: string; readonly title: string };
+}
 
+function inspectVisiblePreview(threadRef: ScopedThreadRef): VisiblePreviewInspection {
   const panelState = selectThreadRightPanelState(
     useRightPanelStore.getState().byThreadKey,
     threadRef,
@@ -186,22 +221,17 @@ export async function readLiveOpenBrowserContext(
   const isPreviewVisible =
     (panelState.isOpen && activeSurface?.kind === "preview") || visibleWebviewOnScreen !== null;
 
-  if (!isPreviewVisible) {
-    return { openBrowser: undefined, contextImages: [] };
-  }
-
-  // Locate visible webview either for this thread's active preview tab or the visible preview webview
   let runtimeTabId = activePreviewTabId
     ? previewRuntimeTabId(threadRef, previewState.serverEpoch, activePreviewTabId)
     : null;
 
   let webview: ElectronWebviewElement | null = null;
-  if (runtimeTabId) {
+  if (isPreviewVisible && runtimeTabId) {
     webview = document.querySelector<ElectronWebviewElement>(
       `webview[data-preview-tab="${CSS.escape(runtimeTabId)}"]`,
     );
   }
-  if (!webview && visibleWebviewOnScreen) {
+  if (isPreviewVisible && !webview && visibleWebviewOnScreen) {
     webview = visibleWebviewOnScreen;
     runtimeTabId = visibleWebviewOnScreen.getAttribute("data-preview-tab");
   }
@@ -210,6 +240,107 @@ export async function readLiveOpenBrowserContext(
   const activeSnapshot = activePreviewTabId
     ? (previewState.sessions[activePreviewTabId] ?? null)
     : null;
+  const activeMeta = snapshotUrlAndTitle(activeSnapshot);
+
+  return {
+    isPreviewVisible,
+    panelSide,
+    activePreviewTabId,
+    runtimeTabId,
+    webview,
+    sessions,
+    activeSnapshot,
+    activeMeta,
+  };
+}
+
+function shouldAttachVisualScreenshot(
+  runtimeTabId: string | null,
+  textLength: number,
+  userPromptText: string,
+): boolean {
+  return (
+    Boolean(runtimeTabId) &&
+    (textLength < 240 ||
+      VISUAL_OR_PAGE_HINT_RE.test(userPromptText) ||
+      userPromptText.trim().length <= 16)
+  );
+}
+
+/**
+ * Zero-latency synchronous reader for the cached live browser context snapshot (default TTL 20s).
+ * Returns an empty result immediately when no preview browser is visibly open, the fresh cached
+ * snapshot on hit, or `null` on a cache miss / tab change so callers can decide whether to fetch.
+ */
+export function getCachedLiveBrowserContext(
+  threadRef: ScopedThreadRef,
+  userPromptText = "",
+  ttlMs: number = LIVE_BROWSER_CONTEXT_TTL_MS,
+): LiveOpenBrowserContextResult | null {
+  if (typeof document === "undefined") {
+    return EMPTY_BROWSER_CONTEXT;
+  }
+
+  const info = inspectVisiblePreview(threadRef);
+  if (!info.isPreviewVisible) {
+    return EMPTY_BROWSER_CONTEXT;
+  }
+
+  const key = cacheKeyForThread(threadRef);
+  const entry = liveBrowserContextCache.get(key);
+  if (!entry) return null;
+
+  const effectiveTtl = Number.isFinite(ttlMs) ? Math.max(0, ttlMs) : LIVE_BROWSER_CONTEXT_TTL_MS;
+  if (Date.now() - entry.cachedAtMs > effectiveTtl) {
+    return null;
+  }
+  if (entry.runtimeTabId !== info.runtimeTabId) {
+    return null;
+  }
+  if (info.activeMeta.url && entry.snapshotUrl && info.activeMeta.url !== entry.snapshotUrl) {
+    return null;
+  }
+
+  const textLen = entry.openBrowser?.text?.length ?? 0;
+  const needsVisual = shouldAttachVisualScreenshot(info.runtimeTabId, textLen, userPromptText);
+  return {
+    openBrowser: entry.openBrowser,
+    contextImages: needsVisual ? entry.contextImages : [],
+  };
+}
+
+async function readAndCacheLiveBrowserContext(
+  threadRef: ScopedThreadRef,
+  userPromptText: string,
+  options?: { readonly forceScreenshot?: boolean },
+): Promise<LiveOpenBrowserContextResult> {
+  if (typeof document === "undefined") {
+    return EMPTY_BROWSER_CONTEXT;
+  }
+
+  const key = cacheKeyForThread(threadRef);
+  const info = inspectVisiblePreview(threadRef);
+  if (!info.isPreviewVisible) {
+    storeLiveBrowserCacheEntry(key, {
+      openBrowser: undefined,
+      contextImages: [],
+      cachedAtMs: Date.now(),
+      runtimeTabId: null,
+      snapshotUrl: "",
+      screenshotAttempted: true,
+    });
+    return EMPTY_BROWSER_CONTEXT;
+  }
+
+  const { panelSide, activePreviewTabId, runtimeTabId, webview, sessions, activeMeta } = info;
+  const prevEntry = liveBrowserContextCache.get(key);
+  const sameTabPrevImages =
+    prevEntry &&
+    prevEntry.runtimeTabId === runtimeTabId &&
+    (!activeMeta.url || !prevEntry.snapshotUrl || activeMeta.url === prevEntry.snapshotUrl) &&
+    Date.now() - prevEntry.cachedAtMs <= LIVE_BROWSER_CONTEXT_TTL_MS
+      ? prevEntry.contextImages
+      : [];
 
   let extracted: ExtractedPageData | null = null;
   if (webview && typeof webview.executeJavaScript === "function") {
@@ -223,7 +354,6 @@ export async function readLiveOpenBrowserContext(
     }
   }
 
-  const activeMeta = snapshotUrlAndTitle(activeSnapshot);
   const url = (extracted?.url || activeMeta.url).trim();
   const title = (extracted?.title || activeMeta.title).trim();
   const selection = (extracted?.selection || "").trim();
@@ -244,7 +374,15 @@ export async function readLiveOpenBrowserContext(
     }));
 
   if (!url && !title && !text && openTabs.length === 0) {
-    return { openBrowser: undefined, contextImages: [] };
+    storeLiveBrowserCacheEntry(key, {
+      openBrowser: undefined,
+      contextImages: [],
+      cachedAtMs: Date.now(),
+      runtimeTabId,
+      snapshotUrl: activeMeta.url,
+      screenshotAttempted: true,
+    });
+    return EMPTY_BROWSER_CONTEXT;
   }
 
   const openBrowser: BotChatOpenBrowserContext = {
@@ -257,19 +395,104 @@ export async function readLiveOpenBrowserContext(
     ...(openTabs.length > 0 ? { openTabs } : {}),
   };
 
-  // Capture a transient live viewport screenshot when the user references the open page/visuals
-  // or when DOM text is sparse (images, charts, PDFs, canvas, or server-rendered webview fallback).
+  // Persist DOM snapshot immediately (~15ms) so a send racing a tight preflight budget
+  // can already pick up the fresh DOM context even if screenshot capture finishes later.
+  storeLiveBrowserCacheEntry(key, {
+    openBrowser,
+    contextImages: sameTabPrevImages,
+    cachedAtMs: Date.now(),
+    runtimeTabId,
+    snapshotUrl: activeMeta.url || url,
+    screenshotAttempted: sameTabPrevImages.length > 0,
+  });
+
+  // Capture a transient live viewport screenshot when warming or when the user references
+  // the open page/visuals or DOM text is sparse (images, charts, PDFs, canvas, etc.).
   const needsVisual =
-    Boolean(runtimeTabId) &&
-    (text.length < 240 ||
-      VISUAL_OR_PAGE_HINT_RE.test(userPromptText) ||
-      userPromptText.trim().length <= 16);
+    options?.forceScreenshot === true
+      ? Boolean(runtimeTabId)
+      : shouldAttachVisualScreenshot(runtimeTabId, text.length, userPromptText);
 
   const contextImages: BotChatOutgoingImage[] = [];
   if (needsVisual && runtimeTabId) {
     const shot = await captureLiveBrowserScreenshot(runtimeTabId);
     if (shot) contextImages.push(shot);
+    storeLiveBrowserCacheEntry(key, {
+      openBrowser,
+      contextImages,
+      cachedAtMs: Date.now(),
+      runtimeTabId,
+      snapshotUrl: activeMeta.url || url,
+      screenshotAttempted: true,
+    });
   }
 
   return { openBrowser, contextImages };
+}
+
+/**
+ * Non-blocking background warmer for the live Preview Browser context cache (TTL 20s).
+ * Deduplicates concurrent warmups per thread and quietly stores DOM + optional screenshot
+ * so subsequent user sends hit cache in 0ms.
+ */
+export function warmLiveBrowserContextCache(
+  threadRef: ScopedThreadRef,
+  options?: { readonly force?: boolean; readonly includeScreenshot?: boolean },
+): Promise<LiveOpenBrowserContextResult> {
+  if (typeof document === "undefined") {
+    return Promise.resolve(EMPTY_BROWSER_CONTEXT);
+  }
+  const info = inspectVisiblePreview(threadRef);
+  if (!info.isPreviewVisible) {
+    return Promise.resolve(EMPTY_BROWSER_CONTEXT);
+  }
+
+  const key = cacheKeyForThread(threadRef);
+  const force = options?.force === true;
+  const includeScreenshot = options?.includeScreenshot !== false;
+
+  if (!force) {
+    const existing = liveBrowserContextCache.get(key);
+    if (
+      existing &&
+      Date.now() - existing.cachedAtMs <= LIVE_BROWSER_CONTEXT_TTL_MS &&
+      existing.runtimeTabId === info.runtimeTabId &&
+      (!info.activeMeta.url || !existing.snapshotUrl || info.activeMeta.url === existing.snapshotUrl) &&
+      (!includeScreenshot || existing.screenshotAttempted)
+    ) {
+      return Promise.resolve({
+        openBrowser: existing.openBrowser,
+        contextImages: existing.contextImages,
+      });
+    }
+  }
+
+  const existingInFlight = inFlightWarmByKey.get(key);
+  if (existingInFlight) return existingInFlight;
+
+  const task = readAndCacheLiveBrowserContext(threadRef, "", {
+    forceScreenshot: includeScreenshot,
+  })
+    .catch(() => EMPTY_BROWSER_CONTEXT)
+    .finally(() => {
+      if (inFlightWarmByKey.get(key) === task) {
+        inFlightWarmByKey.delete(key);
+      }
+    });
+  inFlightWarmByKey.set(key, task);
+  return task;
+}
+
+/**
+ * Reads live context from T3 Code's open built-in Preview Browser panel beside the Bot chat:
+ * - Instant DOM text, URL, title, selected text, and open tabs (~15ms, read-only)
+ * - Optional transient viewport screenshot (~120ms) when the user asks about the open page/visuals
+ *   or when the page has minimal text (image/meme/chart/PDF/app).
+ * Always refreshes the 20s module cache for subsequent 0ms reads.
+ */
+export async function readLiveOpenBrowserContext(
+  threadRef: ScopedThreadRef,
+  userPromptText: string,
+): Promise<LiveOpenBrowserContextResult> {
+  return readAndCacheLiveBrowserContext(threadRef, userPromptText);
 }

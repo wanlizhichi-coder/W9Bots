@@ -6,6 +6,7 @@ import type { ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
 import { useThreadVisibleTurnItems } from "../../state/entities";
+import { useBotOrchestratorStore } from "./botOrchestrator";
 import {
   type Captain,
   type CaptainPresence,
@@ -18,9 +19,10 @@ import { type Mood, PixelAvatar } from "./PixelAvatar";
 type Thread = EnvironmentThreadShell;
 
 const PRESENCE_LABEL: Record<CaptainPresence, string | null> = {
-  attention: "Needs you",
+  attention: "需要你处理",
+  // Keep "Working" exact for BloomBotDock.browser.test.tsx ([aria-label="Working"]).
   working: "Working",
-  unread: "New reply",
+  unread: "有新回复",
   idle: null,
 };
 
@@ -82,10 +84,30 @@ export function nextRunLabel(at: string, now: number): string {
   }).format(time);
 }
 
+export interface CaptainCardPreview {
+  readonly text: string;
+  readonly createdAt?: string | null | undefined;
+  readonly role?: string | null | undefined;
+}
+
+export type CaptainCardPreviewInput = CaptainCardPreview | string | null | undefined;
+
+function normalizeLatestPreview(input: CaptainCardPreviewInput): string | null {
+  if (typeof input === "string") {
+    const text = previewText(input).slice(0, 240).trim();
+    return text || null;
+  }
+  if (input && typeof input === "object" && typeof input.text === "string") {
+    const text = previewText(input.text).slice(0, 240).trim();
+    return text || null;
+  }
+  return null;
+}
+
 const fact = (icon: ReactNode, text: ReactNode) => (
   <div className="flex min-w-0 items-start gap-2">
     <span className="mt-0.5 shrink-0 text-muted-foreground">{icon}</span>
-    <span className="min-w-0 text-foreground/80">{text}</span>
+    <span className="min-w-0 flex-1 text-foreground/80">{text}</span>
   </div>
 );
 
@@ -97,9 +119,30 @@ export function CaptainCard(props: {
   readonly machine: string | undefined;
   readonly nextRun: string | null;
   readonly now: number;
+  readonly latestPreview?: CaptainCardPreviewInput;
 }) {
   const { captain, presence } = props;
   const { words, doing } = useLatest(captain.thread);
+  const propPreview = normalizeLatestPreview(props.latestPreview);
+  const fastChatPreview = useBotOrchestratorStore((state) => {
+    const botKey = threadKeyOf(captain.thread);
+    const storeLatest = normalizeLatestPreview(
+      (state as { readonly latestPreviewByBotKey?: Readonly<Record<string, CaptainCardPreviewInput>> })
+        .latestPreviewByBotKey?.[botKey],
+    );
+    if (storeLatest) return storeLatest;
+    const incomingList = state.incomingByBotKey[botKey];
+    if (!incomingList || incomingList.length === 0) return null;
+    for (let i = incomingList.length - 1; i >= 0; i -= 1) {
+      const msg = incomingList[i];
+      if (!msg || msg.meta?.quiet === true) continue;
+      const cleaned = normalizeLatestPreview(msg.content);
+      if (cleaned) return cleaned;
+      if (msg.images && msg.images.length > 0) return "[图片]";
+    }
+    return null;
+  });
+  const preview = propPreview ?? fastChatPreview ?? words;
   const isBusy = props.presenceOf(captain.thread) === "working";
   const crew = captain.workers;
   return (
@@ -111,7 +154,7 @@ export function CaptainCard(props: {
             {captain.thread.title}
           </div>
           <div className="truncate text-muted-foreground" dir="auto">
-            {captain.role || "Captain"}
+            {captain.role || "Bot"}
           </div>
         </div>
       </div>
@@ -124,18 +167,18 @@ export function CaptainCard(props: {
               </span>,
             )
           : null}
-        {words
+        {preview
           ? fact(
               <MessageCircleIcon className="size-3" />,
-              <span className="line-clamp-3" dir="auto">
-                {words}
+              <span className="block truncate" dir="auto" title={preview}>
+                {preview}
               </span>,
             )
           : null}
         {props.nextRun
           ? fact(
               <CalendarClockIcon className="size-3" />,
-              `Next run ${nextRunLabel(props.nextRun, props.now)}`,
+              `下次运行 ${nextRunLabel(props.nextRun, props.now)}`,
             )
           : null}
         {props.machine ? fact(<LaptopIcon className="size-3" />, props.machine) : null}
@@ -151,11 +194,11 @@ export function CaptainCard(props: {
             </div>
           ))}
           {crew.length > 5 ? (
-            <span className="text-muted-foreground">{crew.length - 5} more</span>
+            <span className="text-muted-foreground">还有 {crew.length - 5} 个</span>
           ) : null}
         </div>
-      ) : presence === "idle" && words === null ? (
-        <p className="text-muted-foreground">Ready. Open it to give it something to do.</p>
+      ) : presence === "idle" && preview === null ? (
+        <p className="text-muted-foreground">就绪，点开即可对话</p>
       ) : null}
     </div>
   );

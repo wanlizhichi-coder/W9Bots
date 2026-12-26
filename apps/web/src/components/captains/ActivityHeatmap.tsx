@@ -168,11 +168,13 @@ const SidebarInsightCarouselShell = memo(function SidebarInsightCarouselShell({
     () => SIDEBAR_INSIGHT_SLIDES[activeIndex]?.id === "usage",
   );
   const [usageMetric, setUsageMetric] = useState<SidebarUsageMetric>(readStoredUsageMetric);
+  const [githubEditing, setGithubEditing] = useState(false);
   const [liveUsageSnapshot, setLiveUsageSnapshot] =
     useState<SidebarUsageSnapshot>(EMPTY_USAGE_SNAPSHOT);
 
   const handleSlideChange = useCallback((nextIndex: number) => {
     setActiveIndex(nextIndex);
+    setGithubEditing(false);
     const slide = SIDEBAR_INSIGHT_SLIDES[nextIndex];
     if (slide === undefined) return;
     if (slide.id === "github") setVisitedGitHub(true);
@@ -244,12 +246,40 @@ const SidebarInsightCarouselShell = memo(function SidebarInsightCarouselShell({
         label: "GitHub",
         meta: githubMetaLabel,
         syncing: githubData.loading,
+        headerAction:
+          githubData.username && !githubEditing ? (
+            <button
+              type="button"
+              className="ah-gh-handle"
+              title={`切换 GitHub 账号 (@${githubData.username})`}
+              aria-label={`切换 GitHub 账号 (@${githubData.username})`}
+              onClick={() => setGithubEditing(true)}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                width="11"
+                height="11"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="4" />
+                <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" />
+              </svg>
+            </button>
+          ) : undefined,
         render: (helpers, isActive) => (
           <SidebarGitHubHeatmapSlide
             data={githubData}
             model={githubModel}
             todayKey={todayKey}
             isActive={isActive}
+            editing={githubEditing}
+            onEditingChange={setGithubEditing}
             onShowTooltip={helpers.showForElement}
             onHideTooltip={helpers.hide}
           />
@@ -279,6 +309,7 @@ const SidebarInsightCarouselShell = memo(function SidebarInsightCarouselShell({
       githubMetaLabel,
       githubData,
       githubModel,
+      githubEditing,
       usageMetaLabel,
       usageSnapshot,
       usageMetric,

@@ -1581,3 +1581,69 @@ test("checkpointer: interrupt() suspends with GraphInterruptSignal and resume() 
     s.close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// P1-3: allow-once TTL enforcement + single-use atomic CAS
+// ---------------------------------------------------------------------------
+test("approvals: consumeAllowOnce enforces TTL and returns expired without consuming (P1-3)", () => {
+  const s = setup();
+  try {
+    const mk = (ttlMs) => {
+      const a = s.approvals.createApproval({
+        kind: "tool.call",
+        botKey: "bot:alpha",
+        sourceSessionKey: "sess:alpha",
+        actionPayload: { tool: "exec" },
+        presentation: { title: "Exec" },
+        ttlMs,
+      });
+      const decided = s.approvals.decideApproval({
+        approvalId: a.approvalId,
+        decision: "allow-once",
+        resolvedBy: "user:alice",
+        resolvedRole: "operator-ui",
+      });
+      assert.equal(decided.outcome, "resolved");
+      return a;
+    };
+
+    // Expired approval (now > expires_at_ms) is never consumable.
+    const expired = mk(1_000);
+    s.clock.advance(1_001);
+    const cExpired = s.approvals.consumeAllowOnce(expired.approvalId, {
+      consumedBy: "worker-1",
+      expectedRequestBinding: expired.requestBinding,
+    });
+    assert.equal(cExpired.outcome, "expired");
+    assert.equal(cExpired.reason, "ttl_expired");
+    assert.equal(cExpired.approval.consumedAtMs, null);
+    assert.equal(cExpired.approval.consumedBy, null);
+    // A second attempt at the same expired approval stays expired (never consumed).
+    const cExpiredAgain = s.approvals.consumeAllowOnce(expired.approvalId, {
+      consumedBy: "worker-1",
+      expectedRequestBinding: expired.requestBinding,
+    });
+    assert.equal(cExpiredAgain.outcome, "expired");
+    assert.equal(s.approvals.getApproval(expired.approvalId).consumedAtMs, null);
+
+    // Valid at the exact expiry boundary (expires_at_ms >= now).
+    const boundary = mk(1_000);
+    s.clock.advance(1_000);
+    const cBoundary = s.approvals.consumeAllowOnce(boundary.approvalId, {
+      consumedBy: "worker-2",
+      expectedRequestBinding: boundary.requestBinding,
+    });
+    assert.equal(cBoundary.outcome, "consumed");
+    assert.equal(cBoundary.approval.consumedBy, "worker-2");
+
+    // Single-use: a consumed approval can never be replayed even before expiry.
+    const cReplay = s.approvals.consumeAllowOnce(boundary.approvalId, {
+      consumedBy: "worker-3",
+      expectedRequestBinding: boundary.requestBinding,
+    });
+    assert.equal(cReplay.outcome, "already_consumed");
+    assert.equal(cReplay.approval.consumedBy, "worker-2");
+  } finally {
+    s.close();
+  }
+});

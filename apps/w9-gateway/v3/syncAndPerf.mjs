@@ -7,11 +7,29 @@ import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 
-const MESSAGE_TABLE_SQL = `
-CREATE TABLE IF NOT EXISTS v3_bot_messages (
+// [P2-3] Message IDs are only unique per bot: two different bots may mirror the
+// same upstream message id without colliding. The composite key is
+// `UNIQUE (bot_key, message_id)`; legacy databases created with a global
+// `message_id TEXT NOT NULL UNIQUE` are migrated in place (see ensureMessageSchema).
+const MESSAGE_COLUMNS = Object.freeze([
+  "bot_key",
+  "seq",
+  "message_id",
+  "role",
+  "content",
+  "revision",
+  "status",
+  "metadata_json",
+  "created_at_ms",
+  "updated_at_ms",
+]);
+
+function messageTableSql(tableName) {
+  return `
+CREATE TABLE IF NOT EXISTS ${tableName} (
   bot_key TEXT NOT NULL,
   seq INTEGER NOT NULL,
-  message_id TEXT NOT NULL UNIQUE,
+  message_id TEXT NOT NULL,
   role TEXT NOT NULL,
   content TEXT NOT NULL,
   revision INTEGER NOT NULL DEFAULT 1,
@@ -19,10 +37,68 @@ CREATE TABLE IF NOT EXISTS v3_bot_messages (
   metadata_json TEXT NOT NULL DEFAULT '{}',
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL,
-  PRIMARY KEY (bot_key, seq)
+  PRIMARY KEY (bot_key, seq),
+  UNIQUE (bot_key, message_id)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_v3_msg_updated ON v3_bot_messages(bot_key, updated_at_ms);
 `;
+}
+
+const MESSAGE_INDEX_SQL =
+  "CREATE INDEX IF NOT EXISTS idx_v3_msg_updated ON v3_bot_messages(bot_key, updated_at_ms);";
+const MESSAGE_TABLE_SQL = `${messageTableSql("v3_bot_messages")}${MESSAGE_INDEX_SQL}`;
+
+function hasCompositeMessageUnique(sql) {
+  return /UNIQUE\s*\(\s*bot_key\s*,\s*message_id\s*\)/i.test(String(sql || ""));
+}
+
+/**
+ * Create the table if absent and migrate legacy single-column `message_id UNIQUE`
+ * schemas to `UNIQUE (bot_key, message_id)` without losing rows.
+ * @returns {boolean} true when a migration ran.
+ */
+function ensureMessageSchema(store, db) {
+  db.exec(MESSAGE_TABLE_SQL);
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'v3_bot_messages'")
+    .get();
+  if (hasCompositeMessageUnique(row?.sql)) return false;
+
+  let migrated = false;
+  writeTx(store, (tx) => {
+    const current = tx
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'v3_bot_messages'")
+      .get();
+    if (hasCompositeMessageUnique(current?.sql)) return;
+    const existingColumns = new Set(
+      tx.prepare("PRAGMA table_info(v3_bot_messages)").all().map((c) => String(c.name)),
+    );
+    const missing = MESSAGE_COLUMNS.filter((name) => !existingColumns.has(name));
+    if (missing.length > 0) {
+      throw new Error(
+        `v3_bot_messages migration aborted: legacy table is missing columns ${missing.join(", ")}`,
+      );
+    }
+    const cols = MESSAGE_COLUMNS.join(", ");
+    tx.exec("DROP TABLE IF EXISTS v3_bot_messages_v2");
+    tx.exec(messageTableSql("v3_bot_messages_v2"));
+    tx.exec(`INSERT OR IGNORE INTO v3_bot_messages_v2 (${cols}) SELECT ${cols} FROM v3_bot_messages`);
+    tx.exec("DROP TABLE v3_bot_messages");
+    tx.exec("ALTER TABLE v3_bot_messages_v2 RENAME TO v3_bot_messages");
+    // The old index was dropped together with the legacy table; recreate it.
+    tx.exec(MESSAGE_INDEX_SQL);
+    migrated = true;
+  });
+  return migrated;
+}
+
+const DEFAULT_MAX_MESSAGES_PER_BOT = 2000;
+
+function normalizeRetainLimit(value) {
+  if (value === null || value === undefined || value === false) return 0;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.trunc(n);
+}
 
 function getDb(store) {
   if (store?.db) return store.db;
@@ -37,6 +113,29 @@ function writeTx(store, fn) {
   try {
     const result = fn(db);
     db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw error;
+  }
+}
+
+/**
+ * Run `fn(db)` inside a single read-consistent section. Prefers an injected
+ * `withReadTx`; otherwise opens a short `BEGIN DEFERRED` read transaction on
+ * the connection (falling back to a plain synchronous run when a transaction
+ * is already active on this connection).
+ */
+function runReadSnapshot(store, db, fn) {
+  if (typeof store?.withReadTx === "function") return store.withReadTx(fn);
+  try {
+    db.exec("BEGIN DEFERRED");
+  } catch {
+    return fn(db);
+  }
+  try {
+    const result = fn(db);
+    try { db.exec("COMMIT"); } catch {}
     return result;
   } catch (error) {
     try { db.exec("ROLLBACK"); } catch {}
@@ -79,23 +178,52 @@ function calculateEtag(botKey, latestSeq, maxRevisionSum) {
   return `W/"${botHash(botKey)}:${latestSeq}:${maxRevisionSum}"`;
 }
 
-/** Durable per-bot, row-oriented incremental message store. */
-export function createIncrementalMessageStore({ store, now = () => Date.now() } = {}) {
+/**
+ * Durable per-bot, row-oriented incremental message store.
+ *
+ * @param {object} [options]
+ * @param {object|import("node:sqlite").DatabaseSync} [options.store]
+ * @param {() => number} [options.now]
+ * @param {number|null} [options.maxMessagesPerBot=2000] Retain at most this many
+ *   newest rows (by `seq`) per bot after each append; `0` or `null` disables trimming.
+ */
+export function createIncrementalMessageStore({
+  store,
+  now = () => Date.now(),
+  maxMessagesPerBot = DEFAULT_MAX_MESSAGES_PER_BOT,
+} = {}) {
   const db = getDb(store);
-  db.exec(MESSAGE_TABLE_SQL);
+  const migrated = ensureMessageSchema(store, db);
+  const retainLimit = normalizeRetainLimit(maxMessagesPerBot);
 
   function appendMessage({ botKey, messageId, role, content, status = "final", metadata = {} } = {}) {
     if (botKey == null || messageId == null) throw new TypeError("botKey and messageId are required");
+    const key = String(botKey);
+    const id = String(messageId);
     return writeTx(store, (tx) => {
-      const existing = tx.prepare("SELECT * FROM v3_bot_messages WHERE message_id = ?").get(String(messageId));
+      const existing = tx
+        .prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND message_id = ?")
+        .get(key, id);
       if (existing) return rowToMessage(existing);
-      const next = tx.prepare("SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM v3_bot_messages WHERE bot_key = ?").get(String(botKey));
+      const next = tx.prepare("SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM v3_bot_messages WHERE bot_key = ?").get(key);
       const timestamp = finiteInt(now(), Date.now());
       tx.prepare(`INSERT INTO v3_bot_messages
         (bot_key, seq, message_id, role, content, revision, status, metadata_json, created_at_ms, updated_at_ms)
         VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`)
-        .run(String(botKey), Number(next.next_seq), String(messageId), String(role ?? "assistant"), String(content ?? ""), String(status ?? "final"), JSON.stringify(metadata ?? {}), timestamp, timestamp);
-      return rowToMessage(tx.prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND seq = ?").get(String(botKey), Number(next.next_seq)));
+        .run(key, Number(next.next_seq), id, String(role ?? "assistant"), String(content ?? ""), String(status ?? "final"), JSON.stringify(metadata ?? {}), timestamp, timestamp);
+      if (retainLimit > 0) {
+        // Keep the `retainLimit` newest rows for this bot; trim only by oldest `seq`.
+        const boundary = tx
+          .prepare("SELECT seq FROM v3_bot_messages WHERE bot_key = ? ORDER BY seq DESC LIMIT 1 OFFSET ?")
+          .get(key, retainLimit - 1);
+        if (boundary) {
+          tx.prepare("DELETE FROM v3_bot_messages WHERE bot_key = ? AND seq < ?").run(
+            key,
+            Number(boundary.seq),
+          );
+        }
+      }
+      return rowToMessage(tx.prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND seq = ?").get(key, Number(next.next_seq)));
     });
   }
 
@@ -114,30 +242,98 @@ export function createIncrementalMessageStore({ store, now = () => Date.now() } 
     });
   }
 
-  function getDelta({ botKey, afterSeq = 0, updatedSinceMs = 0, limit = 100, ifNoneMatch = null } = {}) {
+  function getDelta({
+    botKey,
+    afterSeq = 0,
+    updatedSinceMs = 0,
+    updatedAfterSeq = 0,
+    limit = 100,
+    ifNoneMatch = null,
+  } = {}) {
     if (botKey == null) throw new TypeError("botKey is required");
     const key = String(botKey);
     const after = finiteInt(afterSeq, 0, 0);
     const since = finiteInt(updatedSinceMs, 0, 0);
-    const pageSize = finiteInt(limit, 100, 0);
-    const latest = db.prepare("SELECT COALESCE(MAX(seq), 0) AS latest_seq, COALESCE(SUM(revision), 0) AS max_revision_sum FROM v3_bot_messages WHERE bot_key = ?").get(key);
-    const latestSeq = Number(latest.latest_seq);
-    const etag = calculateEtag(key, latestSeq, Number(latest.max_revision_sum));
-    const newRows = db.prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?").all(key, after, pageSize);
-    const updatedRows = db.prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND updated_at_ms > ? AND seq <= ? ORDER BY seq ASC LIMIT ?").all(key, since, after, pageSize);
-    if (ifNoneMatch != null && String(ifNoneMatch) === etag && newRows.length === 0 && updatedRows.length === 0) {
-      return { notModified: true, etag, latestSeq, messages: [], updatedMessages: [] };
-    }
-    return {
-      notModified: false,
-      etag,
-      latestSeq,
-      messages: newRows.map(rowToMessage),
-      updatedMessages: updatedRows.map(rowToMessage),
-    };
+    const updatedAfter = finiteInt(updatedAfterSeq, 0, 0);
+    // [P2-5] Clamp the page size to a bounded range [1, 500].
+    const pageSize = Math.min(500, Math.max(1, finiteInt(limit, 100, 1)));
+    // [P2-3] Read latest/etag, newRows and updatedRows from one consistent
+    // snapshot so a concurrent writer can never pair an ETag with rows from a
+    // different revision of the table.
+    return runReadSnapshot(store, db, (tx) => {
+      const latest = tx
+        .prepare(
+          `SELECT COALESCE(MAX(seq), 0) AS latest_seq,
+                  MIN(seq) AS min_seq,
+                  COALESCE(SUM(revision), 0) AS max_revision_sum
+           FROM v3_bot_messages WHERE bot_key = ?`,
+        )
+        .get(key);
+      const latestSeq = Number(latest.latest_seq);
+      // [P2-5] Oldest surviving seq for this bot (null when nothing is retained).
+      const trimmedBeforeSeq = latest.min_seq == null ? null : Number(latest.min_seq);
+      // A caller resuming from a cursor older than the retained window has lost rows.
+      const gapDetected = Boolean(after > 0 && trimmedBeforeSeq != null && after < trimmedBeforeSeq - 1);
+      const etag = calculateEtag(key, latestSeq, Number(latest.max_revision_sum));
+      const newRows = tx
+        .prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?")
+        .all(key, after, pageSize);
+      // [P2-3] Only scan revised rows when the caller passed a positive
+      // `updatedSinceMs`. With 0/omitted the query used to match every row
+      // (`updated_at_ms > 0`) with `seq <= afterSeq`, so `updatedMessages` was
+      // never empty and `If-None-Match` could never produce a 304.
+      // [P2-5] `updatedAfterSeq` is an optional cursor over updated rows.
+      const updatedRows = since > 0
+        ? tx
+            .prepare(
+              "SELECT * FROM v3_bot_messages WHERE bot_key = ? AND updated_at_ms > ? AND seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?",
+            )
+            .all(key, since, updatedAfter, after, pageSize)
+        : [];
+      const lastDeliveredSeq = newRows.length > 0 ? Number(newRows[newRows.length - 1].seq) : null;
+      const nextAfterSeq = lastDeliveredSeq == null ? after : lastDeliveredSeq;
+      const hasMore = Boolean(lastDeliveredSeq != null && lastDeliveredSeq < latestSeq);
+      if (ifNoneMatch != null && String(ifNoneMatch) === etag && newRows.length === 0 && updatedRows.length === 0) {
+        return {
+          notModified: true,
+          etag,
+          latestSeq,
+          trimmedBeforeSeq,
+          gapDetected,
+          nextAfterSeq,
+          hasMore,
+          messages: [],
+          updatedMessages: [],
+        };
+      }
+      return {
+        notModified: false,
+        etag,
+        latestSeq,
+        trimmedBeforeSeq,
+        gapDetected,
+        nextAfterSeq,
+        hasMore,
+        messages: newRows.map(rowToMessage),
+        updatedMessages: updatedRows.map(rowToMessage),
+      };
+    });
   }
 
-  return { appendMessage, patchMessage, getDelta };
+  /**
+   * Delete every incremental-sync message row owned by `botKey`.
+   * Returns the number of rows removed; subsequent `getDelta` calls report
+   * `latestSeq === 0` and no messages.
+   */
+  function clearBotMessages(botKey) {
+    if (botKey == null) throw new TypeError("botKey is required");
+    return writeTx(store, (tx) => {
+      const res = tx.prepare("DELETE FROM v3_bot_messages WHERE bot_key = ?").run(String(botKey));
+      return Number(res?.changes ?? 0);
+    });
+  }
+
+  return { appendMessage, patchMessage, getDelta, clearBotMessages, migrated, maxMessagesPerBot: retainLimit };
 }
 
 /** Fast provisional report plus an optional asynchronous in-place refinement. */

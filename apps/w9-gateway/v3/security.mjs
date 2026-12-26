@@ -8,7 +8,9 @@ import { sha256Hex, hmacSha256Base64Url, timingSafeEqualStr, looksLikeCredential
 
 const DEFAULT_ALLOWED_ORIGINS = Object.freeze([
   "http://127.0.0.1:*",
+  "http://127.0.0.1",
   "http://localhost:*",
+  "http://localhost",
   "http://100.*:*",
   "t3code://*",
   "t3code-dev://*",
@@ -16,6 +18,10 @@ const DEFAULT_ALLOWED_ORIGINS = Object.freeze([
   "app://.",
   "tauri://localhost",
 ]);
+const CGNAT_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+const TAILSCALE_ORIGIN_RE = new RegExp(
+  `^http:\\/\\/100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${CGNAT_OCTET}\\.${CGNAT_OCTET}(?::\\d+)?$`,
+);
 const ALNUM = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 const HEALTH_PATHS = new Set(["/health", "/healthz", "/ready", "/readyz", "/live", "/livez", "/api/health"]);
 
@@ -38,17 +44,35 @@ function setHeader(res, name, value) {
 }
 function result(ok, extra = {}) { return { ok: Boolean(ok), ...extra }; }
 function normalizeSet(value) { return value instanceof Set ? value : new Set(Array.isArray(value) ? value : value == null ? [] : [value]); }
+function isLegalOriginValue(value) {
+  const o = String(value || "");
+  if (!o || o === "null" || /\s/.test(o)) return false;
+  let parsed;
+  try { parsed = new URL(o); } catch { return false; }
+  const protocol = String(parsed.protocol || "").toLowerCase();
+  if (!protocol) return false;
+  if (protocol === "http:" || protocol === "https:") return Boolean(parsed.hostname) && o === parsed.origin;
+  // Non-special schemes (t3code://, app://, file://, tauri://) serialize to an
+  // opaque origin, so validate the explicit `scheme://` shape instead.
+  return o.startsWith(`${protocol}//`);
+}
 function matchesOrigin(origin, allowed) {
   const o = String(origin || "");
   const a = String(allowed || "");
   if (!o || !a) return false;
   if (a === o) return true;
-  if (a === "*") return false;
+  // [P2-1] An explicit operator-configured `"*"` entry (never part of
+  // DEFAULT_ALLOWED_ORIGINS) mirrors legacy `W9_ALLOWED_ORIGINS="*"` but still
+  // requires a real, non-empty Origin value.
+  if (a === "*") return isLegalOriginValue(o);
   if (a.endsWith(":*")) {
     if (a === "http://100.*:*") {
-      return /^http:\/\/100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?::\d+)?$/.test(o);
+      return TAILSCALE_ORIGIN_RE.test(o);
     }
     const prefix = a.slice(0, -2);
+    // Accept both `http://localhost:5173` and the port-less spelling
+    // `http://localhost` (port 80 / reverse proxy / Tailscale Serve).
+    if (o === prefix) return true;
     return o.startsWith(`${prefix}:`) && o.length > prefix.length + 1;
   }
   if (a === "app://.") return o === "app://." || o.startsWith("app://");
@@ -100,6 +124,9 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
   if (!store?.db || typeof store.db.prepare !== "function") throw new TypeError("store.db with prepare() is required");
   const db = store.db;
   const origins = [...DEFAULT_ALLOWED_ORIGINS, ...(Array.isArray(allowedOrigins) ? allowedOrigins : [allowedOrigins]).filter(Boolean)];
+  // [P2-1] Wildcard is opt-in only (never present in DEFAULT_ALLOWED_ORIGINS).
+  // When enabled, never pair an echoed Origin with Allow-Credentials: true.
+  const wildcardOriginConfigured = origins.includes("*");
   const secret = signingSecret ?? crypto.randomBytes(32);
   const failureWindows = new Map();
   const sseTickets = new Map();
@@ -109,7 +136,15 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
     const method = requestMethod(req);
     const crossSite = String(header(req, "sec-fetch-site") || "").toLowerCase() === "cross-site";
     const known = !origin || origins.some((x) => matchesOrigin(origin, x));
-    if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS" && ((!known && origin) || crossSite)) return result(false, { status: 403, code: "ORIGIN_FORBIDDEN" });
+    // [P2-4] State-changing cross-site requests are rejected unless the Origin
+    // itself is on the allow-list. Browsers can tag legitimate desktop/local
+    // clients (t3code://, http://localhost, ...) as `cross-site` when they talk
+    // to 127.0.0.1, so a whitelisted Origin must not be rejected for that
+    // header alone; cross-site requests without a trusted Origin stay blocked.
+    const crossSiteBlocked = crossSite && !(origin && known);
+    if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS" && ((!known && origin) || crossSiteBlocked)) {
+      return result(false, { status: 403, code: "ORIGIN_FORBIDDEN" });
+    }
     return result(true, { origin: origin || null, allowed: known });
   }
 
@@ -118,7 +153,7 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
     const origin = header(req, "origin");
     if (origin && checked.ok && checked.allowed) {
       setHeader(res, "Access-Control-Allow-Origin", origin);
-      if (allowCredentials) setHeader(res, "Access-Control-Allow-Credentials", "true");
+      if (allowCredentials && !wildcardOriginConfigured) setHeader(res, "Access-Control-Allow-Credentials", "true");
       setHeader(res, "Vary", "Origin");
       setHeader(res, "Cross-Origin-Resource-Policy", "cross-origin");
     } else if (!origin && checked.ok && checked.allowed) {
@@ -155,13 +190,32 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
     return { code, expiresAtMs: created + Math.max(1, Number(ttlMs) || 300_000), role: String(role || "operator-ui"), label: String(label || ""), allowedBots: Array.isArray(allowedBots) ? allowedBots : [] };
   }
 
+  // Loose anti-brute-force on loopback: more than 30 failures inside a rolling
+  // 60s window locks the address for 60s. Remote addresses keep the stricter
+  // 10-failures → 300s lockout.
+  const LOOPBACK_FAILURE_LIMIT = 30;
+  const LOOPBACK_FAILURE_WINDOW_MS = 60_000;
+  const LOOPBACK_LOCK_MS = 60_000;
+
+  function isLoopbackClient(key) {
+    const k = String(key || "").toLowerCase();
+    return k === "127.0.0.1" || k === "::1" || k === "::ffff:127.0.0.1" || k.startsWith("127.");
+  }
+
   function registerFailure(ip, at) {
     const key = String(ip || "unknown");
-    const local = key === "127.0.0.1" || key === "::1";
+    const local = isLoopbackClient(key);
     const existing = failureWindows.get(key) || { failures: [], lockedUntil: 0 };
-    existing.failures = existing.failures.filter((t) => at - t < 60_000);
+    existing.failures = existing.failures.filter((t) => at - t < LOOPBACK_FAILURE_WINDOW_MS);
     existing.failures.push(at);
-    if (!local && existing.failures.length >= 10) existing.lockedUntil = Math.max(existing.lockedUntil, at + 300_000);
+    if (local) {
+      if (existing.failures.length > LOOPBACK_FAILURE_LIMIT) {
+        existing.lockedUntil = Math.max(existing.lockedUntil, at + LOOPBACK_LOCK_MS);
+        existing.failures = [];
+      }
+    } else if (existing.failures.length >= 10) {
+      existing.lockedUntil = Math.max(existing.lockedUntil, at + 300_000);
+    }
     failureWindows.set(key, existing);
     return existing;
   }
@@ -170,14 +224,21 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
     const at = Number(now());
     const key = String(clientIp || "unknown");
     const state = failureWindows.get(key);
-    if (state?.lockedUntil > at && key !== "127.0.0.1" && key !== "::1") return result(false, { status: 429, code: "PAIRING_LOCKED", retryAfterMs: state.lockedUntil - at });
+    if (state?.lockedUntil > at) {
+      return result(false, { status: 429, code: "PAIRING_LOCKED", retryAfterMs: state.lockedUntil - at });
+    }
     const suppliedHash = sha256Hex(String(code ?? ""));
     const row = db.prepare("SELECT * FROM auth_pairing_codes WHERE code_hash = ?").get(suppliedHash);
     const compareHash = row?.code_hash || sha256Hex(crypto.randomBytes(24).toString("hex"));
     const validHash = safeEqual(suppliedHash, compareHash);
     if (!row || !validHash || row.consumed_at_ms != null || Number(row.expires_at_ms) <= at) {
       const updated = registerFailure(key, at);
-      return result(false, { status: updated.lockedUntil > at && key !== "127.0.0.1" && key !== "::1" ? 429 : 401, code: updated.lockedUntil > at && key !== "127.0.0.1" && key !== "::1" ? "PAIRING_LOCKED" : "PAIRING_INVALID" });
+      const locked = updated.lockedUntil > at;
+      return result(false, {
+        status: locked ? 429 : 401,
+        code: locked ? "PAIRING_LOCKED" : "PAIRING_INVALID",
+        ...(locked ? { retryAfterMs: updated.lockedUntil - at } : {}),
+      });
     }
     const issue = () => {
       const token = `w9d_${crypto.randomBytes(32).toString("base64url")}`;
@@ -236,15 +297,49 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
     return access.ok ? result(true, { principal, ...access }) : access;
   }
 
+  function currentPolicyGeneration() {
+    return Number(db.prepare("SELECT policy_generation FROM auth_meta WHERE id = 1").get()?.policy_generation || 1);
+  }
+
+  // [P1-1] Revoking a single device only marks that row; `authenticateRequest`
+  // rejects `revoked_at_ms != null` immediately. Bumping the global
+  // `policy_generation` here would invalidate every other healthy device (a
+  // fleet-wide DoS from a single revoke, even for an unknown deviceId). Only
+  // `revokeAllDevices` advances the global generation.
   function revokeDevice(deviceId) {
     const at = Number(now());
-    const mutate = () => { const changed = db.prepare("UPDATE auth_devices SET revoked_at_ms = ? WHERE device_id = ? AND revoked_at_ms IS NULL").run(at, String(deviceId)); db.prepare("UPDATE auth_meta SET policy_generation = policy_generation + 1, updated_at = ? WHERE id = 1").run(new Date(at).toISOString()); return { revoked: Number(changed.changes || 0) > 0, policyGeneration: Number(db.prepare("SELECT policy_generation FROM auth_meta WHERE id = 1").get().policy_generation) }; };
+    const id = String(deviceId ?? "");
+    const mutate = () => {
+      const changed = db.prepare("UPDATE auth_devices SET revoked_at_ms = ? WHERE device_id = ? AND revoked_at_ms IS NULL").run(at, id);
+      return { revoked: Number(changed.changes || 0) === 1, policyGeneration: currentPolicyGeneration() };
+    };
     return typeof store.withWriteTx === "function" ? store.withWriteTx(mutate) : mutate();
   }
   function revokeAllDevices() {
     const at = Number(now());
-    const mutate = () => { const changed = db.prepare("UPDATE auth_devices SET revoked_at_ms = ? WHERE revoked_at_ms IS NULL").run(at); db.prepare("UPDATE auth_meta SET policy_generation = policy_generation + 1, updated_at = ? WHERE id = 1").run(new Date(at).toISOString()); return { revoked: Number(changed.changes || 0), policyGeneration: Number(db.prepare("SELECT policy_generation FROM auth_meta WHERE id = 1").get().policy_generation) }; };
+    const mutate = () => {
+      const changed = db.prepare("UPDATE auth_devices SET revoked_at_ms = ? WHERE revoked_at_ms IS NULL").run(at);
+      db.prepare("UPDATE auth_meta SET policy_generation = policy_generation + 1, updated_at = ? WHERE id = 1").run(new Date(at).toISOString());
+      return { revoked: Number(changed.changes || 0), policyGeneration: currentPolicyGeneration() };
+    };
     return typeof store.withWriteTx === "function" ? store.withWriteTx(mutate) : mutate();
+  }
+  /** Read-only device lookup (never exposes token_hash) for scope checks. */
+  function getDevice(deviceId) {
+    const row = db.prepare("SELECT device_id, role, label, allowed_bots_json, policy_generation, created_at_ms, revoked_at_ms, last_seen_at_ms FROM auth_devices WHERE device_id = ?").get(String(deviceId ?? ""));
+    if (!row) return null;
+    let allowedBots = [];
+    try { const parsed = JSON.parse(row.allowed_bots_json || "[]"); allowedBots = Array.isArray(parsed) ? parsed.map(String) : []; } catch { allowedBots = []; }
+    return {
+      deviceId: row.device_id,
+      role: row.role,
+      label: row.label,
+      allowedBots,
+      policyGeneration: Number(row.policy_generation),
+      createdAtMs: row.created_at_ms ?? null,
+      revokedAtMs: row.revoked_at_ms ?? null,
+      lastSeenAtMs: row.last_seen_at_ms ?? null,
+    };
   }
 
   function authorizeAction(principal = {}, { method = "GET", pathname = "/", botKey } = {}) {
@@ -255,6 +350,16 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
     if (!principal || !role) return deny("AUTH_REQUIRED");
     if (role === "operator-ui") {
       const bots = Array.isArray(principal.allowedBots) ? principal.allowedBots : [];
+      // [P1-5][P2-6] Auth-management routes enforce their own scope rules in the
+      // router handler; a restricted operator device must still reach them so
+      // it gets a precise PAIR_CODE_SCOPE_EXCEEDED / REVOKE_FORBIDDEN instead
+      // of being misreported as BOT_FORBIDDEN. When a concrete botKey is
+      // supplied it is still checked (e.g. `?botKey=kckj:foo`).
+      const selfScoped =
+        path === "/api/v3/auth/pair-code" ||
+        path === "/api/v3/auth/revoke" ||
+        path === "/api/v3/auth/pair";
+      if (!botKey && selfScoped) return result(true, { authorized: true });
       const canAccess = !botKey ? bots.includes("*") : allowedBot(bots, botKey);
       return canAccess ? result(true, { authorized: true }) : deny("BOT_FORBIDDEN");
     }
@@ -283,7 +388,7 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
     return safeEqual(expected, sig) ? result(true, { botHash, fileName: safe, exp: expiry }) : result(false, { code: "MEDIA_INVALID" });
   }
 
-  return { checkOrigin, applySecurityHeaders, mintPairingCode, exchangePairingCode, issueSseTicket, authenticateRequest, revokeDevice, revokeAllDevices, authorizeAction, signMediaUrl, verifyMediaUrl, detectImageMagic, safeAttachmentName };
+  return { checkOrigin, applySecurityHeaders, mintPairingCode, exchangePairingCode, issueSseTicket, authenticateRequest, revokeDevice, revokeAllDevices, getDevice, authorizeAction, signMediaUrl, verifyMediaUrl, detectImageMagic, safeAttachmentName };
 }
 
 export function createCredentialVault({ cliProxyBase = "http://127.0.0.1:8317", cliProxyKey = "", allowedT3Hosts = [], allowedMcpTools = [] } = {}) {

@@ -14,16 +14,19 @@ const DISALLOWED_BOT_MODEL_NAMES = new Set([
   "fable",
 ]);
 
-/** Blocks `fable 5.2` and all known aliases/provider-prefixed variants (global W9 redline). */
+/** Blocks `fable 5.2` and all known aliases/provider-prefixed/spacing variants (global W9 redline). */
 export function isDisallowedBotModel(model: string | null | undefined): boolean {
   if (!model) return false;
   const normalized = model.trim().toLowerCase();
   const base = normalized.includes("/") ? (normalized.split("/").at(-1) ?? normalized) : normalized;
+  const canonical = base.replace(/[\s_.-]+/g, "");
   return (
     DISALLOWED_BOT_MODEL_NAMES.has(normalized) ||
     DISALLOWED_BOT_MODEL_NAMES.has(base) ||
     base.startsWith("claude-fable-5-2") ||
-    base.startsWith("claude-fable-5.2")
+    base.startsWith("claude-fable-5.2") ||
+    canonical === "fable" ||
+    canonical.includes("fable52")
   );
 }
 

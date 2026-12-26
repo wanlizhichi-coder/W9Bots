@@ -40,6 +40,7 @@ export interface SidebarCarouselSlideItem {
   readonly label: string;
   readonly meta: string;
   readonly syncing?: boolean | undefined;
+  readonly headerAction?: ReactNode | undefined;
   readonly render: (helpers: CarouselTooltipHelpers, isActive: boolean) => ReactNode;
 }
 
@@ -228,7 +229,13 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
 
   const handleDotKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (slideCount <= 1) return;
-    const next = nextCarouselIndexForKey(activeIndex, event.key, slideCount);
+    const mappedKey =
+      event.key === "ArrowLeft"
+        ? "ArrowUp"
+        : event.key === "ArrowRight"
+          ? "ArrowDown"
+          : event.key;
+    const next = nextCarouselIndexForKey(activeIndex, mappedKey, slideCount);
     if (next === null) return;
     event.preventDefault();
     event.stopPropagation();
@@ -364,24 +371,70 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
         className={slideCount > 1 ? "ah-card ah-card--carousel" : "ah-card"}
         onKeyDown={handleCardKeyDown}
       >
-        <button
-          type="button"
-          className="ah-header"
-          onClick={toggleCollapsed}
-          aria-expanded={!collapsed}
-          aria-controls={bodyId}
-          title={collapsed ? `Expand ${activeSlide.label}` : `Collapse ${activeSlide.label}`}
-        >
-          <span className="ah-title">{activeSlide.label}</span>
-          <span className="ah-header-meta">
-            <span
-              className="ah-sync"
-              data-active={syncing ? "true" : "false"}
-              aria-hidden="true"
-            />
-            <span className="ah-meta">{activeSlide.meta}</span>
-          </span>
-        </button>
+        <div className="ah-header-bar">
+          <button
+            type="button"
+            className="ah-header"
+            onClick={toggleCollapsed}
+            aria-expanded={!collapsed}
+            aria-controls={bodyId}
+            title={collapsed ? `Expand ${activeSlide.label}` : `Collapse ${activeSlide.label}`}
+          >
+            <span className="ah-title">{activeSlide.label}</span>
+            <span className="ah-header-meta">
+              <span
+                className="ah-sync"
+                data-active={syncing ? "true" : "false"}
+                aria-hidden="true"
+              />
+              <span className="ah-meta">{activeSlide.meta}</span>
+            </span>
+          </button>
+
+          {!collapsed && activeSlide.headerAction ? (
+            <span className="ah-header-action">{activeSlide.headerAction}</span>
+          ) : null}
+
+          {slideCount > 1 ? (
+            <div
+              className="ah-dots"
+              role="tablist"
+              aria-orientation="horizontal"
+              aria-label="Switch insight view"
+            >
+              {slides.map((slide, index) => {
+                const isSelected = index === activeIndex;
+                return (
+                  <button
+                    key={slide.id}
+                    ref={(el) => {
+                      dotRefs.current[index] = el;
+                    }}
+                    id={`${baseId}-tab-${slide.id}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    aria-controls={`${baseId}-panel-${slide.id}`}
+                    aria-label={slide.label}
+                    title={slide.label}
+                    tabIndex={isSelected ? 0 : -1}
+                    data-carousel-dot={slide.id}
+                    data-active={isSelected ? "true" : "false"}
+                    className="ah-dot-btn"
+                    onClick={() => selectSlide(index)}
+                    onKeyDown={handleDotKeyDown}
+                    onPointerEnter={(event) => showTooltipForElement(slide.label, event.currentTarget)}
+                    onPointerLeave={hideTooltip}
+                    onFocus={(event) => showTooltipForElement(slide.label, event.currentTarget)}
+                    onBlur={hideTooltip}
+                  >
+                    <span className="ah-dot" aria-hidden="true" />
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
 
         {collapsed ? null : (
           <div ref={stageRef} id={bodyId} className="ah-stage">
@@ -432,46 +485,6 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
                 </div>
               </div>
             </div>
-
-            {slideCount > 1 ? (
-              <div
-                className="ah-dots"
-                role="tablist"
-                aria-orientation="vertical"
-                aria-label="Switch insight view"
-              >
-                {slides.map((slide, index) => {
-                  const isSelected = index === activeIndex;
-                  return (
-                    <button
-                      key={slide.id}
-                      ref={(el) => {
-                        dotRefs.current[index] = el;
-                      }}
-                      id={`${baseId}-tab-${slide.id}`}
-                      type="button"
-                      role="tab"
-                      aria-selected={isSelected}
-                      aria-controls={`${baseId}-panel-${slide.id}`}
-                      aria-label={slide.label}
-                      title={slide.label}
-                      tabIndex={isSelected ? 0 : -1}
-                      data-carousel-dot={slide.id}
-                      data-active={isSelected ? "true" : "false"}
-                      className="ah-dot-btn"
-                      onClick={() => selectSlide(index)}
-                      onKeyDown={handleDotKeyDown}
-                      onPointerEnter={(event) => showTooltipForElement(slide.label, event.currentTarget)}
-                      onPointerLeave={hideTooltip}
-                      onFocus={(event) => showTooltipForElement(slide.label, event.currentTarget)}
-                      onBlur={hideTooltip}
-                    >
-                      <span className="ah-dot" aria-hidden="true" />
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
           </div>
         )}
 

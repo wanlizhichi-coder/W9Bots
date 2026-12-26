@@ -47,8 +47,13 @@ import {
   sectionKeyOf,
 } from "./captains.logic";
 import { PixelAvatar, spriteFor } from "./PixelAvatar";
-import { isRoutineValid, RoutineFields, useScheduleLabel } from "./RoutineFields";
-import { DEFAULT_ROUTINE, type RoutineDraft, routineSchedule } from "./routines";
+import {
+  isRoutineValid,
+  LOCALIZED_DEFAULT_ROUTINE,
+  RoutineFields,
+  useScheduleLabel,
+} from "./RoutineFields";
+import { type RoutineDraft, routineSchedule } from "./routines";
 import { BLOOM_COLOR_MAP, BLOOM_PICKER_COLORS, LOOK_COLORS, SPRITES } from "./sprites";
 import { type Starter, STARTERS } from "./starters";
 import { useCaptainActions } from "./useCaptainActions";
@@ -83,13 +88,13 @@ function LookPicker(props: { look: CaptainLook; onChange: (look: CaptainLook) =>
     <div className="flex items-center gap-4">
       <PixelAvatar look={look} className="size-18" />
       <div className="grid min-w-0 gap-2.5">
-        <div role="group" aria-label="Bloom Character" className="flex flex-wrap gap-0.5">
-          {SPRITES.map(({ icon, label }) => (
+        <div role="group" aria-label="头像样式" className="flex flex-wrap gap-0.5">
+          {SPRITES.map(({ icon }, index) => (
             <button
               key={icon}
               type="button"
-              title={label}
-              aria-label={label}
+              title={`头像 ${index + 1}`}
+              aria-label={`头像 ${index + 1}`}
               aria-pressed={chosen === icon}
               onClick={() => onChange({ ...look, name: icon })}
               className="cursor-pointer rounded-lg p-1 hover:bg-accent aria-pressed:bg-accent aria-pressed:ring-1 aria-pressed:ring-foreground/30"
@@ -98,13 +103,13 @@ function LookPicker(props: { look: CaptainLook; onChange: (look: CaptainLook) =>
             </button>
           ))}
         </div>
-        <div role="group" aria-label="Bloom Palette" className="flex flex-wrap gap-1.5 px-1">
-          {BLOOM_PICKER_COLORS.map(({ color, palette, label, swatch }) => (
+        <div role="group" aria-label="头像配色" className="flex flex-wrap gap-1.5 px-1">
+          {BLOOM_PICKER_COLORS.map(({ color, palette, swatch }, index) => (
             <button
               key={color}
               type="button"
-              title={label}
-              aria-label={label}
+              title={`配色 ${index + 1}`}
+              aria-label={`配色 ${index + 1}`}
               aria-pressed={chosenPalette === palette}
               onClick={() => onChange({ ...look, color })}
               className="group/swatch size-5 cursor-pointer rounded-full border border-transparent p-0.5 aria-pressed:border-foreground"
@@ -266,9 +271,9 @@ export function CaptainDialog(props: {
 
   const placeLabel = (value: string) =>
     value === PLACE_TILE
-      ? "Top, as a big tile"
+      ? "顶部大卡片"
       : value === PLACE_ROW
-        ? "Top, as a row"
+        ? "顶部列表"
         : value.slice(IN_SECTION.length);
 
   return (
@@ -293,23 +298,23 @@ export function CaptainDialog(props: {
                   ? "编辑 Bot"
                   : "新建 Bot"
                 : captain
-                  ? "Edit captain"
+                  ? "编辑 Bot"
                   : promoted
-                    ? "Make this thread a captain"
-                    : "New captain"}
+                    ? "将此会话设为 Bot"
+                    : "新建 Bot"}
             </DialogTitle>
             {captain ? null : (
               <DialogDescription>
                 {props.dockOnly
                   ? "选择运行机器、项目、模型与 Bloom 头像，创建一个常驻 Bot。"
-                  : "A permanent agent with one job. It starts its own threads and manages them for you."}
+                  : "这是一个有明确职责的常驻 Bot，会自行创建并管理相关会话。"}
               </DialogDescription>
             )}
           </DialogHeader>
           <DialogPanel>
             <fieldset disabled={busy} className="grid min-w-0 gap-4">
               {isNew ? (
-                <div role="group" aria-label="Start from" className="flex flex-wrap gap-1.5">
+                <div role="group" aria-label="从模板开始" className="flex flex-wrap gap-1.5">
                   {STARTERS.map((starter) => (
                     <button
                       key={starter.name}
@@ -326,41 +331,41 @@ export function CaptainDialog(props: {
               ) : null}
               <LookPicker look={look} onChange={setLook} />
               <div className="grid gap-4 sm:grid-cols-2">
-                <Field label="Name" htmlFor="captain-name">
+                <Field label="名称" htmlFor="captain-name">
                   <Input
                     id="captain-name"
                     dir="auto"
                     autoFocus
                     maxLength={80}
-                    placeholder="marketing"
+                    placeholder="例如：市场运营"
                     value={name}
                     onChange={(event) => setName(event.target.value)}
                   />
                 </Field>
-                <Field label="Subtitle" htmlFor="captain-role">
+                <Field label="角色职责" htmlFor="captain-role">
                   <Input
                     id="captain-role"
                     dir="auto"
                     maxLength={MAX_ROLE_LENGTH}
-                    placeholder="Campaigns and launches"
+                    placeholder="例如：活动与发布"
                     value={role}
                     onChange={(event) => setRole(event.target.value)}
                   />
                 </Field>
               </div>
               {captain ? null : (
-                <Field label={isNew ? "Job" : "Job (optional)"} htmlFor="captain-job">
+                <Field label={isNew ? "工作目标" : "工作目标（可选）"} htmlFor="captain-job">
                   <Textarea
                     id="captain-job"
                     dir="auto"
                     rows={4}
-                    placeholder="The one thing this captain owns, and what good looks like."
+                    placeholder="这个 Bot 负责什么，以及怎样算做好。"
                     value={job}
                     onChange={(event) => setJob(event.target.value)}
                   />
                   {promoted ? (
                     <p className="text-muted-foreground text-xs">
-                      With a job, the thread is told how to run a crew, schedules and the sidebar.
+                      填写工作目标后，这个会话会了解如何管理成员、定时任务和侧边栏。
                     </p>
                   ) : null}
                 </Field>
@@ -368,7 +373,7 @@ export function CaptainDialog(props: {
               {isNew ? (
                 <>
                   <div className="grid gap-4 sm:grid-cols-2">
-                    <Field label="Machine" htmlFor="captain-machine">
+                    <Field label="运行机器" htmlFor="captain-machine">
                       <Select
                         value={environment?.environmentId ?? ""}
                         onValueChange={(next) => {
@@ -378,7 +383,7 @@ export function CaptainDialog(props: {
                         }}
                       >
                         <SelectTrigger id="captain-machine">
-                          <SelectValue>{environment?.label ?? "No machine connected"}</SelectValue>
+                          <SelectValue>{environment?.label ?? "未连接机器"}</SelectValue>
                         </SelectTrigger>
                         <SelectPopup>
                           {environments.map((entry) => (
@@ -400,11 +405,11 @@ export function CaptainDialog(props: {
                       </Select>
                     </Field>
                     <Field
-                      label="Project"
+                      label="项目"
                       htmlFor="captain-project"
                       {...(project === null &&
                       STARTERS.some((starter) => starter.needsProject && starter.job === job)
-                        ? { hint: "Pick the project it looks after." }
+                        ? { hint: "选择它负责的项目。" }
                         : {})}
                     >
                       <Select
@@ -412,11 +417,11 @@ export function CaptainDialog(props: {
                         onValueChange={(next) => setProjectId(next ?? NO_PROJECT)}
                       >
                         <SelectTrigger id="captain-project">
-                          <SelectValue>{project?.title ?? "No project, own folder"}</SelectValue>
+                          <SelectValue>{project?.title ?? "不绑定项目，使用独立文件夹"}</SelectValue>
                         </SelectTrigger>
                         <SelectPopup>
                           <SelectItem value={NO_PROJECT} disabled={!canSkipProject}>
-                            No project, own folder
+                            不绑定项目，使用独立文件夹
                           </SelectItem>
                           {projects.map((candidate) => (
                             <SelectItem key={candidate.id} value={candidate.id}>
@@ -427,7 +432,7 @@ export function CaptainDialog(props: {
                       </Select>
                     </Field>
                   </div>
-                  <Field label="Model">
+                  <Field label="模型">
                     {environment && selection ? (
                       <div className="flex">
                         <ProviderModelPicker
@@ -461,23 +466,23 @@ export function CaptainDialog(props: {
                       </div>
                     ) : (
                       <p className="text-destructive text-sm">
-                        No signed-in agent on this machine.
+                        这台机器暂无已登录的模型服务。
                       </p>
                     )}
                   </Field>
-                  <Field label="Routine" htmlFor="captain-routine">
+                  <Field label="定时任务" htmlFor="captain-routine">
                     <RoutineFields
                       id="captain-routine"
                       none
                       value={routine}
-                      fallback={DEFAULT_ROUTINE}
+                      fallback={LOCALIZED_DEFAULT_ROUTINE}
                       onChange={setRoutine}
                     />
                   </Field>
                 </>
               ) : null}
               {props.dockOnly ? null : (
-                <Field label="Show in" htmlFor="captain-place">
+                <Field label="显示位置" htmlFor="captain-place">
                   <Select value={place} onValueChange={(next) => next && setPlace(next)}>
                     <SelectTrigger id="captain-place">
                       <SelectValue>{placeLabel(place)}</SelectValue>
@@ -498,22 +503,21 @@ export function CaptainDialog(props: {
               )}
               {captain ? (
                 <p className="text-muted-foreground text-xs">
-                  To change the job itself, tell the captain in its chat.
+                  如需修改 Bot 的工作目标，请直接在对话中告诉它。
                 </p>
               ) : isNew && environment && !settings.threadGroupsEnabled ? (
                 <p className="text-muted-foreground text-xs">
-                  This turns on Thread groups (Settings → Labs) on {environment.label}, which keeps
-                  a captain's threads under it.
+                  这会在 {environment.label} 开启线程分组（设置 → 实验功能），让 Bot 的会话归在一起。
                 </p>
               ) : null}
             </fieldset>
           </DialogPanel>
           <DialogFooter>
             <Button type="button" variant="outline" disabled={busy} onClick={props.onClose}>
-              Cancel
+              取消
             </Button>
             <Button type="submit" disabled={!ready}>
-              {captain ? "Save" : busy ? "Working…" : promoted ? "Make captain" : "Create captain"}
+              {captain ? "保存" : busy ? "处理中…" : promoted ? "设为 Bot" : "新建 Bot"}
             </Button>
           </DialogFooter>
         </form>
@@ -575,7 +579,7 @@ export function SectionDialog(props: {
           }}
         >
           <DialogHeader>
-            <DialogTitle>{current === null ? "New section" : "Edit section"}</DialogTitle>
+            <DialogTitle>{current === null ? "新建分组" : "编辑分组"}</DialogTitle>
           </DialogHeader>
           <DialogPanel>
             <div
@@ -586,37 +590,37 @@ export function SectionDialog(props: {
                 <ThreadGroupIcon icon={{ kind: "lucide", ...icon }} className="size-4 shrink-0" />
               ) : null}
               <span className="truncate font-semibold text-xs uppercase tracking-widest" dir="auto">
-                {clean ?? "Section"}
+                {clean ?? "分组"}
               </span>
               <span className="h-px flex-1 bg-current opacity-30" />
             </div>
             <Input
-              aria-label="Section name"
+              aria-label="分组名称"
               dir="auto"
               autoFocus
               maxLength={MAX_SECTION_LENGTH}
-              placeholder="Growth"
+              placeholder="例如：增长"
               value={name}
               onChange={(event) => setName(event.target.value)}
             />
             {duplicate ? (
-              <p className="text-destructive text-xs">That section already exists.</p>
+              <p className="text-destructive text-xs">该分组已存在。</p>
             ) : null}
-            <div role="group" aria-label="Icon" className="grid grid-cols-9 gap-1">
+            <div role="group" aria-label="图标" className="grid grid-cols-9 gap-1">
               <button
                 type="button"
                 aria-pressed={icon === undefined}
-                aria-label="No icon"
+                aria-label="无图标"
                 onClick={() => setIcon(undefined)}
                 className={cn(swatch, "h-8 text-xs aria-pressed:bg-accent hover:bg-accent")}
               >
-                None
+                无
               </button>
-              {icons.map((entry) => (
+              {icons.map((entry, index) => (
                 <button
                   key={entry}
                   type="button"
-                  aria-label={entry.replaceAll("-", " ")}
+                  aria-label={`图标 ${index + 1}`}
                   aria-pressed={icon?.name === entry}
                   onClick={() => setIcon({ name: entry, color })}
                   className={cn(
@@ -631,12 +635,12 @@ export function SectionDialog(props: {
                 </button>
               ))}
             </div>
-            <div role="group" aria-label="Color" className="flex flex-wrap gap-1.5">
-              {COLORS.map(([entry, hex]) => (
+            <div role="group" aria-label="颜色" className="flex flex-wrap gap-1.5">
+              {COLORS.map(([entry, hex], index) => (
                 <button
                   key={entry}
                   type="button"
-                  aria-label={entry}
+                  aria-label={`颜色 ${index + 1}`}
                   aria-pressed={icon?.color === entry}
                   onClick={() => setIcon({ name: icon?.name ?? SECTION_ICONS[0]!, color: entry })}
                   className="size-4.5 cursor-pointer rounded-full p-0.5 outline-none ring-foreground focus-visible:ring-2 aria-pressed:ring-1"
@@ -648,10 +652,10 @@ export function SectionDialog(props: {
           </DialogPanel>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={props.onClose}>
-              Cancel
+              取消
             </Button>
             <Button type="submit" disabled={clean === null || duplicate}>
-              {current === null ? "Create section" : "Save"}
+              {current === null ? "新建分组" : "保存"}
             </Button>
           </DialogFooter>
         </form>

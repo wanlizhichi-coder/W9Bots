@@ -902,7 +902,8 @@ export function createApprovalManager({
   /**
    * Single-use CAS consumption of an "allow-once" approval.
    * WHERE status='allowed' AND decision='allow-once' AND consumed_at_ms IS NULL AND request_binding=?
-   * Returns { outcome: "consumed" | "already_consumed" | "not_allowed" | "not_allow_once" | "conflict", approval }.
+   *   AND expires_at_ms >= now
+   * Returns { outcome: "consumed" | "already_consumed" | "expired" | "not_allowed" | "not_allow_once" | "conflict", approval }.
    */
   function consumeAllowOnce(approvalId, options = {}) {
     requireNonEmptyString(approvalId, "approvalId");
@@ -943,17 +944,32 @@ export function createApprovalManager({
       if (row.consumed_at_ms !== null) {
         return { result: { outcome: "already_consumed", approval: current }, events: [] };
       }
+      // [P1-3] An allowed approval past its TTL must never be consumable.
+      if (row.expires_at_ms == null || Number(row.expires_at_ms) < nowMs) {
+        return {
+          result: { outcome: "expired", reason: "ttl_expired", approval: current },
+          events: [],
+        };
+      }
       const upd = tx
         .prepare(
           `UPDATE approvals
            SET consumed_at_ms = ?, consumed_by = ?, updated_at_ms = ?, revision = revision + 1
            WHERE approval_id = ? AND status = 'allowed' AND decision = 'allow-once'
-             AND consumed_at_ms IS NULL AND request_binding = ?`,
+             AND consumed_at_ms IS NULL AND request_binding = ? AND expires_at_ms >= ?`,
         )
-        .run(nowMs, consumedBy, nowMs, approvalId, row.request_binding);
+        .run(nowMs, consumedBy, nowMs, approvalId, row.request_binding, nowMs);
       const fresh = rowToApproval(tx.prepare("SELECT * FROM approvals WHERE approval_id = ?").get(approvalId));
       if (upd.changes !== 1) {
-        return { result: { outcome: "already_consumed", approval: fresh }, events: [] };
+        const outcome = fresh?.consumedAtMs != null
+          ? "already_consumed"
+          : fresh?.expiresAtMs != null && Number(fresh.expiresAtMs) < nowMs
+            ? "expired"
+            : "conflict";
+        return {
+          result: { outcome, ...(outcome === "expired" ? { reason: "ttl_expired" } : {}), approval: fresh },
+          events: [],
+        };
       }
       return { result: { outcome: "consumed", approval: fresh }, events: [{ approval: fresh, action: "consumed" }] };
     });

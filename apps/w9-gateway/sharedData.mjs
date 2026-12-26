@@ -1,6 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile, stat } from "node:fs/promises";
 import path from "node:path";
+import {
+  acquireNonceFileLock,
+  DEFAULT_LOCK_STALE_MS,
+  DEFAULT_LOCK_TIMEOUT_MS,
+} from "./backgroundRuntime.mjs";
 
 /**
  * User-facing table and column identifiers. Must start with an ASCII letter,
@@ -80,6 +85,13 @@ function readLimit(value, fallback, name) {
     throw new RangeError(`${name} must be a positive integer`);
   }
   return value;
+}
+
+/** Optional positive-millisecond lock tuning override; invalid values fall back to defaults. */
+function readLockMsOption(value, fallback) {
+  if (value === undefined || value === null || value === "") return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
 /**
@@ -247,12 +259,15 @@ export function createSharedDataStore(options = {}) {
   if (!isPlainObject(options)) {
     throw new TypeError("options must be an object");
   }
-  const { dataDir, redact = IDENTITY } = options;
+  const { dataDir, redact = IDENTITY, allowAdminForce = false } = options;
   if (typeof dataDir !== "string" || dataDir.trim().length === 0) {
     throw new TypeError("dataDir must be a non-empty directory path");
   }
   if (typeof redact !== "function") {
     throw new TypeError("redact must be a function");
+  }
+  if (typeof allowAdminForce !== "boolean") {
+    throw new TypeError("allowAdminForce must be a boolean");
   }
 
   const limits = Object.freeze({
@@ -278,18 +293,39 @@ export function createSharedDataStore(options = {}) {
 
   const resolvedDir = path.resolve(dataDir);
   const filePath = path.join(resolvedDir, STORE_FILE);
+  const lockPath = path.join(resolvedDir, `${STORE_FILE}.lock`);
+  const lockOptions = {
+    staleMs: readLockMsOption(options.lockStaleMs, DEFAULT_LOCK_STALE_MS),
+    timeoutMs: readLockMsOption(options.lockTimeoutMs, DEFAULT_LOCK_TIMEOUT_MS),
+    pollMinMs: readLockMsOption(options.lockPollMinMs, undefined),
+    pollMaxMs: readLockMsOption(options.lockPollMaxMs, undefined),
+  };
 
   // Map<tableName, tableObj>; tableObj.rows hold immutable row records.
   let tables = new Map();
   let loaded = false;
 
   let queue = Promise.resolve();
-  function withLock(task) {
-    const run = queue.then(task);
-    queue = run.then(
-      () => undefined,
-      () => undefined,
-    );
+  async function acquireFileLock() {
+    try { await mkdir(resolvedDir, { recursive: true }); } catch (error) { throw new Error(`Failed to access shared data directory ${resolvedDir}: ${error?.message ?? String(error)}`, { cause: error }); }
+    try {
+      return await acquireNonceFileLock(lockPath, lockOptions);
+    } catch (error) {
+      if (error?.code === "ELOCKTIMEOUT") {
+        throw new Error(`Timed out acquiring shared data lock at ${lockPath}`, { cause: error });
+      }
+      throw error;
+    }
+  }
+  function withLock(task, createDir = true) {
+    const run = queue.then(async () => {
+      if (!createDir) {
+        try { const info = await stat(resolvedDir); if (!info.isDirectory()) return task(); } catch (error) { if (error?.code === "ENOENT") return task(); throw error; }
+      }
+      const release = await acquireFileLock();
+      try { if (loaded) tables = await loadTablesFromDisk(); return await task(); } finally { await release(); }
+    });
+    queue = run.then(() => undefined, () => undefined);
     return run;
   }
 
@@ -338,7 +374,9 @@ export function createSharedDataStore(options = {}) {
     }
 
     const loadedTables = new Map();
-    for (const [key, rawTable] of Object.entries(parsed.tables)) {
+    const tableEntries = Object.entries(parsed.tables);
+    if (tableEntries.length > limits.maxTables) throw corruptError(`maxTables limit (${limits.maxTables}) exceeded: ${tableEntries.length}`);
+    for (const [key, rawTable] of tableEntries) {
       try {
         if (!isPlainObject(rawTable)) {
           throw new Error("table entry must be an object");
@@ -359,10 +397,12 @@ export function createSharedDataStore(options = {}) {
           throw new Error("description must be a string");
         }
         const columns = validateColumnList(rawTable.columns);
+        if (columns.length > limits.maxColumnsPerTable) throw new Error(`maxColumnsPerTable limit (${limits.maxColumnsPerTable}) exceeded`);
         if (!Array.isArray(rawTable.rows)) {
           throw new Error("rows must be an array");
         }
 
+        if (rawTable.rows.length > limits.maxRowsPerTable) throw new Error(`maxRowsPerTable limit (${limits.maxRowsPerTable}) exceeded`);
         const columnSet = new Set(columns);
         let seq = 1;
         const rows = rawTable.rows.map((rawRow, index) => {
@@ -385,6 +425,9 @@ export function createSharedDataStore(options = {}) {
             }
           }
           const cloned = sanitizeValue(rawRow, IDENTITY, `rows[${index}]`, new Set());
+          const rowData = Object.fromEntries(Object.entries(cloned).filter(([field]) => columnSet.has(field)));
+          const rowBytes = Buffer.byteLength(JSON.stringify(rowData), "utf8");
+          if (rowBytes > limits.maxRowBytes) throw new Error(`row ${index} exceeds maxRowBytes (${limits.maxRowBytes} bytes): ${rowBytes} bytes`);
           return stampRowSeq(cloned, seq++);
         });
 
@@ -468,7 +511,7 @@ export function createSharedDataStore(options = {}) {
         .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
         .map((tableObj) => summarizeTable(tableObj, redact));
       return { tables: summaries };
-    });
+    }, false);
   }
 
   async function createTable({ botKey, table, columns, description = "" } = {}) {
@@ -600,7 +643,8 @@ export function createSharedDataStore(options = {}) {
       await ensureLoaded();
       const name = assertIdentifier(table, "table");
       const tableObj = requireTable(name);
-      if (force !== true && tableObj.ownerBotKey !== botKey) {
+      const canForce = allowAdminForce === true && force === true;
+      if (!canForce && tableObj.ownerBotKey !== botKey) {
         throw permissionError(name, tableObj.ownerBotKey, botKey);
       }
 
@@ -660,7 +704,7 @@ export function createSharedDataStore(options = {}) {
 
       const previousRows = tableObj.rows;
       const existingIndex = hasKey
-        ? previousRows.findIndex((candidate) => ownValue(candidate, keyColumn) === keyValue)
+        ? previousRows.findIndex((candidate) => deepEqual(ownValue(candidate, keyColumn), keyValue))
         : -1;
       const existing = existingIndex >= 0 ? previousRows[existingIndex] : null;
 
@@ -908,7 +952,7 @@ export function createSharedDataStore(options = {}) {
         offset: safeOffset,
         truncated,
       };
-    });
+    }, false);
   }
 
   return Object.freeze({

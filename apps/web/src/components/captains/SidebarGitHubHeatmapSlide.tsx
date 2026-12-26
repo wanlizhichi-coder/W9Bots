@@ -267,21 +267,37 @@ export const SidebarGitHubHeatmapSlide = memo(function SidebarGitHubHeatmapSlide
   model,
   todayKey,
   isActive,
+  editing: controlledEditing,
+  onEditingChange,
   onShowTooltip,
   onHideTooltip,
 }: Omit<SidebarGitHubSlideProps, "anchor"> & {
   readonly model: ReturnType<typeof buildGitHubHeatmapModel>;
+  readonly editing?: boolean | undefined;
+  readonly onEditingChange?: ((next: boolean) => void) | undefined;
 }) {
-  const [editing, setEditing] = useState(false);
+  const [uncontrolledEditing, setUncontrolledEditing] = useState(false);
+  const editing = controlledEditing ?? uncontrolledEditing;
+  const setEditing = useCallback(
+    (next: boolean) => {
+      if (onEditingChange !== undefined) {
+        onEditingChange(next);
+      } else {
+        setUncontrolledEditing(next);
+      }
+    },
+    [onEditingChange],
+  );
   const [draft, setDraft] = useState(data.username ?? "");
   const [validationError, setValidationError] = useState<string | null>(null);
 
-  const openEditor = () => {
-    setDraft(data.username ?? "");
-    setValidationError(null);
-    setEditing(true);
-    onHideTooltip();
-  };
+  useEffect(() => {
+    if (editing) {
+      setDraft(data.username ?? "");
+      setValidationError(null);
+      onHideTooltip();
+    }
+  }, [editing, data.username, onHideTooltip]);
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -369,19 +385,6 @@ export const SidebarGitHubHeatmapSlide = memo(function SidebarGitHubHeatmapSlide
       isActive={isActive}
       onShowTooltip={onShowTooltip}
       onHideTooltip={onHideTooltip}
-      legendLeading={
-        data.username ? (
-          <button
-            type="button"
-            className="ah-gh-handle"
-            tabIndex={isActive ? 0 : -1}
-            title="切换 GitHub 账号"
-            onClick={openEditor}
-          >
-            @{data.username}
-          </button>
-        ) : null
-      }
     />
   );
 });

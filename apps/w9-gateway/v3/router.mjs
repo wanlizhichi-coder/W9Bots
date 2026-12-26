@@ -48,6 +48,26 @@ const VALID_PRINCIPAL_ROLES = new Set(Object.values(PRINCIPAL_ROLES));
 const VALID_BOT_STATUSES = new Set(["pending_approval", "ready", "paused_budget", "paused", "terminated"]);
 const VALID_SIGNAL_COVERAGE = new Set(["none", "partial", "complete"]);
 const HUMAN_ROLES = new Set(["human", "operator", "admin", "operator-ui"]);
+// Machine principals that must never claim a human identity or mint privileged
+// pairing codes from a restricted (non-loopback, non-wildcard) device.
+const MACHINE_PRINCIPAL_ROLES = new Set([
+  PRINCIPAL_ROLES.ENV_WORKER,
+  PRINCIPAL_ROLES.SERVER_POLLER,
+  PRINCIPAL_ROLES.BENCH_RUNNER,
+]);
+// Roles that may mint pairing codes (or revoke devices) when the request did
+// not originate from loopback. `PRINCIPAL_ROLES` has no `owner` role, so the
+// previous `"owner"` entry was dead code and has been removed.
+const PAIR_CODE_ALLOWED_ROLES = new Set([PRINCIPAL_ROLES.OPERATOR_UI]);
+// Roles a restricted non-wildcard operator device may issue pairing codes for.
+const RESTRICTED_DEVICE_MINTABLE_ROLES = new Set([PRINCIPAL_ROLES.OPERATOR_UI]);
+// Input limits for group-room payloads (avoid raw SQLite bind errors / abuse).
+const MAX_ROOM_FIELD_LENGTH = 256;
+const MAX_ROOM_DISPLAY_NAME_LENGTH = 128;
+const MAX_ROOM_CONTENT_LENGTH = 256 * 1024;
+const MAX_ROOM_HOP_COUNT = 64;
+// Exact loopback socket addresses accepted as local requests for pairing-code issuance.
+const LOOPBACK_REMOTE_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const MEMORY_PROPOSAL_STATUSES = new Set(["pending", "accepted", "rejected", "merged"]);
 
 /**
@@ -225,6 +245,175 @@ function requestClientIp(req) {
   return String(addr || "");
 }
 
+const ROOM_WAKEUP_CONTEXT_MAX_CHARS = 12_000;
+const MAX_DREAM_MESSAGES = 500;
+const DEFAULT_BACKGROUND_LOOP_INTERVAL_MS = 60_000;
+const DEFAULT_MAX_SSE_CONNECTIONS = 64;
+const DEFAULT_MAX_SSE_BUFFERED_BYTES = 1024 * 1024;
+
+/**
+ * True only when the TCP peer itself is loopback. `x-forwarded-for` /
+ * `x-real-ip` headers are deliberately ignored (never trusted) so a proxied
+ * remote client cannot masquerade as local.
+ */
+function isLoopbackRemote(req) {
+  const addr = String(req?.socket?.remoteAddress || req?.connection?.remoteAddress || "")
+    .trim()
+    .toLowerCase();
+  return LOOPBACK_REMOTE_ADDRESSES.has(addr);
+}
+
+/**
+ * True when the TCP peer is inside Tailscale's CGNAT range (100.64.0.0/10).
+ * The tailnet hosts (Mac mini Client 100.64.0.11, MacBook 100.64.0.12)
+ * run the local dashboards and are treated like loopback for permissive-mode
+ * human actions. Headers are never consulted.
+ */
+function isTailscaleCgnatRemote(req) {
+  const addr = String(req?.socket?.remoteAddress || req?.connection?.remoteAddress || "")
+    .trim()
+    .toLowerCase();
+  const m = addr.match(/^(?:::ffff:)?(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b, c, d] = m.slice(1).map(Number);
+  if ([a, b, c, d].some((n) => n < 0 || n > 255)) return false;
+  return a === 100 && b >= 64 && b <= 127;
+}
+
+/** Loopback or Tailscale CGNAT — the networks the local dashboards live on. */
+function isTrustedHumanNetwork(req) {
+  return isLoopbackRemote(req) || isTailscaleCgnatRemote(req);
+}
+
+function mapBotRowPublic(row) {
+  if (!row) return null;
+  return {
+    botId: row.bot_id,
+    name: row.name,
+    role: row.role,
+    reportsTo: row.reports_to ?? null,
+    adapterType: row.adapter_type,
+    adapterConfig: parseJsonSafe(row.adapter_config_json, {}),
+    status: row.status,
+    maxConcurrentRuns: row.max_concurrent_runs,
+    dailyBudgetCents: row.daily_budget_cents,
+    monthlyBudgetCents: row.monthly_budget_cents,
+    signalCoverage: row.signal_coverage,
+    createdAtMs: row.created_at_ms,
+    updatedAtMs: row.updated_at_ms,
+  };
+}
+
+/**
+ * Idempotently register a bot in `v3_bots` so group-room mentions can be woken.
+ *
+ * Call as `ensureBotRegistered(store, { botId, name, role, model, hostId, status })`
+ * (a single options object carrying `store`/`db` is also accepted). The first
+ * call inserts the row (`INSERT OR IGNORE`); later calls only refresh name/role
+ * and the adapter model/hostId when non-empty values are supplied. Existing
+ * status, budgets and concurrency limits are never overwritten.
+ *
+ * @returns {object|null} the camelCase bot row
+ */
+export function ensureBotRegistered(storeOrOptions, maybeOptions) {
+  let store = null;
+  let opts = {};
+  if (
+    storeOrOptions &&
+    typeof storeOrOptions === "object" &&
+    (storeOrOptions.db || typeof storeOrOptions.withWriteTx === "function")
+  ) {
+    store = storeOrOptions;
+    opts = isPlainObject(maybeOptions) ? maybeOptions : {};
+  } else {
+    opts = isPlainObject(storeOrOptions) ? storeOrOptions : {};
+    store = opts.store ?? opts.db ?? null;
+  }
+  if (!store || !store.db || typeof store.db.prepare !== "function") {
+    throw new TypeError("ensureBotRegistered requires an open v3 store");
+  }
+  const botId = String(pick(opts, "botId", "bot_id") ?? "").trim();
+  if (!botId) throw new W9Error("INVALID_BOT_ID", "botId is required", 400);
+  const nameProvided = typeof opts.name === "string" && opts.name.trim().length > 0;
+  const name = nameProvided ? opts.name.trim().slice(0, 200) : botId;
+  const roleProvided = typeof opts.role === "string" && opts.role.trim().length > 0;
+  const role = roleProvided ? opts.role.trim().slice(0, 200) : "";
+  const model =
+    typeof opts.model === "string" && opts.model.trim().length > 0 ? opts.model.trim().slice(0, 200) : null;
+  const hostIdRaw = pick(opts, "hostId", "host_id");
+  const hostId = typeof hostIdRaw === "string" && hostIdRaw.trim().length > 0 ? hostIdRaw.trim() : null;
+  const statusRaw = pick(opts, "status");
+  const status = VALID_BOT_STATUSES.has(statusRaw) ? statusRaw : "ready";
+  const nowRaw = Number(pick(opts, "nowMs", "now_ms") ?? NaN);
+  const ts = Number.isFinite(nowRaw) ? nowRaw : Date.now();
+
+  const run = (db) => {
+    const existing = db.prepare("SELECT * FROM v3_bots WHERE bot_id = ?").get(botId);
+    if (!existing) {
+      const adapterConfig = {};
+      if (model) adapterConfig.model = model;
+      if (hostId) adapterConfig.hostId = hostId;
+      db.prepare(
+        `INSERT OR IGNORE INTO v3_bots
+           (bot_id, name, role, reports_to, adapter_type, adapter_config_json, status,
+            max_concurrent_runs, daily_budget_cents, monthly_budget_cents, signal_coverage,
+            created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, NULL, 't3_thread', ?, ?, 1, 0, 0, 'partial', ?, ?)`,
+      ).run(botId, name, role, JSON.stringify(adapterConfig), status, ts, ts);
+    }
+    const row = db.prepare("SELECT * FROM v3_bots WHERE bot_id = ?").get(botId);
+    if (!row) return null;
+    if (existing) {
+      // Light-touch refresh: only name/role when explicitly supplied and different.
+      const nextName = nameProvided && name !== row.name ? name : row.name;
+      const nextRole = roleProvided && role !== row.role ? role : row.role;
+      let config = parseJsonSafe(row.adapter_config_json, {});
+      if (!isPlainObject(config)) config = {};
+      let configChanged = false;
+      if (model && config.model !== model) {
+        config.model = model;
+        configChanged = true;
+      }
+      if (hostId && config.hostId !== hostId) {
+        config.hostId = hostId;
+        configChanged = true;
+      }
+      if (nextName !== row.name || nextRole !== row.role || configChanged) {
+        db.prepare(
+          "UPDATE v3_bots SET name = ?, role = ?, adapter_config_json = ?, updated_at_ms = ? WHERE bot_id = ?",
+        ).run(nextName, nextRole, configChanged ? JSON.stringify(config) : row.adapter_config_json, ts, botId);
+      }
+    }
+    return mapBotRowPublic(db.prepare("SELECT * FROM v3_bots WHERE bot_id = ?").get(botId));
+  };
+  return typeof store.withWriteTx === "function" ? store.withWriteTx(run) : run(store.db);
+}
+
+/** True when `callerPattern` covers every bot that `requestedPattern` can match. */
+function botScopeCovers(callerPattern, requestedPattern) {
+  const c = String(callerPattern ?? "");
+  const r = String(requestedPattern ?? "");
+  if (!r) return false;
+  if (c === "*") return true;
+  if (c === r) return true;
+  return c.endsWith("*") && r.startsWith(c.slice(0, -1));
+}
+
+/** Validate a non-empty string field and return the trimmed-free original value. */
+function requireRoomString(value, field, { required = true, maxLength = MAX_ROOM_FIELD_LENGTH } = {}) {
+  if (value === undefined || value === null) {
+    if (!required) return undefined;
+    throw new W9Error("INVALID_INPUT", `${field} must be a non-empty string`, 400);
+  }
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new W9Error("INVALID_INPUT", `${field} must be a non-empty string`, 400);
+  }
+  if (value.length > maxLength) {
+    throw new W9Error("INVALID_INPUT", `${field} exceeds maximum length ${maxLength}`, 400);
+  }
+  return value;
+}
+
 /** Convert "POST /api/v3/rooms/:roomId/messages" into a matcher. */
 function makeRoute(method, pattern, handler, paramNames = null) {
   let regex;
@@ -270,6 +459,21 @@ function makeRoute(method, pattern, handler, paramNames = null) {
  *   `(runtime) => hooks` called after the store is opened. When provided, the router
  *   mounts `GET /api/v3/bots/:botKey/messages/delta` and `GET /api/v3/metrics`.
  * @param {() => number} [options.now]
+ * @param {Function|null} [options.executeRoomWakeup] Optional async room-wakeup executor
+ *   `async ({ roomId, member, botId, wakeId, runId, message, contextText }) => ({ replyText, model?, usage? } | null)`.
+ *   When provided, queued `@Bot` room wakeups are drained in the background and the reply is posted back.
+ * @param {Function|null} [options.executeMemoryDream] Optional async dream planner
+ *   `async ({ botKey, namespace, trigger, messages, activeFacts, pendingProposals }) => plan`.
+ *   When provided, `POST /api/v3/memory/dream` without an inline `plan` runs real consolidation.
+ * @param {boolean} [options.enableBackgroundLoops=false] Opt-in periodic maintenance loop
+ *   (watchdog sweep, routine ticks, lease reclaim, budget enforcement sweep).
+ * @param {number} [options.backgroundLoopIntervalMs=60000] Interval for the maintenance loop.
+ * @param {{warn?: Function, error?: Function, info?: Function}|null} [options.logger=console]
+ *   Logger used for maintenance failures and non-canonical botKey warnings.
+ * @param {() => unknown[]|null} [options.getAbnormalBots] Optional supplier of abnormal bot
+ *   summaries surfaced on `GET /api/v3/status` (`counts.abnormalBots` + `abnormalBots`).
+ * @param {number} [options.maxSseConnections=64] Maximum concurrent v3 SSE connections (503 beyond).
+ * @param {number} [options.maxSseBufferedBytes=1048576] Slow-client backpressure threshold.
  */
 export function createV3Runtime({
   dbPath = ":memory:",
@@ -281,10 +485,31 @@ export function createV3Runtime({
   localFingerprint = "local",
   syncAndPerf = null,
   now = () => Date.now(),
+  executeRoomWakeup = null,
+  executeMemoryDream = null,
+  enableBackgroundLoops = false,
+  backgroundLoopIntervalMs = DEFAULT_BACKGROUND_LOOP_INTERVAL_MS,
+  logger = console,
+  getAbnormalBots = null,
+  maxSseConnections = DEFAULT_MAX_SSE_CONNECTIONS,
+  maxSseBufferedBytes = DEFAULT_MAX_SSE_BUFFERED_BYTES,
 } = {}) {
   if (typeof now !== "function") throw new TypeError("now must be a function");
+  const roomWakeupExecutor = typeof executeRoomWakeup === "function" ? executeRoomWakeup : null;
+  const memoryDreamExecutor = typeof executeMemoryDream === "function" ? executeMemoryDream : null;
+  const backgroundLoopsEnabled = enableBackgroundLoops === true;
+  const loopIntervalMs = Math.max(10, toInt(backgroundLoopIntervalMs, DEFAULT_BACKGROUND_LOOP_INTERVAL_MS));
   const effectiveAuthMode = authMode === "enforce" ? "enforce" : "permissive";
   const startedAtMs = Number(now()) || 0;
+  const effectiveLogger = logger && typeof logger === "object" ? logger : null;
+  const abnormalBotsSupplier = typeof getAbnormalBots === "function" ? getAbnormalBots : null;
+  const sseConnectionLimit = Math.max(1, toInt(maxSseConnections, DEFAULT_MAX_SSE_CONNECTIONS));
+  const sseBufferedByteLimit = Math.max(1024, toInt(maxSseBufferedBytes, DEFAULT_MAX_SSE_BUFFERED_BYTES));
+
+  // Runtime lifecycle flags: once `closed`, background drains / loops stop touching the store.
+  let closed = false;
+  let backgroundTimer = null;
+  const activeDrains = new Set();
 
   // ---- Database & subsystems ------------------------------------------------
   const store = openV3Database(dbPath);
@@ -295,7 +520,12 @@ export function createV3Runtime({
     authMode: effectiveAuthMode,
     now,
   });
-  const streams = createChunkedStreamManager({ store, now });
+  const streams = createChunkedStreamManager({
+    store,
+    now,
+    maxSseConnections: sseConnectionLimit,
+    maxSseBufferedBytes: sseBufferedByteLimit,
+  });
   const actorQueue = createBotActorQueue({ store, now });
   const wakeQueue = createWakeQueue({ store, now });
   const budget = createBudgetController({ store, now });
@@ -346,6 +576,8 @@ export function createV3Runtime({
     channelRouter,
     handleRequest,
     close,
+    whenIdle,
+    ensureBotRegistered: (opts) => ensureBotRegistered(store, { nowMs: Number(now()), ...(opts || {}) }),
   };
 
   let syncHooks = null;
@@ -622,14 +854,81 @@ export function createV3Runtime({
   // ---- 1. Auth & Security ---------------------------------------------------
 
   async function handlePairCode(ctx) {
+    // [P1-5] Pairing-code issuance is privileged: only a genuine loopback peer
+    // or an already-authenticated operator principal may mint codes.
+    // Anonymous remote callers (e.g. Tailscale 100.x) are rejected even in
+    // permissive auth mode.
+    const caller = ctx.principal;
+    const isLoopback = isLoopbackRemote(ctx.req);
+    const authenticatedOperator = Boolean(
+      caller &&
+        caller.authenticated === true &&
+        caller.role &&
+        caller.role !== "anonymous" &&
+        PAIR_CODE_ALLOWED_ROLES.has(String(caller.role)),
+    );
+    if (!isLoopback && !authenticatedOperator) {
+      throw new W9Error(
+        "PAIR_CODE_FORBIDDEN",
+        "pair-code issuance requires loopback or authenticated operator",
+        403,
+      );
+    }
     const body = isPlainObject(ctx.body) ? ctx.body : {};
     const role = String(pick(body, "role") ?? PRINCIPAL_ROLES.OPERATOR_UI);
     if (!VALID_PRINCIPAL_ROLES.has(role)) {
       throw new W9Error("INVALID_ROLE", `unsupported principal role: ${role}`, 400);
     }
-    const rawBots = pick(body, "allowedBots", "allowed_bots") ?? ["*"];
+    const callerBots = Array.isArray(caller?.allowedBots) ? caller.allowedBots.map(String) : [];
+    const callerIsWildcard = callerBots.includes("*");
+
+    // [P1-5] Remote callers cannot escalate scope or mint machine principals
+    // beyond what their own device was granted.
+    if (!isLoopback) {
+      if (!callerIsWildcard) {
+        if (!RESTRICTED_DEVICE_MINTABLE_ROLES.has(role)) {
+          throw new W9Error(
+            "PAIR_CODE_SCOPE_EXCEEDED",
+            `a restricted device may only mint ${[...RESTRICTED_DEVICE_MINTABLE_ROLES].join("/")} pairing codes`,
+            403,
+            { role, callerRole: caller?.role ?? null },
+          );
+        }
+      } else if (MACHINE_PRINCIPAL_ROLES.has(role) && !PAIR_CODE_ALLOWED_ROLES.has(String(caller?.role))) {
+        throw new W9Error(
+          "PAIR_CODE_FORBIDDEN",
+          "machine-role pairing codes require loopback or a wildcard operator",
+          403,
+          { role, callerRole: caller?.role ?? null },
+        );
+      }
+    }
+
+    const requestedBotsRaw = pick(body, "allowedBots", "allowed_bots");
+    let rawBots;
+    if (requestedBotsRaw === undefined) {
+      // Default: loopback/wildcard callers may mint "*"; a restricted remote
+      // caller inherits its own scope instead of silently escalating.
+      rawBots = !isLoopback && !callerIsWildcard ? [...callerBots] : ["*"];
+    } else {
+      rawBots = requestedBotsRaw;
+    }
     if (!Array.isArray(rawBots) || rawBots.some((b) => typeof b !== "string")) {
       throw new W9Error("INVALID_ARGUMENT", "allowedBots must be an array of strings", 400);
+    }
+    if (!isLoopback && !callerIsWildcard) {
+      const exceeds = rawBots.some((requested) => {
+        if (requested === "*") return true;
+        return !callerBots.some((granted) => botScopeCovers(granted, requested));
+      });
+      if (exceeds) {
+        throw new W9Error(
+          "PAIR_CODE_SCOPE_EXCEEDED",
+          "requested allowedBots exceeds the caller's own bot scope",
+          403,
+          { requested: rawBots, granted: callerBots },
+        );
+      }
     }
     const label = String(pick(body, "label") ?? "");
     const ttlMs = toInt(pick(body, "ttlMs", "ttl_ms"), 300_000);
@@ -666,8 +965,40 @@ export function createV3Runtime({
   }
 
   async function handleRevoke(ctx) {
+    // [P2-6] Device revocation is privileged: loopback, or an authenticated
+    // operator-ui principal. Revoking ALL devices requires loopback or a
+    // wildcard operator so a restricted device cannot lock out the fleet.
+    const caller = ctx.principal;
+    const isLoopback = isLoopbackRemote(ctx.req);
+    const authenticatedOperator = Boolean(
+      caller &&
+        caller.authenticated === true &&
+        caller.role &&
+        caller.role !== "anonymous" &&
+        PAIR_CODE_ALLOWED_ROLES.has(String(caller.role)),
+    );
+    if (!isLoopback && !authenticatedOperator) {
+      throw new W9Error(
+        "REVOKE_FORBIDDEN",
+        "device revocation requires loopback or an authenticated operator",
+        403,
+      );
+    }
     const body = isPlainObject(ctx.body) ? ctx.body : {};
+    const callerBots = Array.isArray(caller?.allowedBots) ? caller.allowedBots.map(String) : [];
+    const callerIsWildcard = callerBots.includes("*");
+    // [P1-1] A restricted operator-ui device (non-loopback, non-wildcard) may
+    // never revoke the fleet or an out-of-scope device, and a single-device
+    // revoke never bumps the global policy_generation.
+    const restricted = !isLoopback && !callerIsWildcard;
     if (toBool(pick(body, "all"), false)) {
+      if (restricted) {
+        throw new W9Error(
+          "REVOKE_FORBIDDEN",
+          "revoking all devices requires loopback or a wildcard operator",
+          403,
+        );
+      }
       sendJson(ctx.res, 200, security.revokeAllDevices());
       return;
     }
@@ -675,7 +1006,27 @@ export function createV3Runtime({
     if (typeof deviceId !== "string" || !deviceId.trim()) {
       throw new W9Error("INVALID_ARGUMENT", "deviceId is required (or pass all: true)", 400);
     }
-    sendJson(ctx.res, 200, security.revokeDevice(deviceId.trim()));
+    const targetId = deviceId.trim();
+    if (restricted) {
+      // Only an existing operator-ui device whose allowedBots is a subset of
+      // the caller's own scope may be revoked. Unknown IDs, wildcard devices,
+      // non-operator devices and out-of-scope devices are all refused.
+      const target = typeof security.getDevice === "function" ? security.getDevice(targetId) : null;
+      const targetBots = Array.isArray(target?.allowedBots) ? target.allowedBots.map(String) : [];
+      const callerScope = new Set(callerBots);
+      const withinScope =
+        Boolean(target) &&
+        String(target.role) === PRINCIPAL_ROLES.OPERATOR_UI &&
+        targetBots.every((entry) => entry !== "*" && callerScope.has(entry));
+      if (!withinScope) {
+        throw new W9Error(
+          "REVOKE_FORBIDDEN",
+          "restricted operator may only revoke in-scope operator-ui devices",
+          403,
+        );
+      }
+    }
+    sendJson(ctx.res, 200, security.revokeDevice(targetId));
   }
 
   // ---- 2. Resumable Streams & Actor ----------------------------------------
@@ -717,6 +1068,9 @@ export function createV3Runtime({
     const { streamId } = ctx.params;
     const stream = streams.getStream(streamId);
     if (!stream) throw new W9Error("STREAM_NOT_FOUND", `stream not found: ${streamId}`, 404);
+    if (sseClients.size >= sseConnectionLimit) {
+      throw new W9Error("SSE_CAPACITY_EXCEEDED", `too many SSE connections (limit ${sseConnectionLimit})`, 503);
+    }
     // The stream manager writes SSE frames itself, so wrap res.write to run the
     // same sensitive-field redaction as every JSON response on each `data:` line.
     const originalWrite = ctx.res.write.bind(ctx.res);
@@ -1004,6 +1358,60 @@ export function createV3Runtime({
   async function handleDecideApproval(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
     const humanActor = isPlainObject(body.humanActor) ? body.humanActor : isPlainObject(body.human_actor) ? body.human_actor : null;
+    // [P1 security] Only a human actor may decide approvals.
+    //  - enforce mode: a strictly authenticated human-role principal is required.
+    //  - permissive mode: anonymous callers are only accepted from loopback or
+    //    Tailscale CGNAT (the local dashboards); external anonymous callers get 403.
+    //  - authenticated machine roles (env-worker/server-poller/bench-runner) can
+    //    never decide approvals, whatever the body claims.
+    const principal = ctx.principal;
+    const authenticated = principal?.authenticated === true;
+    const principalRole = authenticated ? String(principal.role ?? "") : "";
+    const authenticatedHuman =
+      authenticated && principalRole && principalRole !== "anonymous" && HUMAN_ROLES.has(principalRole);
+    if (authenticated && principalRole && principalRole !== "anonymous" && !HUMAN_ROLES.has(principalRole)) {
+      throw new W9Error(
+        "HUMAN_ACTOR_REQUIRED",
+        `role ${principalRole || "unknown"} may not decide approvals`,
+        403,
+      );
+    }
+    if (!authenticatedHuman) {
+      if (effectiveAuthMode === "enforce") {
+        throw new W9Error(
+          "HUMAN_ACTOR_REQUIRED",
+          "an authenticated human principal is required to decide approvals",
+          403,
+        );
+      }
+      if (!isTrustedHumanNetwork(ctx.req)) {
+        throw new W9Error(
+          "HUMAN_ACTOR_REQUIRED",
+          "approval decisions from anonymous callers outside loopback/Tailscale are forbidden",
+          403,
+        );
+      }
+    }
+    // [P2-6] An authenticated principal's role/identity can never be overridden
+    // by body-supplied `resolvedRole` / `humanActor.role` escalation.
+    if (authenticatedHuman) {
+      const role = principalRole;
+      const actorId = String(
+        (principal.label && String(principal.label).trim()) ||
+          principal.deviceId ||
+          role,
+      );
+      const result = approvals.decideApproval({
+        approvalId: ctx.params.id,
+        decision: pick(body, "decision"),
+        resolvedBy: actorId,
+        resolvedRole: role,
+        expectedRequestBinding: pick(body, "expectedRequestBinding", "expected_request_binding") ?? null,
+        expectedRuntimeEpoch: pick(body, "expectedRuntimeEpoch", "expected_runtime_epoch", "expectedVersion", "expected_version") ?? null,
+        terminalReason: pick(body, "terminalReason", "terminal_reason") ?? null,
+      });
+      return sendDecideApprovalResult(ctx, result);
+    }
     const identityBody = humanActor
       ? {
           ...body,
@@ -1012,6 +1420,27 @@ export function createV3Runtime({
         }
       : body;
     const { resolvedBy, resolvedRole } = resolveActorIdentity(ctx.principal, identityBody);
+    // Reject machine roles self-reporting as a human in permissive mode.
+    if (!HUMAN_ROLES.has(String(resolvedRole))) {
+      throw new W9Error(
+        "HUMAN_ACTOR_REQUIRED",
+        `role ${resolvedRole || "unknown"} may not decide approvals`,
+        403,
+      );
+    }
+    const explicitRoleRaw = pick(identityBody, "role", "humanRole", "human_role");
+    if (
+      explicitRoleRaw !== undefined &&
+      explicitRoleRaw !== null &&
+      String(explicitRoleRaw).trim() !== "" &&
+      !HUMAN_ROLES.has(String(explicitRoleRaw).trim())
+    ) {
+      throw new W9Error(
+        "HUMAN_ACTOR_REQUIRED",
+        `role ${explicitRoleRaw} may not decide approvals`,
+        403,
+      );
+    }
     const result = approvals.decideApproval({
       approvalId: ctx.params.id,
       decision: pick(body, "decision"),
@@ -1021,6 +1450,10 @@ export function createV3Runtime({
       expectedRuntimeEpoch: pick(body, "expectedRuntimeEpoch", "expected_runtime_epoch", "expectedVersion", "expected_version") ?? null,
       terminalReason: pick(body, "terminalReason", "terminal_reason") ?? null,
     });
+    return sendDecideApprovalResult(ctx, result);
+  }
+
+  function sendDecideApprovalResult(ctx, result) {
     const outcome = result?.outcome;
     if (outcome === "resolved") {
       sendJson(ctx.res, 200, result);
@@ -1085,6 +1518,9 @@ export function createV3Runtime({
   async function handleApprovalsStreamSse(ctx) {
     const sessionKey = ctx.url.searchParams.get("sessionKey") || ctx.url.searchParams.get("session_key");
     if (!sessionKey) throw new W9Error("INVALID_ARGUMENT", "sessionKey is required", 400);
+    if (sseClients.size >= sseConnectionLimit) {
+      throw new W9Error("SSE_CAPACITY_EXCEEDED", `too many SSE connections (limit ${sseConnectionLimit})`, 503);
+    }
     const res = ctx.res;
     res.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
@@ -1097,10 +1533,26 @@ export function createV3Runtime({
 
     let closed = false;
     let unsubscribe = () => {};
+    let client = null;
+    const isSlowClient = () => Number(res.writableLength) > sseBufferedByteLimit;
+    const dropSlowClient = () => {
+      try {
+        if (client) client.close();
+        else clearInterval(timer);
+      } catch {
+        // ignore
+      }
+      try {
+        if (typeof res.destroy === "function" && !res.destroyed) res.destroy();
+      } catch {
+        // ignore
+      }
+    };
     const timer = setInterval(() => {
       if (!closed && !res.writableEnded && !res.destroyed) {
         try {
           res.write(": heartbeat\n\n");
+          if (isSlowClient()) dropSlowClient();
         } catch {
           // ignore
         }
@@ -1119,7 +1571,7 @@ export function createV3Runtime({
       }
       sseClients.delete(client);
     };
-    const client = {
+    client = {
       res,
       close: () => {
         close();
@@ -1143,6 +1595,7 @@ export function createV3Runtime({
         const payload = redactValue(event);
         const idPart = `${event.approvalId ?? "approval"}:${event.revision ?? 0}`;
         res.write(`id: ${idPart}\nevent: ${event.type || "session.approval"}\ndata: ${JSON.stringify(payload)}\n\n`);
+        if (isSlowClient()) dropSlowClient();
       } catch {
         // A broken socket must never break other subscribers.
       }
@@ -1161,19 +1614,304 @@ export function createV3Runtime({
     sendJson(ctx.res, 200, result);
   }
 
+  // ---- Group-room wakeup consumer (background, non-blocking) ----------------
+
+  /**
+   * Schedule a non-blocking drain of one queued room wakeup. The promise is
+   * tracked so `close()`/tests can observe in-flight work; failures are swallowed
+   * (never an unhandledRejection).
+   */
+  function scheduleRoomWakeupDrain(args) {
+    if (closed || !roomWakeupExecutor) return;
+    const tracked = Promise.resolve()
+      .then(() => drainRoomWakeup(args))
+      .catch(() => {})
+      .finally(() => {
+        activeDrains.delete(tracked);
+      });
+    activeDrains.add(tracked);
+  }
+
+  /** Wait until every in-flight background room drain (including chained hops) settles. */
+  async function whenIdle() {
+    while (activeDrains.size > 0) {
+      await Promise.allSettled([...activeDrains]);
+    }
+  }
+
+  /**
+   * Drain a single queued room wakeup end-to-end:
+   *   claim run → budget pre-flight → pack incremental context → executeRoomWakeup
+   *   → post reply back into the room → optionally chain next hop → finalize run → record cost.
+   * Never throws; returns a summary object for observability.
+   */
+  async function drainRoomWakeup({
+    roomId,
+    memberId,
+    botId,
+    wakeId,
+    runId,
+    triggerMessage = null,
+    chainId = null,
+    hopCount = 0,
+  }) {
+    if (closed || !roomWakeupExecutor) return { runId, status: "skipped", reason: "closed_or_unwired" };
+    try {
+      wakeQueue.markRunRunning(runId);
+    } catch {
+      // Run was cancelled / already claimed — nothing to execute.
+      return { runId, status: "skipped", reason: "run_not_runnable" };
+    }
+
+    let finalStatus = "failed";
+    let errorText = null;
+    let usage = null;
+    let model = null;
+    let postedSeq = null;
+    let pendingHop = null;
+    let budgetReserved = false;
+    try {
+      if (closed) {
+        finalStatus = "cancelled";
+        errorText = "runtime_closed";
+      }
+
+      // Budget pre-flight: only enforced when the bot has a configured cap;
+      // bots without limits are allowed through untouched.
+      let budgetBlockedReason = null;
+      if (!closed) {
+        try {
+          const bstatus = budget.getBudgetStatus(botId);
+          const hasCap = Number(bstatus?.dailyBudgetCents) > 0 || Number(bstatus?.monthlyBudgetCents) > 0;
+          if (hasCap) {
+            const reserve = budget.reserveBudget({ botId, runId });
+            if (reserve?.allowed) budgetReserved = true;
+            else budgetBlockedReason = reserve?.reason || "budget_exceeded";
+          }
+        } catch {
+          // Best-effort: an unreadable budget status must not block the wakeup.
+        }
+      }
+
+      if (budgetBlockedReason) {
+        throw new W9Error("BUDGET_BLOCKED", `budget blocked: ${budgetBlockedReason}`, 409);
+      }
+
+      const memberRow = closed
+        ? null
+        : store.db
+            .prepare("SELECT * FROM group_room_members WHERE room_id = ? AND member_id = ?")
+            .get(roomId, memberId);
+      if (!closed && !memberRow) {
+        throw new W9Error("MEMBER_NOT_FOUND", `member not found: ${memberId}`, 404);
+      }
+      const member = memberRow ? mapRoomMemberRow(memberRow) : null;
+
+      // Incremental group context (also advances this member's delivery cursor).
+      // ROSTER is included on every wakeup by packIncrementalContext.
+      let contextText = "";
+      let roster = null;
+      let leaderMemberId = null;
+      if (!closed && member) {
+        try {
+          const packed = groupRooms.packIncrementalContext(roomId, memberId);
+          if (typeof packed?.context === "string") contextText = packed.context;
+          if (Array.isArray(packed?.roster)) roster = packed.roster;
+          leaderMemberId = packed?.leaderMemberId ?? null;
+          if (contextText.length > ROOM_WAKEUP_CONTEXT_MAX_CHARS) {
+            contextText = contextText.slice(0, ROOM_WAKEUP_CONTEXT_MAX_CHARS);
+          }
+        } catch {
+          contextText = "";
+        }
+        if (!roster && typeof groupRooms.getRoster === "function") {
+          try {
+            const built = groupRooms.getRoster(roomId);
+            roster = built?.members ?? null;
+            leaderMemberId = built?.leaderMemberId ?? leaderMemberId;
+          } catch {
+            roster = null;
+          }
+        }
+      }
+
+      let result = null;
+      if (closed) {
+        finalStatus = "cancelled";
+        errorText = "runtime_closed";
+      } else {
+        result = await roomWakeupExecutor({
+          roomId,
+          member,
+          botId,
+          wakeId,
+          runId,
+          message: triggerMessage,
+          contextText,
+          roster,
+          leaderMemberId,
+        });
+      }
+
+      if (result && typeof result === "object") {
+        if (isPlainObject(result.usage)) usage = result.usage;
+        if (typeof result.model === "string" && result.model.trim()) model = result.model.trim();
+      }
+      const replyText = typeof result?.replyText === "string" ? result.replyText.trim() : "";
+
+      if (closed) {
+        errorText = "runtime_closed";
+      } else if (!replyText) {
+        // Executor chose to stay silent (e.g. GROUP_NO_REPLY_MARKER): run completes quietly.
+        finalStatus = "succeeded";
+      } else {
+        const nextHop = (Number.isInteger(Number(hopCount)) && Number(hopCount) >= 0 ? Number(hopCount) : 0) + 1;
+        const effectiveChainId =
+          typeof chainId === "string" && chainId.trim() ? chainId.trim() : String(roomId);
+        const postResult = groupRooms.postMessage(roomId, {
+          senderType: "agent",
+          senderMemberId: memberId,
+          senderName: member?.displayName || memberId,
+          content: replyText,
+          chainId: effectiveChainId,
+          hopCount: nextHop,
+          metadata: {
+            botId,
+            wakeId,
+            runId,
+            inReplyTo: triggerMessage?.messageId ?? null,
+            inReplyToSeq: triggerMessage?.seq ?? null,
+          },
+        });
+        postedSeq = postResult?.seq ?? null;
+        finalStatus = "succeeded";
+
+        // Chained hop: only when the reply mentioned another bot, LoopGuard admitted it
+        // and relay is not paused (max_agent_hops not exceeded). Enqueued after this
+        // run is finalized so a returning chain never races its own concurrency slot.
+        if (
+          !postResult?.rejected &&
+          !postResult?.suppressed &&
+          postResult?.relayPaused !== true &&
+          Array.isArray(postResult?.wakeTargets) &&
+          postResult.wakeTargets.length > 0
+        ) {
+          pendingHop = { postResult, chainId: effectiveChainId, hopCount: nextHop };
+        }
+      }
+    } catch (err) {
+      finalStatus = "failed";
+      errorText =
+        err instanceof W9Error
+          ? `${err.code}: ${err.message}`
+          : String(err?.message ?? err ?? "room wakeup failed");
+    }
+
+    if (closed) {
+      return { runId, status: finalStatus, error: errorText, postedSeq };
+    }
+    try {
+      // Usage accounting (only when the executor reported cost / token figures).
+      // Accepts both camelCase/snake_case and OpenAI `prompt_tokens` / `completion_tokens`.
+      if (usage) {
+        const costUsdRaw = usage.costUsd ?? usage.cost_usd;
+        const costUsd = Number(costUsdRaw);
+        const hasCost = costUsdRaw !== undefined && costUsdRaw !== null && Number.isFinite(costUsd);
+        const inputTokens =
+          Number(
+            usage.inputTokens ?? usage.input_tokens ?? usage.promptTokens ?? usage.prompt_tokens ?? 0,
+          ) || 0;
+        const outputTokens =
+          Number(
+            usage.outputTokens ??
+              usage.output_tokens ??
+              usage.completionTokens ??
+              usage.completion_tokens ??
+              0,
+          ) || 0;
+        const costCentsRaw = usage.costCents ?? usage.cost_cents;
+        const costCents =
+          costCentsRaw !== undefined && costCentsRaw !== null && Number.isFinite(Number(costCentsRaw))
+            ? Math.max(0, Math.round(Number(costCentsRaw)))
+            : hasCost
+              ? Math.max(0, Math.round(costUsd * 100))
+              : 0;
+        if (hasCost || costCentsRaw != null || inputTokens > 0 || outputTokens > 0) {
+          budget.recordCostAndCheckHardStop({
+            botId,
+            runId,
+            provider: String(usage.provider ?? "room_wakeup"),
+            model: model || (typeof usage.model === "string" ? usage.model : ""),
+            inputTokens,
+            outputTokens,
+            costCents,
+            idempotencyKey: `room_wakeup:${runId}`,
+          });
+        }
+      }
+    } catch {
+      // Cost accounting must never break run finalization.
+    }
+    let released = false;
+    try {
+      wakeQueue.releaseAndDrain(runId, {
+        finalStatus,
+        usage: usage ?? (errorText ? { error: errorText } : null),
+      });
+      released = true;
+    } catch {
+      // Run already finalized elsewhere — fall through to the reservation sweep.
+    }
+    // Guarantee the pre-flight reservation never lingers on the run row even if
+    // releaseAndDrain failed (e.g. the run was finalized by another path).
+    try {
+      store.db.prepare("UPDATE bot_runs SET reserved_cents = 0 WHERE run_id = ? AND reserved_cents <> 0").run(runId);
+    } catch {
+      // Best-effort: never break the drain result.
+    }
+    if (pendingHop && !closed) {
+      try {
+        await enqueueRoomWakeups(roomId, pendingHop.postResult, { autoWake: true }, {
+          chainId: pendingHop.chainId,
+          hopCount: pendingHop.hopCount,
+        });
+      } catch {
+        // Chained hop admission failure must not fail the completed run.
+      }
+    }
+    return { runId, status: finalStatus, error: errorText, postedSeq, budgetReserved, released };
+  }
+
   // ---- 5. Group Rooms & Loop Guard ------------------------------------------
 
-  async function enqueueRoomWakeups(roomId, postResult, body) {
+  async function enqueueRoomWakeups(roomId, postResult, body, chainMeta = {}) {
+    const meta = isPlainObject(chainMeta) ? chainMeta : {};
     if (toBool(pick(body, "autoWake", "auto_wake"), true) === false) return [];
     const targets = Array.isArray(postResult?.wakeTargets) ? postResult.wakeTargets : [];
     if (targets.length === 0) return [];
+    const chainIdRaw = pick(meta, "chainId") ?? pick(body, "chainId", "chain_id");
+    const chainId = typeof chainIdRaw === "string" && chainIdRaw.trim() ? chainIdRaw.trim() : String(roomId);
+    const hopRaw = Number(meta.hopCount ?? 0);
+    const hopCount = Number.isInteger(hopRaw) && hopRaw >= 0 ? hopRaw : 0;
+    const triggerMessage = postResult?.message ?? null;
     const queued = [];
     for (const memberId of targets) {
       try {
         const member = store.db
-          .prepare("SELECT bot_id FROM group_room_members WHERE room_id = ? AND member_id = ? AND status = 'active'")
+          .prepare(
+            "SELECT bot_id, display_name, role_snapshot, host_id FROM group_room_members WHERE room_id = ? AND member_id = ? AND status = 'active'",
+          )
           .get(roomId, memberId);
         if (!member?.bot_id) continue;
+        // Auto-register room members that were added before `v3_bots` had a row
+        // (or bypassed the member route) so their wakeups are never silently dropped.
+        ensureBotRegistered(store, {
+          botId: member.bot_id,
+          name: member.display_name || memberId,
+          role: member.role_snapshot || "",
+          hostId: member.host_id ?? null,
+          nowMs: Number(now()),
+        });
         const bot = store.db.prepare("SELECT bot_id FROM v3_bots WHERE bot_id = ?").get(member.bot_id);
         if (!bot) continue;
         const wake = wakeQueue.enqueueWakeup({
@@ -1185,15 +1923,36 @@ export function createV3Runtime({
             messageId: postResult.messageId,
             senderName: postResult.message?.senderName ?? body?.senderName ?? "",
             memberId,
+            chainId,
+            hopCount,
           },
         });
-        queued.push({
+        const entry = {
           botId: member.bot_id,
           memberId,
           decision: wake?.decision ?? null,
           wakeId: wake?.wakeup?.wake_id ?? null,
           runId: wake?.runId ?? null,
-        });
+        };
+        queued.push(entry);
+        if (
+          roomWakeupExecutor &&
+          wake?.decision === "proceed" &&
+          entry.wakeId &&
+          entry.runId &&
+          wake?.wakeup?.status === "queued"
+        ) {
+          scheduleRoomWakeupDrain({
+            roomId,
+            memberId,
+            botId: member.bot_id,
+            wakeId: entry.wakeId,
+            runId: entry.runId,
+            triggerMessage,
+            chainId,
+            hopCount,
+          });
+        }
       } catch {
         // Wake admission failure (budget, concurrency, invalid report chain) must not fail the post.
       }
@@ -1239,17 +1998,80 @@ export function createV3Runtime({
 
   async function handleAddRoomMember(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
-    const member = groupRooms.addMember(ctx.params.roomId, {
-      memberId: pick(body, "memberId", "member_id"),
-      threadId: pick(body, "threadId", "thread_id"),
-      botId: pick(body, "botId", "bot_id"),
-      displayName: pick(body, "displayName", "display_name"),
-      handle: pick(body, "handle"),
-      hostId: pick(body, "hostId", "host_id"),
-      roleSnapshot: pick(body, "roleSnapshot", "role_snapshot"),
-      powerLevel: pick(body, "powerLevel", "power_level"),
+    const roomId = ctx.params.roomId;
+    if (!groupRooms.getRoom(roomId)) {
+      throw new W9Error("ROOM_NOT_FOUND", `room not found: ${roomId}`, 404);
+    }
+    // [P2-6] Validate every field before it reaches SQLite so malformed types
+    // return a clean 400 INVALID_INPUT instead of a 500 bind error.
+    const memberId = requireRoomString(pick(body, "memberId", "member_id"), "memberId");
+    const threadId = requireRoomString(pick(body, "threadId", "thread_id"), "threadId");
+    const botId = requireRoomString(pick(body, "botId", "bot_id"), "botId");
+    const displayName = requireRoomString(pick(body, "displayName", "display_name"), "displayName", {
+      required: false,
+      maxLength: MAX_ROOM_DISPLAY_NAME_LENGTH,
     });
-    sendJson(ctx.res, 201, { member, ...member });
+    const handle = requireRoomString(pick(body, "handle"), "handle", {
+      required: false,
+      maxLength: MAX_ROOM_DISPLAY_NAME_LENGTH,
+    });
+    const hostId = requireRoomString(pick(body, "hostId", "host_id"), "hostId", { required: false });
+    const roleSnapshot = requireRoomString(pick(body, "roleSnapshot", "role_snapshot"), "roleSnapshot", {
+      required: false,
+      maxLength: MAX_ROOM_FIELD_LENGTH,
+    });
+    const powerLevelRaw = pick(body, "powerLevel", "power_level");
+    if (powerLevelRaw !== undefined && powerLevelRaw !== null && !Number.isFinite(Number(powerLevelRaw))) {
+      throw new W9Error("INVALID_INPUT", "powerLevel must be a finite number", 400);
+    }
+    // Non-canonical botKey (no `bot:`-style prefix) that is not yet registered:
+    // warn once so operators notice legacy fixtures without breaking them.
+    let existingBot = null;
+    try {
+      existingBot = store.db.prepare("SELECT bot_id FROM v3_bots WHERE bot_id = ?").get(botId);
+    } catch {
+      existingBot = null;
+    }
+    if (!existingBot && !botId.includes(":")) {
+      try {
+        effectiveLogger?.warn?.(
+          `[v3 rooms] member ${memberId} uses non-canonical botId "${botId}" (expected a namespaced botKey like "bot:...")`,
+        );
+      } catch {
+        // Logging must never break member creation.
+      }
+    }
+    const member = groupRooms.addMember(roomId, {
+      memberId,
+      threadId,
+      botId,
+      displayName,
+      handle,
+      hostId,
+      roleSnapshot,
+      powerLevel: powerLevelRaw,
+    });
+    // Auto-register the room's bot in `v3_bots` so `@Bot` mentions can actually
+    // enqueue wakeups (previously an unregistered bot caused every wake to be
+    // silently dropped).
+    let registeredBot = null;
+    try {
+      registeredBot = ensureBotRegistered(store, {
+        botId,
+        name: displayName ?? member?.displayName ?? memberId,
+        role: roleSnapshot ?? member?.roleSnapshot ?? "",
+        model: typeof pick(body, "model") === "string" ? pick(body, "model") : undefined,
+        hostId: hostId ?? member?.hostId ?? null,
+        nowMs: Number(now()),
+      });
+    } catch {
+      registeredBot = null;
+    }
+    sendJson(ctx.res, 201, {
+      member,
+      ...member,
+      ...(registeredBot ? { bot: registeredBot, botRegistered: true } : {}),
+    });
   }
 
   async function handleRemoveRoomMember(ctx) {
@@ -1267,24 +2089,117 @@ export function createV3Runtime({
 
   async function handlePostRoomMessage(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
+    const roomId = ctx.params.roomId;
+    if (!groupRooms.getRoom(roomId)) {
+      throw new W9Error("ROOM_NOT_FOUND", `room not found: ${roomId}`, 404);
+    }
+    // [P2-6] Strict field validation → 400 INVALID_INPUT instead of SQLite errors.
+    const senderTypeRaw = pick(body, "senderType", "sender_type");
+    if (typeof senderTypeRaw !== "string" || !["human", "agent", "system"].includes(senderTypeRaw)) {
+      throw new W9Error("INVALID_INPUT", "senderType must be one of human, agent, system", 400);
+    }
+    const senderType = senderTypeRaw;
+    // Authenticated machine principals may never impersonate a human sender
+    // (which would trigger a human_epoch reset / relay unpause).
+    if (
+      ctx.principal?.authenticated === true &&
+      MACHINE_PRINCIPAL_ROLES.has(String(ctx.principal.role)) &&
+      senderType === "human"
+    ) {
+      throw new W9Error(
+        "FORBIDDEN_SENDER_TYPE",
+        "machine principals may not post messages as senderType human",
+        403,
+      );
+    }
+    const contentRaw = pick(body, "content", "text") ?? "";
+    if (typeof contentRaw !== "string") {
+      throw new W9Error("INVALID_INPUT", "content must be a string", 400);
+    }
+    if (contentRaw.length > MAX_ROOM_CONTENT_LENGTH) {
+      throw new W9Error("INVALID_INPUT", `content exceeds maximum length ${MAX_ROOM_CONTENT_LENGTH}`, 400);
+    }
+    const senderMemberIdRaw = pick(body, "senderMemberId", "sender_member_id");
+    const senderMemberId = senderMemberIdRaw == null
+      ? null
+      : requireRoomString(senderMemberIdRaw, "senderMemberId");
+    const senderNameRaw = pick(body, "senderName", "sender_name") ?? "";
+    if (typeof senderNameRaw !== "string" || senderNameRaw.length > MAX_ROOM_FIELD_LENGTH) {
+      throw new W9Error("INVALID_INPUT", `senderName must be a string up to ${MAX_ROOM_FIELD_LENGTH} chars`, 400);
+    }
+    const replyToSeqRaw = pick(body, "replyToSeq", "reply_to_seq");
+    let replyToSeq = null;
+    if (replyToSeqRaw !== undefined && replyToSeqRaw !== null) {
+      if (!Number.isInteger(replyToSeqRaw) || replyToSeqRaw < 0) {
+        throw new W9Error("INVALID_INPUT", "replyToSeq must be a non-negative integer", 400);
+      }
+      replyToSeq = replyToSeqRaw;
+    }
+    const hopCountRaw = pick(body, "hopCount", "hop_count");
+    let hopCount = 0;
+    if (hopCountRaw !== undefined && hopCountRaw !== null) {
+      if (!Number.isInteger(hopCountRaw) || hopCountRaw < 0 || hopCountRaw > MAX_ROOM_HOP_COUNT) {
+        throw new W9Error(
+          "INVALID_INPUT",
+          `hopCount must be an integer between 0 and ${MAX_ROOM_HOP_COUNT}`,
+          400,
+        );
+      }
+      hopCount = hopCountRaw;
+    }
+    const humanEpochRaw = pick(body, "humanEpoch", "human_epoch");
+    let humanEpoch = null;
+    if (humanEpochRaw !== undefined && humanEpochRaw !== null) {
+      if (!Number.isInteger(humanEpochRaw) || humanEpochRaw < 0) {
+        throw new W9Error("INVALID_INPUT", "humanEpoch must be a non-negative integer", 400);
+      }
+      humanEpoch = humanEpochRaw;
+    }
+    const visibleRaw = pick(body, "visibleToMemberIds", "visible_to_member_ids");
+    let visibleToMemberIds = null;
+    if (visibleRaw !== undefined && visibleRaw !== null) {
+      if (!Array.isArray(visibleRaw) || visibleRaw.some((v) => typeof v !== "string" || !v)) {
+        throw new W9Error("INVALID_INPUT", "visibleToMemberIds must be an array of non-empty strings", 400);
+      }
+      visibleToMemberIds = visibleRaw;
+    }
+    const metadataRaw = pick(body, "metadata");
+    if (metadataRaw !== undefined && metadataRaw !== null && !isPlainObject(metadataRaw)) {
+      throw new W9Error("INVALID_INPUT", "metadata must be an object", 400);
+    }
     const input = {
-      senderType: pick(body, "senderType", "sender_type"),
-      senderMemberId: pick(body, "senderMemberId", "sender_member_id") ?? null,
-      senderName: pick(body, "senderName", "sender_name") ?? "",
-      content: pick(body, "content", "text") ?? "",
-      replyToSeq: pick(body, "replyToSeq", "reply_to_seq") ?? null,
-      hopCount: pick(body, "hopCount", "hop_count") ?? 0,
-      humanEpoch: pick(body, "humanEpoch", "human_epoch") ?? null,
-      visibleToMemberIds: pick(body, "visibleToMemberIds", "visible_to_member_ids") ?? null,
-      metadata: pick(body, "metadata") ?? {},
+      senderType,
+      senderMemberId,
+      senderName: senderNameRaw,
+      content: contentRaw,
+      replyToSeq,
+      hopCount,
+      humanEpoch,
+      visibleToMemberIds,
+      metadata: metadataRaw ?? {},
       isReplyToBot: pick(body, "isReplyToBot", "is_reply_to_bot"),
       expectReply: pick(body, "expectReply", "expect_reply"),
       chainId: pick(body, "chainId", "chain_id"),
       scopeKey: pick(body, "scopeKey", "scope_key"),
     };
-    const result = groupRooms.postMessage(ctx.params.roomId, input);
-    const wakeupsQueued = result?.rejected || result?.suppressed ? [] : await enqueueRoomWakeups(ctx.params.roomId, result, body);
-    sendJson(ctx.res, 201, { ...result, roomId: ctx.params.roomId, wakeupsQueued });
+    const result = groupRooms.postMessage(roomId, input);
+    const chainIdRaw = pick(body, "chainId", "chain_id");
+    const chainId = typeof chainIdRaw === "string" && chainIdRaw.trim() ? chainIdRaw.trim() : String(roomId);
+    const resultHopRaw = Number(result?.message?.hopCount ?? result?.message?.hop_count ?? 0);
+    const resultHop = Number.isInteger(resultHopRaw) && resultHopRaw >= 0 ? resultHopRaw : 0;
+    const wakeupsQueued =
+      result?.rejected || result?.suppressed
+        ? []
+        : await enqueueRoomWakeups(roomId, result, body, {
+            chainId,
+            hopCount: hopCount > 0 ? hopCount : resultHop,
+          });
+    sendJson(ctx.res, 201, {
+      ...result,
+      roomId,
+      wakeupsQueued,
+      executorActive: Boolean(roomWakeupExecutor),
+    });
   }
 
   async function handleListRoomMessages(ctx) {
@@ -1330,11 +2245,128 @@ export function createV3Runtime({
     sendJson(ctx.res, 200, { room, ...room });
   }
 
+  /** `PATCH /api/v3/rooms/:roomId` — rename, reply policy, maxAgentHops, leader. */
+  async function handleUpdateRoom(ctx) {
+    const body = isPlainObject(ctx.body) ? ctx.body : {};
+    const roomId = ctx.params.roomId;
+    if (!groupRooms.getRoom(roomId)) {
+      throw new W9Error("ROOM_NOT_FOUND", `room not found: ${roomId}`, 404);
+    }
+    const titleRaw = pick(body, "title", "name");
+    if (titleRaw !== undefined && (typeof titleRaw !== "string" || titleRaw.trim().length === 0)) {
+      throw new W9Error("INVALID_INPUT", "title must be a non-empty string", 400);
+    }
+    if (typeof titleRaw === "string" && titleRaw.length > MAX_ROOM_FIELD_LENGTH) {
+      throw new W9Error("INVALID_INPUT", `title exceeds maximum length ${MAX_ROOM_FIELD_LENGTH}`, 400);
+    }
+    const hopsRaw = pick(body, "maxAgentHops", "max_agent_hops");
+    if (hopsRaw !== undefined && hopsRaw !== null) {
+      if (!Number.isInteger(hopsRaw) || hopsRaw < 0 || hopsRaw > MAX_ROOM_HOP_COUNT) {
+        throw new W9Error(
+          "INVALID_INPUT",
+          `maxAgentHops must be an integer between 0 and ${MAX_ROOM_HOP_COUNT}`,
+          400,
+        );
+      }
+    }
+    const replyPolicyRaw = pick(body, "replyPolicy", "reply_policy");
+    let replyPolicy = replyPolicyRaw;
+    if (isPlainObject(replyPolicyRaw)) {
+      replyPolicy = {
+        ...(replyPolicyRaw.unmentionedPolicy !== undefined
+          ? { unmentionedPolicy: replyPolicyRaw.unmentionedPolicy }
+          : replyPolicyRaw.unmentioned_policy !== undefined
+            ? { unmentionedPolicy: replyPolicyRaw.unmentioned_policy }
+            : {}),
+        ...(replyPolicyRaw.allowAgentMentions !== undefined
+          ? { allowAgentMentions: toBool(replyPolicyRaw.allowAgentMentions, true) }
+          : replyPolicyRaw.allow_agent_mentions !== undefined
+            ? { allowAgentMentions: toBool(replyPolicyRaw.allow_agent_mentions, true) }
+            : {}),
+        ...(replyPolicyRaw.maxAgentHops !== undefined
+          ? { maxAgentHops: replyPolicyRaw.maxAgentHops }
+          : replyPolicyRaw.max_agent_hops !== undefined
+            ? { maxAgentHops: replyPolicyRaw.max_agent_hops }
+            : {}),
+      };
+    }
+    const unmentionedRaw = pick(body, "unmentionedPolicy", "unmentioned_policy");
+    const leaderRaw = pick(body, "leaderMemberId", "leader_member_id");
+    if (leaderRaw !== undefined && leaderRaw !== null && typeof leaderRaw !== "string") {
+      throw new W9Error("INVALID_INPUT", "leaderMemberId must be a string or null", 400);
+    }
+    const allowMentionsRaw = pick(body, "allowAgentMentions", "allow_agent_mentions");
+    const room = withRoomAliases(
+      groupRooms.updateRoom(roomId, {
+        ...(titleRaw !== undefined ? { title: titleRaw } : {}),
+        ...(hopsRaw !== undefined && hopsRaw !== null ? { maxAgentHops: hopsRaw } : {}),
+        ...(replyPolicy !== undefined ? { replyPolicy } : {}),
+        ...(unmentionedRaw !== undefined ? { unmentionedPolicy: unmentionedRaw } : {}),
+        ...(leaderRaw !== undefined ? { leaderMemberId: leaderRaw } : {}),
+        ...(allowMentionsRaw !== undefined ? { allowAgentMentions: toBool(allowMentionsRaw, true) } : {}),
+      }),
+    );
+    sendJson(ctx.res, 200, { room, ...room });
+  }
+
+  /**
+   * `DELETE /api/v3/rooms/:roomId` — archive by default (pause relay + mark
+   * archived, non-destructive). Pass `?hard=true` / `?mode=delete` / body
+   * `{ delete: true }` to physically delete the room and its rows.
+   */
+  async function handleDeleteRoom(ctx) {
+    const body = isPlainObject(ctx.body) ? ctx.body : {};
+    const roomId = ctx.params.roomId;
+    const room = groupRooms.getRoom(roomId);
+    if (!room) throw new W9Error("ROOM_NOT_FOUND", `room not found: ${roomId}`, 404);
+    const modeRaw = String(
+      pick(body, "mode") ?? ctx.url.searchParams.get("mode") ?? "",
+    ).trim().toLowerCase();
+    const hard = toBool(
+      pick(body, "hard", "delete", "purge") ?? ctx.url.searchParams.get("hard") ?? ctx.url.searchParams.get("delete"),
+      false,
+    ) || modeRaw === "delete" || modeRaw === "hard" || modeRaw === "purge";
+    if (hard) {
+      const deleted = groupRooms.deleteRoom(roomId);
+      sendJson(ctx.res, 200, { deleted: Boolean(deleted), archived: false, hard: true, roomId });
+      return;
+    }
+    const archivedRoom = withRoomAliases(
+      groupRooms.archiveRoom(roomId, {
+        reason: typeof pick(body, "reason") === "string" ? pick(body, "reason") : "archived",
+      }),
+    );
+    sendJson(ctx.res, 200, {
+      archived: true,
+      deleted: false,
+      hard: false,
+      roomId,
+      room: archivedRoom,
+      ...archivedRoom,
+    });
+  }
+
   // ---- 6. Task Graph / Kanban / File Reservations ----------------------------
 
   async function handleCreateTask(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
     const taskId = pick(body, "taskId", "task_id") ?? randomId("task", 8);
+    const description = pick(body, "description", "desc");
+    if (description !== undefined && description !== null && typeof description !== "string") {
+      throw new W9Error("INVALID_INPUT", "description must be a string", 400);
+    }
+    const specRaw = pick(body, "spec");
+    if (specRaw !== undefined && specRaw !== null && typeof specRaw !== "string") {
+      throw new W9Error("INVALID_INPUT", "spec must be a string", 400);
+    }
+    const assigneeRaw = pick(body, "assignee", "assigneeBotId", "assignee_bot_id", "assignee_bot");
+    if (assigneeRaw !== undefined && assigneeRaw !== null && typeof assigneeRaw !== "string") {
+      throw new W9Error("INVALID_INPUT", "assignee/assigneeBotId must be a string", 400);
+    }
+    const priorityRaw = pick(body, "priority");
+    if (priorityRaw !== undefined && priorityRaw !== null && !Number.isFinite(Number(priorityRaw))) {
+      throw new W9Error("INVALID_INPUT", "priority must be a finite number", 400);
+    }
     const task = taskGraph.createTask({
       taskId,
       kind: pick(body, "kind") ?? "execution",
@@ -1343,11 +2375,71 @@ export function createV3Runtime({
       originKind: pick(body, "originKind", "origin_kind") ?? "manual",
       originId: pick(body, "originId", "origin_id") ?? null,
       title: pick(body, "title"),
-      spec: pick(body, "spec") ?? "",
-      priority: pick(body, "priority") ?? 50,
+      spec: specRaw ?? "",
+      description: typeof description === "string" ? description : undefined,
+      priority: priorityRaw ?? 50,
       pinned: toBool(pick(body, "pinned"), false),
+      assignee: assigneeRaw ?? null,
     });
     sendJson(ctx.res, 201, { task, ...task });
+  }
+
+  /** `PATCH /api/v3/tasks/:taskId` — edit title / description(spec) / priority / assignee. */
+  async function handleUpdateTask(ctx) {
+    const body = isPlainObject(ctx.body) ? ctx.body : {};
+    const titleRaw = pick(body, "title");
+    if (titleRaw !== undefined && (typeof titleRaw !== "string" || titleRaw.trim().length === 0)) {
+      throw new W9Error("INVALID_INPUT", "title must be a non-empty string", 400);
+    }
+    const specRaw = pick(body, "spec");
+    const descriptionRaw = pick(body, "description", "desc");
+    if (specRaw !== undefined && specRaw !== null && typeof specRaw !== "string") {
+      throw new W9Error("INVALID_INPUT", "spec must be a string", 400);
+    }
+    if (descriptionRaw !== undefined && descriptionRaw !== null && typeof descriptionRaw !== "string") {
+      throw new W9Error("INVALID_INPUT", "description must be a string", 400);
+    }
+    const priorityRaw = pick(body, "priority");
+    if (priorityRaw !== undefined && priorityRaw !== null && !Number.isFinite(Number(priorityRaw))) {
+      throw new W9Error("INVALID_INPUT", "priority must be a finite number", 400);
+    }
+    const hasAssignee = Object.prototype.hasOwnProperty.call(body, "assignee")
+      || Object.prototype.hasOwnProperty.call(body, "assigneeBotId")
+      || Object.prototype.hasOwnProperty.call(body, "assignee_bot_id")
+      || Object.prototype.hasOwnProperty.call(body, "assignee_bot");
+    const assigneeRaw = pick(body, "assignee", "assigneeBotId", "assignee_bot_id", "assignee_bot");
+    if (hasAssignee && assigneeRaw !== null && typeof assigneeRaw !== "string") {
+      throw new W9Error("INVALID_INPUT", "assignee/assigneeBotId must be a string or null", 400);
+    }
+    const auth = ctx.principal?.authenticated === true ? ctx.principal : null;
+    const task = taskGraph.updateTask(ctx.params.taskId, {
+      ...(titleRaw !== undefined ? { title: titleRaw } : {}),
+      ...(specRaw !== undefined ? { spec: specRaw } : descriptionRaw !== undefined ? { description: descriptionRaw } : {}),
+      ...(priorityRaw !== undefined && priorityRaw !== null ? { priority: priorityRaw } : {}),
+      ...(hasAssignee ? { assignee: assigneeRaw ?? null } : {}),
+      actor: pick(body, "actor", "actorId", "actor_id") ?? (auth ? auth.label || auth.deviceId || auth.role : null),
+      actorRole: pick(body, "actorRole", "actor_role") ?? (auth ? auth.role : null),
+      note: typeof pick(body, "note") === "string" ? pick(body, "note") : "",
+    });
+    sendJson(ctx.res, 200, { task, ...task });
+  }
+
+  /** `DELETE /api/v3/tasks/:taskId` — archive by transitioning to cancelled (idempotent on terminal). */
+  async function handleDeleteTask(ctx) {
+    const body = isPlainObject(ctx.body) ? ctx.body : {};
+    const auth = ctx.principal?.authenticated === true ? ctx.principal : null;
+    const result = taskGraph.deleteTask(ctx.params.taskId, {
+      actor: pick(body, "actor", "actorId", "actor_id") ?? (auth ? auth.label || auth.deviceId || auth.role : null),
+      actorRole: pick(body, "actorRole", "actor_role") ?? (auth ? auth.role : null),
+      reason: typeof pick(body, "reason", "note") === "string" ? pick(body, "reason", "note") : "",
+    });
+    sendJson(ctx.res, 200, {
+      deleted: result.deleted,
+      archived: result.archived,
+      alreadyTerminal: result.alreadyTerminal,
+      task: result.task,
+      ...result.task,
+    });
   }
 
   async function handleReadyTasks(ctx) {
@@ -1357,8 +2449,75 @@ export function createV3Runtime({
     sendJson(ctx.res, 200, { tasks, count: tasks.length });
   }
 
+  /**
+   * Latest `pending` and `allowed` approval IDs per task, taken from the
+   * `approvals` table, so the board can drive the freeze → request → approve →
+   * unfreeze loop end-to-end.
+   */
+  function buildTaskApprovalIndex() {
+    const pendingByTask = new Map();
+    const allowedByTask = new Map();
+    try {
+      const nowMs = Number(now());
+      // [P1-3][P2-4] Only unconsumed, unexpired `allowed` approvals of kind
+      // `task.unfreeze` may drive an unfreeze; consumed/expired rows and
+      // unrelated approval kinds must never resurface on the board.
+      const rows = store.db
+        .prepare(
+          `SELECT approval_id, task_id, status, expires_at_ms, consumed_at_ms, created_at_ms
+           FROM approvals
+           WHERE task_id IS NOT NULL
+             AND kind = 'task.unfreeze'
+             AND (
+               (status = 'pending' AND expires_at_ms >= ?)
+               OR (status = 'allowed' AND consumed_at_ms IS NULL AND expires_at_ms >= ?)
+             )
+           ORDER BY created_at_ms DESC, approval_id DESC`,
+        )
+        .all(nowMs, nowMs);
+      for (const row of rows) {
+        const taskId = row?.task_id;
+        if (typeof taskId !== "string" || !taskId) continue;
+        if (row.status === "pending") {
+          if (!pendingByTask.has(taskId)) pendingByTask.set(taskId, String(row.approval_id));
+        } else if (row.status === "allowed") {
+          if (row.consumed_at_ms != null) continue;
+          if (!allowedByTask.has(taskId)) allowedByTask.set(taskId, String(row.approval_id));
+        }
+      }
+    } catch {
+      // Approval lookup is additive metadata; the board must always render.
+    }
+    return { pendingByTask, allowedByTask };
+  }
+
+  function isTaskApprovalGateable(task) {
+    if (!task || typeof task !== "object") return false;
+    const decision = task.decision_status ?? task.decisionStatus;
+    const status = task.status;
+    return decision === "frozen" || decision === "blocked" || status === "frozen" || status === "blocked";
+  }
+
   async function handleKanban(ctx) {
-    sendJson(ctx.res, 200, taskGraph.getKanbanBoard());
+    const board = taskGraph.getKanbanBoard();
+    const { pendingByTask, allowedByTask } = buildTaskApprovalIndex();
+    const withApprovals = {};
+    for (const [column, tasks] of Object.entries(board)) {
+      if (!Array.isArray(tasks)) {
+        withApprovals[column] = tasks;
+        continue;
+      }
+      withApprovals[column] = tasks.map((task) => {
+        const taskId = task?.task_id ?? task?.taskId;
+        const gateable = isTaskApprovalGateable(task);
+        return {
+          ...task,
+          pendingApprovalId: gateable ? pendingByTask.get(taskId) ?? null : null,
+          allowedApprovalId: gateable ? allowedByTask.get(taskId) ?? null : null,
+        };
+      });
+    }
+    sendJson(ctx.res, 200, withApprovals);
   }
 
   async function handleAddDependency(ctx) {
@@ -1420,34 +2579,93 @@ export function createV3Runtime({
 
   async function handleUnfreezeTask(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
+    const taskId = String(ctx.params.taskId ?? "");
     const approvalId = String(pick(body, "approvalId", "approval_id") ?? "").trim();
-    let humanActor = pick(body, "humanActor", "human_actor");
-    if (isPlainObject(humanActor)) {
-      humanActor = { id: humanActor.id ?? humanActor.actorId ?? null, role: humanActor.role ?? null };
+    if (!approvalId) {
+      throw new W9Error("APPROVAL_REQUIRED", "approvalId is required", 400);
     }
-    if (ctx.principal?.authenticated === true && ctx.principal.role) {
-      const role = ctx.principal.role;
-      if (HUMAN_ROLES.has(role) || !isPlainObject(humanActor)) {
+
+    // [P1-3][P2-6] Resolve the human actor without allowing body-supplied role
+    // spoofing. An authenticated non-human principal (env-worker, server-poller,
+    // bench-runner, bot-run) can never upgrade itself via `humanActor.role`;
+    // in enforce mode anonymous callers are likewise rejected.
+    let humanActor;
+    if (ctx.principal?.authenticated === true) {
+      const principalRole = String(ctx.principal.role ?? "");
+      if (!HUMAN_ROLES.has(principalRole)) {
+        throw new W9Error(
+          "HUMAN_ACTOR_REQUIRED",
+          `role ${principalRole || "unknown"} may not unfreeze tasks`,
+          403,
+        );
+      }
+      humanActor = {
+        id: String(
+          (ctx.principal.label && String(ctx.principal.label).trim()) ||
+            ctx.principal.deviceId ||
+            principalRole,
+        ),
+        role: principalRole,
+      };
+    } else {
+      if (effectiveAuthMode === "enforce") {
+        throw new W9Error(
+          "HUMAN_ACTOR_REQUIRED",
+          "an authenticated human principal is required to unfreeze tasks",
+          403,
+        );
+      }
+      // Permissive mode: only anonymous callers on loopback or the Tailscale
+      // CGNAT range (local dashboards: Mac mini Client / MacBook) may unfreeze.
+      // External anonymous callers are refused outright.
+      if (!isTrustedHumanNetwork(ctx.req)) {
+        throw new W9Error(
+          "HUMAN_ACTOR_REQUIRED",
+          "anonymous callers outside loopback/Tailscale may not unfreeze tasks",
+          403,
+        );
+      }
+      let bodyActor = pick(body, "humanActor", "human_actor");
+      if (isPlainObject(bodyActor)) {
         humanActor = {
-          id: ctx.principal.label || ctx.principal.deviceId || role,
-          role,
+          id: bodyActor.id ?? bodyActor.actorId ?? null,
+          role: bodyActor.role ?? null,
+        };
+      } else {
+        humanActor = {
+          id:
+            pick(body, "actorId", "actor_id", "humanId", "human_id") ??
+            "local-operator",
+          role:
+            pick(body, "role", "humanRole", "human_role") ?? "operator-ui",
         };
       }
-    } else if (!isPlainObject(humanActor)) {
-      humanActor = {
-        id: pick(body, "actorId", "actor_id", "humanId", "human_id") ?? "local-operator",
-        role: pick(body, "role", "humanRole", "human_role") ?? "operator-ui",
-      };
-    }
-    // If the referenced approval exists, it must actually be an allowed approval.
-    if (approvalId) {
-      let existing = null;
-      try {
-        existing = approvals.getApproval(approvalId);
-      } catch {
-        existing = null;
+      if (!humanActor || typeof humanActor.role !== "string" || !HUMAN_ROLES.has(humanActor.role)) {
+        throw new W9Error("HUMAN_ACTOR_REQUIRED", "a human role is required to unfreeze", 403);
       }
-      if (existing && existing.status !== "allowed") {
+    }
+
+    const nowMs = Number(now());
+    const consumedBy = String(humanActor.id ?? humanActor.role ?? "human");
+    // Single atomic transaction: validate the approval, CAS-consume it, then
+    // unfreeze the task. If unfreeze fails (e.g. NOT_FROZEN) the consumption
+    // is rolled back with the rest of the transaction.
+    const outcome = store.withWriteTx(() => {
+      const existing = approvals.getApproval(approvalId);
+      if (!existing) {
+        throw new W9Error("APPROVAL_NOT_FOUND", `approval ${approvalId} not found`, 404, { approvalId });
+      }
+      // [P2-4] Only a `task.unfreeze` approval may release a frozen task; an
+      // unrelated approved action on the same taskId must never unfreeze it.
+      if (String(existing.kind ?? "") !== "task.unfreeze") {
+        throw new W9Error(
+          "APPROVAL_KIND_MISMATCH",
+          "Approval kind must be task.unfreeze",
+          403,
+          { approvalId, kind: existing.kind ?? null, expectedKind: "task.unfreeze" },
+        );
+      }
+      if (existing.status !== "allowed") {
         throw new W9Error(
           "APPROVAL_NOT_ALLOWED",
           `approval ${approvalId} is ${existing.status}, not allowed`,
@@ -1455,9 +2673,62 @@ export function createV3Runtime({
           { approvalId, status: existing.status },
         );
       }
-    }
-    const task = taskGraph.unfreezeWithHumanApproval(ctx.params.taskId, { humanActor, approvalId });
-    sendJson(ctx.res, 200, { task, ...task });
+      if (existing.taskId !== taskId) {
+        throw new W9Error(
+          "APPROVAL_TASK_MISMATCH",
+          `approval ${approvalId} does not belong to task ${taskId}`,
+          403,
+          { approvalId, taskId, approvalTaskId: existing.taskId ?? null },
+        );
+      }
+      if (existing.consumedAtMs != null) {
+        throw new W9Error(
+          "APPROVAL_ALREADY_CONSUMED",
+          `approval ${approvalId} was already consumed`,
+          409,
+          { approvalId, consumedAtMs: existing.consumedAtMs },
+        );
+      }
+      if (existing.expiresAtMs == null || Number(existing.expiresAtMs) < nowMs) {
+        throw new W9Error(
+          "APPROVAL_EXPIRED",
+          `approval ${approvalId} has expired`,
+          409,
+          { approvalId, expiresAtMs: existing.expiresAtMs ?? null },
+        );
+      }
+      const cas = store.db
+        .prepare(
+          `UPDATE approvals
+           SET consumed_at_ms = ?, consumed_by = ?, updated_at_ms = ?, revision = revision + 1
+           WHERE approval_id = ? AND status = 'allowed' AND consumed_at_ms IS NULL
+             AND expires_at_ms >= ? AND task_id = ? AND kind = 'task.unfreeze'`,
+        )
+        .run(nowMs, consumedBy, nowMs, approvalId, nowMs, taskId);
+      if (Number(cas.changes) !== 1) {
+        // Re-read to report the precise conflict if another writer raced us.
+        const fresh = approvals.getApproval(approvalId);
+        if (!fresh) {
+          throw new W9Error("APPROVAL_NOT_FOUND", `approval ${approvalId} not found`, 404, { approvalId });
+        }
+        if (fresh.consumedAtMs != null) {
+          throw new W9Error("APPROVAL_ALREADY_CONSUMED", `approval ${approvalId} was already consumed`, 409, {
+            approvalId,
+            consumedAtMs: fresh.consumedAtMs,
+          });
+        }
+        if (fresh.expiresAtMs == null || Number(fresh.expiresAtMs) < nowMs) {
+          throw new W9Error("APPROVAL_EXPIRED", `approval ${approvalId} has expired`, 409, { approvalId });
+        }
+        throw new W9Error("APPROVAL_NOT_ALLOWED", `approval ${approvalId} is not consumable`, 409, {
+          approvalId,
+          status: fresh.status,
+        });
+      }
+      const task = taskGraph.unfreezeWithHumanApproval(taskId, { humanActor, approvalId });
+      return { task, approval: approvals.getApproval(approvalId) };
+    });
+    sendJson(ctx.res, 200, { task: outcome.task, ...outcome.task, approval: outcome.approval });
   }
 
   async function handleCreateReservation(ctx) {
@@ -1478,6 +2749,104 @@ export function createV3Runtime({
       ctx.url.searchParams.get("projectId") || ctx.url.searchParams.get("project_id") || "default";
     const active = fileReservations.listActive(projectId);
     sendJson(ctx.res, 200, { projectId, reservations: active, count: active.length });
+  }
+
+  /** `POST /api/v3/tasks/:taskId/transition` — explicit state-machine transition. */
+  async function handleTransitionTask(ctx) {
+    const body = isPlainObject(ctx.body) ? ctx.body : {};
+    const nextStatusRaw = pick(body, "status", "nextStatus", "next_status", "toStatus", "to_status", "to");
+    const nextStatus = typeof nextStatusRaw === "string" ? nextStatusRaw.trim() : "";
+    if (!nextStatus) {
+      throw new W9Error("INVALID_ARGUMENT", "status (target task status) is required", 400);
+    }
+    const patchRaw = pick(body, "patch");
+    if (patchRaw !== undefined && patchRaw !== null && !isPlainObject(patchRaw)) {
+      throw new W9Error("INVALID_ARGUMENT", "patch must be an object", 400);
+    }
+    const expectedRaw = pick(body, "expectedRowVersion", "expected_row_version", "expectedVersion", "expected_version");
+    let expectedRowVersion = null;
+    if (expectedRaw !== undefined && expectedRaw !== null && expectedRaw !== "") {
+      const n = Number(expectedRaw);
+      if (!Number.isFinite(n)) throw new W9Error("INVALID_ARGUMENT", "expectedRowVersion must be a number", 400);
+      expectedRowVersion = Math.trunc(n);
+    }
+    const auth = ctx.principal?.authenticated === true ? ctx.principal : null;
+    const actor =
+      pick(body, "actor", "actorId", "actor_id") ??
+      (auth ? auth.label || auth.deviceId || auth.role : null);
+    const actorRole = pick(body, "actorRole", "actor_role") ?? (auth ? auth.role : null);
+    const noteRaw = pick(body, "note");
+    const task = taskGraph.transitionTask(ctx.params.taskId, nextStatus, {
+      actor,
+      actorRole,
+      expectedRowVersion,
+      patch: isPlainObject(patchRaw) ? patchRaw : {},
+      note: typeof noteRaw === "string" ? noteRaw : "",
+    });
+    sendJson(ctx.res, 200, { task, ...task });
+  }
+
+  /** `POST /api/v3/tasks/:taskId/heartbeat` — renew a claimed task's lease. */
+  async function handleHeartbeatTask(ctx) {
+    const body = isPlainObject(ctx.body) ? ctx.body : {};
+    const workerIdRaw = pick(body, "workerId", "worker_id");
+    const workerId = typeof workerIdRaw === "string" ? workerIdRaw.trim() : "";
+    if (!workerId) throw new W9Error("WORKER_ID_REQUIRED", "workerId is required", 400);
+    const epochRaw = pick(body, "expectedClaimEpoch", "expected_claim_epoch", "claimEpoch", "claim_epoch");
+    let expectedClaimEpoch = null;
+    if (epochRaw !== undefined && epochRaw !== null && epochRaw !== "") {
+      const n = Number(epochRaw);
+      if (!Number.isFinite(n)) throw new W9Error("INVALID_ARGUMENT", "expectedClaimEpoch must be a number", 400);
+      expectedClaimEpoch = Math.trunc(n);
+    }
+    const args = { workerId, expectedClaimEpoch };
+    const leaseRaw = pick(body, "leaseMs", "lease_ms");
+    if (leaseRaw !== undefined && leaseRaw !== null && leaseRaw !== "") {
+      const n = Number(leaseRaw);
+      if (!Number.isFinite(n) || n < 1) throw new W9Error("INVALID_ARGUMENT", "leaseMs must be a positive number", 400);
+      args.leaseMs = Math.trunc(n);
+    }
+    const task = taskGraph.heartbeatTask(ctx.params.taskId, args);
+    sendJson(ctx.res, 200, { task, ...task });
+  }
+
+  /** `DELETE /api/v3/file-reservations/:reservationId` — release a file reservation. */
+  async function handleReleaseReservation(ctx) {
+    const body = isPlainObject(ctx.body) ? ctx.body : {};
+    const query = ctx.url.searchParams;
+    const holderIdRaw =
+      pick(body, "holderId", "holder_id") ?? query.get("holderId") ?? query.get("holder_id");
+    const holderId =
+      typeof holderIdRaw === "string" && holderIdRaw.trim() ? holderIdRaw.trim() : undefined;
+    const force = toBool(pick(body, "force") ?? query.get("force"), false);
+    const releaseFn =
+      typeof fileReservations.release === "function"
+        ? fileReservations.release
+        : fileReservations.releaseReservation;
+    const reservation = releaseFn.call(fileReservations, ctx.params.reservationId, {
+      holderId,
+      force,
+    });
+    sendJson(ctx.res, 200, { released: true, reservation, ...reservation });
+  }
+
+  /** `DELETE /api/v3/bots/:botKey/messages` — clear a bot's incremental-sync messages. */
+  async function handleClearBotMessages(ctx) {
+    const botKey = String(ctx.params.botKey ?? "");
+    if (!botKey) throw new W9Error("INVALID_BOT_KEY", "botKey is required", 400);
+    const candidates = [
+      deltaStore,
+      syncHooks?.messageStore,
+      syncHooks?.incrementalMessageStore,
+      syncHooks?.messages,
+      syncHooks?.store,
+    ];
+    const target = candidates.find((c) => c && typeof c.clearBotMessages === "function");
+    if (!target) {
+      throw new W9Error("SYNC_NOT_CONFIGURED", "incremental sync is not configured", 501);
+    }
+    const deleted = Number(target.clearBotMessages(botKey)) || 0;
+    sendJson(ctx.res, 200, { ok: true, botKey, deleted, cleared: deleted });
   }
 
   // ---- 7. Bi-Temporal Memory & Dream ----------------------------------------
@@ -1652,9 +3021,44 @@ export function createV3Runtime({
   }
 
   /**
+   * Most recent incremental-sync messages for a bot (`v3_bot_messages`, the table
+   * owned by `createIncrementalMessageStore`), oldest → newest. Empty when the
+   * table has not been created (syncAndPerf not mounted).
+   */
+  function loadRecentBotMessages(botKey, limit = 200) {
+    try {
+      const page = Math.max(1, Math.min(2000, toInt(limit, 200)));
+      const rows = store.db
+        .prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? ORDER BY seq DESC LIMIT ?")
+        .all(String(botKey), page);
+      return rows.reverse().map((row) => ({
+        messageId: row.message_id,
+        id: row.message_id,
+        seq: Number(row.seq),
+        role: row.role,
+        content: row.content,
+        status: row.status,
+        createdAtMs: Number(row.created_at_ms),
+        updatedAtMs: Number(row.updated_at_ms),
+        metadata: parseJsonSafe(row.metadata_json, {}),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
    * `POST /api/v3/memory/dream` — trigger Dream consolidation for a bot.
    * Accepts the frontend payload `{ botKey, trigger: "manual" }`; scopes default
    * to a per-bot private namespace so partial requests never crash.
+   *
+   * Consolidation sources, in order:
+   *  1. inline `plan` / `consolidatorFn` supplied by the caller;
+   *  2. the wired `executeMemoryDream` LLM hook (fed the bot's recent
+   *     `v3_bot_messages` rows when no inline `messages` are provided);
+   *  3. otherwise the request is honestly skipped with
+   *     `{ skipped: true, reason: "dream_llm_unconfigured" }` and the cursor is
+   *     never advanced.
    */
   async function handleMemoryDream(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
@@ -1669,14 +3073,59 @@ export function createV3Runtime({
     const teamNamespaceRaw = pick(body, "teamNamespace", "team_namespace");
     const teamNamespace =
       typeof teamNamespaceRaw === "string" && teamNamespaceRaw.trim() ? teamNamespaceRaw.trim() : undefined;
-    const messages = Array.isArray(body.messages) ? body.messages : [];
-    const consolidatorFn =
-      typeof pick(body, "consolidatorFn") === "function"
-        ? pick(body, "consolidatorFn")
-        : async () => {
-            const plan = pick(body, "plan", "output");
-            return isPlainObject(plan) ? plan : {};
-          };
+
+    const inlinePlan = pick(body, "plan", "output");
+    const hasInlinePlan = isPlainObject(inlinePlan);
+    const inlineConsolidatorRaw = pick(body, "consolidatorFn");
+    const hasInlineConsolidator = typeof inlineConsolidatorRaw === "function";
+    const hasDreamLlm = Boolean(memoryDreamExecutor);
+
+    if (!hasInlineConsolidator && !hasInlinePlan && !hasDreamLlm) {
+      // No plan, no consolidator, no LLM hook: never pretend consolidation ran
+      // (the previous `{}` fallback silently cleared the dream cursor).
+      sendJson(ctx.res, 200, {
+        ok: true,
+        skipped: true,
+        reason: "dream_llm_unconfigured",
+        trigger,
+        botKey,
+        namespace,
+      });
+      return;
+    }
+
+    const messages = Array.isArray(body.messages)
+      ? body.messages
+      : loadRecentBotMessages(botKey, MAX_DREAM_MESSAGES);
+    let consolidatorFn;
+    if (hasInlineConsolidator) {
+      consolidatorFn = inlineConsolidatorRaw;
+    } else if (hasInlinePlan) {
+      consolidatorFn = async () => inlinePlan;
+    } else {
+      consolidatorFn = async ({ messages: dreamMessages, activeFacts, pendingProposals }) => {
+        const produced = await memoryDreamExecutor({
+          botKey,
+          namespace,
+          ...(teamNamespace ? { teamNamespace } : {}),
+          trigger,
+          messages: Array.isArray(dreamMessages) ? dreamMessages : [],
+          activeFacts: Array.isArray(activeFacts) ? activeFacts : [],
+          pendingProposals: Array.isArray(pendingProposals) ? pendingProposals : [],
+        });
+        if (isPlainObject(produced) && isPlainObject(produced.plan)) return produced.plan;
+        return isPlainObject(produced) ? produced : {};
+      };
+    }
+
+    const retractsRaw = pick(body, "retracts");
+    if (retractsRaw !== undefined && retractsRaw !== null && !Array.isArray(retractsRaw)) {
+      throw new W9Error("MEMORY_INVALID_INPUT", "retracts must be an array", 400);
+    }
+    const proposalDecisionsRaw = pick(body, "proposalDecisions", "proposal_decisions");
+    if (proposalDecisionsRaw !== undefined && proposalDecisionsRaw !== null && !Array.isArray(proposalDecisionsRaw)) {
+      throw new W9Error("MEMORY_INVALID_INPUT", "proposalDecisions must be an array", 400);
+    }
     const result = await memory.runDreamConsolidation({
       botKey,
       namespace,
@@ -1687,12 +3136,15 @@ export function createV3Runtime({
       cursorTo: pick(body, "cursorTo", "cursor_to") ?? null,
       model: pick(body, "model") ?? null,
       tokensUsed: pick(body, "tokensUsed", "tokens_used") ?? null,
+      ...(Array.isArray(retractsRaw) ? { retracts: retractsRaw } : {}),
+      ...(Array.isArray(proposalDecisionsRaw) ? { proposalDecisions: proposalDecisionsRaw } : {}),
     });
     sendJson(ctx.res, 200, {
       ok: true,
       trigger: result?.trigger ?? trigger,
       botKey,
       namespace: result?.namespace ?? namespace,
+      dreamLlm: hasDreamLlm ? "active" : hasInlinePlan || hasInlineConsolidator ? "inline" : "unwired",
       summary: result,
       ...result,
     });
@@ -1838,8 +3290,25 @@ export function createV3Runtime({
 
   // ---- 9. Status & optional incremental sync hooks ---------------------------
 
+  /** Collect abnormal-bot summaries without ever letting the supplier break /status. */
+  function collectAbnormalBots() {
+    if (!abnormalBotsSupplier) return [];
+    try {
+      const raw = abnormalBotsSupplier();
+      if (!Array.isArray(raw)) return [];
+      return raw.slice(0, 100).map((item) => {
+        if (isPlainObject(item)) return item;
+        if (typeof item === "string") return { botId: item };
+        return { value: item };
+      });
+    } catch {
+      return [];
+    }
+  }
+
   async function handleStatus(ctx) {
-    const counts = collectCounts();
+    const abnormalBots = collectAbnormalBots();
+    const counts = { ...collectCounts(), abnormalBots: abnormalBots.length };
     sendJson(ctx.res, 200, {
       ok: true,
       version: W9_V3_VERSION,
@@ -1871,7 +3340,19 @@ export function createV3Runtime({
         syncAndPerf: Boolean(syncHooks),
         deltaSync: Boolean(deltaStore),
       },
+      // Honest wiring state: what is actually connected to a live executor/loop
+      // versus protocol-only / legacy surfaces. Booleans above stay for compat.
+      wiringStatus: {
+        groupRoomExecutor: roomWakeupExecutor ? "active" : "unwired",
+        memoryDreamLlm: memoryDreamExecutor ? "active" : "unwired",
+        backgroundLoops: backgroundLoopsEnabled ? "active" : "disabled",
+        a2aExecutor: "protocol_only",
+        multiImDispatcher: "protocol_only",
+        deliveryLedger: "legacy_outbox_active",
+        lineageAndCheckpointer: "protocol_only",
+      },
       counts,
+      abnormalBots,
     });
   }
 
@@ -1883,9 +3364,20 @@ export function createV3Runtime({
     const query = ctx.url.searchParams;
     const afterSeq = toInt(query.get("afterSeq") ?? query.get("after_seq"), 0);
     const updatedSinceMs = toInt(query.get("updatedSinceMs") ?? query.get("updated_since_ms"), 0);
+    const updatedAfterSeq = toInt(
+      query.get("updatedAfterSeq") ?? query.get("updated_after_seq"),
+      0,
+    );
     const limit = toInt(query.get("limit"), 100);
     const ifNoneMatch = ctx.req.headers["if-none-match"] ?? null;
-    const delta = await deltaStore.getDelta({ botKey, afterSeq, updatedSinceMs, limit, ifNoneMatch });
+    const delta = await deltaStore.getDelta({
+      botKey,
+      afterSeq,
+      updatedSinceMs,
+      updatedAfterSeq,
+      limit,
+      ifNoneMatch,
+    });
     if (delta?.notModified) {
       ctx.res.writeHead(304, { ETag: delta.etag });
       ctx.res.end();
@@ -1948,6 +3440,8 @@ export function createV3Runtime({
     makeRoute("POST", "/api/v3/rooms", handleCreateRoom),
     makeRoute("GET", "/api/v3/rooms", handleListRooms),
     makeRoute("GET", "/api/v3/rooms/:roomId", handleGetRoom),
+    makeRoute("PATCH", "/api/v3/rooms/:roomId", handleUpdateRoom),
+    makeRoute("DELETE", "/api/v3/rooms/:roomId", handleDeleteRoom),
     makeRoute("POST", "/api/v3/rooms/:roomId/members", handleAddRoomMember),
     makeRoute("DELETE", "/api/v3/rooms/:roomId/members/:memberId", handleRemoveRoomMember),
     makeRoute("POST", "/api/v3/rooms/:roomId/messages", handlePostRoomMessage),
@@ -1960,6 +3454,8 @@ export function createV3Runtime({
     // 6. Task graph / kanban / file reservations
     makeRoute("POST", "/api/v3/tasks", handleCreateTask),
     makeRoute("GET", "/api/v3/tasks/ready", handleReadyTasks),
+    makeRoute("PATCH", "/api/v3/tasks/:taskId", handleUpdateTask),
+    makeRoute("DELETE", "/api/v3/tasks/:taskId", handleDeleteTask),
     makeRoute("GET", "/api/v3/board/kanban", handleKanban),
     makeRoute("GET", "/api/v3/kanban", handleKanban),
     makeRoute("POST", "/api/v3/tasks/:taskId/dependencies", handleAddDependency),
@@ -1967,8 +3463,11 @@ export function createV3Runtime({
     makeRoute("POST", "/api/v3/tasks/:taskId/submit", handleSubmitTask),
     makeRoute("POST", "/api/v3/tasks/:taskId/review", handleReviewTask),
     makeRoute("POST", "/api/v3/tasks/:taskId/unfreeze", handleUnfreezeTask),
+    makeRoute("POST", "/api/v3/tasks/:taskId/transition", handleTransitionTask),
+    makeRoute("POST", "/api/v3/tasks/:taskId/heartbeat", handleHeartbeatTask),
     makeRoute("POST", "/api/v3/reservations", handleCreateReservation),
     makeRoute("GET", "/api/v3/reservations", handleListReservations),
+    makeRoute("DELETE", "/api/v3/file-reservations/:reservationId", handleReleaseReservation),
 
     // 7. Bi-temporal memory & dream proposals
     makeRoute("POST", "/api/v3/memory/remember", handleMemoryRemember),
@@ -1994,6 +3493,8 @@ export function createV3Runtime({
     // 9. Status & optional incremental sync hooks
     makeRoute("GET", "/api/v3/status", handleStatus),
     makeRoute("GET", "/api/v3/bots/:botKey/messages/delta", handleMessagesDelta),
+    makeRoute("DELETE", "/api/v3/bots/:botKey/messages", handleClearBotMessages),
+    makeRoute("DELETE", "/api/bots/:botKey/messages", handleClearBotMessages),
     makeRoute("GET", "/api/v3/metrics", handleMetrics),
   ];
 
@@ -2038,9 +3539,12 @@ export function createV3Runtime({
       }
     }
     const pathname = url.pathname || "/";
-    if (!wantsHandling(pathname)) return false;
-
     const method = String(req?.method || "GET").toUpperCase();
+    // `DELETE /api/bots/:botKey/messages` (legacy-shaped path without /v3) is
+    // owned by the v3 message-store clearer; the legacy server only serves GET there.
+    const legacyClearMessages =
+      method === "DELETE" && /^\/api\/bots\/[^/]+\/messages$/.test(pathname);
+    if (!wantsHandling(pathname) && !legacyClearMessages) return false;
 
     // --- Security headers / CORS preflight --------------------------------
     const originState = security.applySecurityHeaders(req, res, { allowCredentials: true });
@@ -2179,10 +3683,62 @@ export function createV3Runtime({
   }
 
   // ==========================================================================
-  // Shutdown
+  // Shutdown & background maintenance
   // ==========================================================================
 
+  /**
+   * Run one maintenance pass: watchdog sweep, due-routine ticks, expired lease
+   * reclaim and budget enforcement. Each item is isolated so one failure never
+   * skips the others. Async sweeps are fire-and-forget with rejection guards.
+   */
+  function runMaintenancePass() {
+    if (closed) return;
+    const warn = (label, err) => {
+      try {
+        effectiveLogger?.warn?.(`[v3 maintenance] ${label} failed`, err);
+      } catch {
+        // Logging must never break the maintenance loop.
+      }
+    };
+    const guardAsync = (label, fn) => {
+      try {
+        const out = fn();
+        if (out && typeof out.then === "function") {
+          out.then(
+            () => {},
+            (err) => {
+              warn(label, err);
+            },
+          );
+        }
+      } catch (err) {
+        warn(label, err);
+      }
+    };
+    guardAsync("watchdog.sweep", () => watchdog.sweep());
+    guardAsync("routines.tickDueRoutines", () => routines.tickDueRoutines());
+    guardAsync("taskGraph.reclaimExpiredLeases", () => taskGraph.reclaimExpiredLeases());
+    guardAsync("budget.runBudgetEnforcementSweep", () => budget.runBudgetEnforcementSweep());
+  }
+
+  if (backgroundLoopsEnabled) {
+    // Boot-time orphan reaping runs once immediately.
+    try {
+      watchdog.reapOrphanRunsOnBoot();
+    } catch {
+      // Boot reaping failures must never prevent the runtime from starting.
+    }
+    backgroundTimer = setInterval(runMaintenancePass, loopIntervalMs);
+    if (typeof backgroundTimer.unref === "function") backgroundTimer.unref();
+  }
+
   function close() {
+    if (closed) return;
+    closed = true;
+    if (backgroundTimer) {
+      clearInterval(backgroundTimer);
+      backgroundTimer = null;
+    }
     for (const client of [...sseClients]) {
       try {
         client.close();

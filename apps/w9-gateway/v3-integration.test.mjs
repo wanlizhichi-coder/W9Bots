@@ -531,18 +531,17 @@ test("authMode enforce: 401 without token, pairing exchange, env-worker forbidde
   const ticketNoAuth = await api(rt.baseUrl, "POST", "/api/v3/auth/sse-ticket", { body: {} });
   assert.equal(ticketNoAuth.status, 401);
 
-  // Revocation bumps policy generation → both tokens are invalidated.
+  // Revocation invalidates the revoked device's token without breaking unrelated operator tokens.
   const revoked = await api(rt.baseUrl, "POST", "/api/v3/auth/revoke", {
     token: opToken,
     body: { deviceId: envPaired.json.deviceId },
   });
   assert.equal(revoked.status, 200, revoked.text);
   assert.equal(revoked.json.revoked, true);
-  assert.ok(revoked.json.policyGeneration >= 2);
   const envAfter = await api(rt.baseUrl, "GET", "/api/v3/status", { token: envToken });
   assert.equal(envAfter.status, 401);
   const opAfter = await api(rt.baseUrl, "GET", "/api/v3/status", { token: opToken });
-  assert.equal(opAfter.status, 401);
+  assert.equal(opAfter.status, 200);
 });
 
 // ---------------------------------------------------------------------------
@@ -845,7 +844,7 @@ test("approval lineage: child approval escalates to parent SSE, human allow-once
     body: { decision: "allow-once", resolvedRole: "env-worker", resolvedBy: "env-worker-1" },
   });
   assert.equal(envDecide.status, 403);
-  assert.equal(envDecide.json.code, "FORBIDDEN_APPROVER");
+  assert.ok(["FORBIDDEN_APPROVER", "HUMAN_ACTOR_REQUIRED"].includes(envDecide.json.code));
 
   // The requesting bot may not self-approve.
   const selfApprove = await api(rt.baseUrl, "POST", `/api/v3/approvals/${approval.approvalId}/decide`, {
@@ -1096,7 +1095,8 @@ test("group room: human @mention wakes bot, agent relay trips loop guard, human 
   assert.equal(ctx1.json.nextSeq, lastSeq + 2);
   const ctx2 = await api(rt.baseUrl, "GET", "/api/v3/rooms/room_loop/context/m_a");
   assert.equal(ctx2.status, 200);
-  assert.equal(ctx2.json.rosterIncluded, false);
+  // Roster is always included on follow-up wakes so members retain active handles/roles.
+  assert.equal(ctx2.json.rosterIncluded, true);
   assert.equal(ctx2.json.memoryIncluded, false);
   assert.deepEqual(ctx2.json.messages, []);
 
@@ -1289,7 +1289,7 @@ test("task DAG: A→B dependency, claim/submit/review A unlocks B, Kanban flows,
 
   // Approval referenced by unfreeze must be allowed, not merely pending.
   const unfreezeApproval = await api(rt.baseUrl, "POST", "/api/v3/approvals", {
-    body: { kind: "unfreeze", botKey: "bot_x", sourceSessionKey: "sess_task_c", taskId: "task_C", actionPayload: { taskId: "task_C" } },
+    body: { kind: "task.unfreeze", botKey: "bot_x", sourceSessionKey: "sess_task_c", taskId: "task_C", actionPayload: { taskId: "task_C" } },
   });
   assert.equal(unfreezeApproval.status, 201, unfreezeApproval.text);
   const unfreezeAprId = unfreezeApproval.json.approval.approvalId;

@@ -5,27 +5,27 @@
  */
 
 .activity-heatmap {
-  /* Light theme (default) */
-  --ah-card-bg: #ffffff;
-  --ah-card-border: rgb(15 23 42 / 10%);
-  --ah-card-shadow: 0 1px 2px rgb(15 23 42 / 4%);
+  /* Light theme (default): quiet recessed surface seamlessly integrated into sidebar */
+  --ah-card-bg: rgb(15 23 42 / 2.8%);
+  --ah-card-border: rgb(15 23 42 / 6.5%);
+  --ah-card-shadow: none;
   --ah-title: var(--sidebar-foreground, #18181b);
   --ah-meta: var(--sidebar-muted-foreground, #71717a);
-  --ah-header-hover: rgb(15 23 42 / 6%);
-  --ah-cell-0: #ebedf0;
+  --ah-header-hover: rgb(15 23 42 / 5%);
+  --ah-cell-0: rgb(15 23 42 / 5.5%);
   --ah-cell-1: #9be9a8;
   --ah-cell-2: #40c463;
   --ah-cell-3: #30a14e;
   --ah-cell-4: #216e39;
   --ah-ring: #1a7f37;
-  --ah-hover-ring: rgb(15 23 42 / 38%);
-  --ah-dot: rgb(15 23 42 / 22%);
-  --ah-dot-hover: rgb(15 23 42 / 48%);
+  --ah-hover-ring: rgb(15 23 42 / 34%);
+  --ah-dot: rgb(15 23 42 / 18%);
+  --ah-dot-hover: rgb(15 23 42 / 44%);
   --ah-dot-active: var(--ah-ring);
   --ah-usage-stroke: #1a7f37;
-  --ah-usage-guide: rgb(15 23 42 / 8%);
+  --ah-usage-guide: rgb(15 23 42 / 7%);
   --ah-control-bg: rgb(15 23 42 / 5%);
-  --ah-control-border: rgb(15 23 42 / 12%);
+  --ah-control-border: rgb(15 23 42 / 11%);
   --ah-control-active-bg: rgb(15 23 42 / 10%);
   --ah-error: #dc2626;
   --ah-tooltip-bg: #18181b;
@@ -35,26 +35,26 @@
 
   flex-shrink: 0;
   min-width: 0;
-  padding: 0 var(--sidebar-content-inset, 0.5rem) 0.25rem;
+  padding: 0.25rem var(--sidebar-content-inset, 0.5rem) 0.125rem;
 }
 
 .dark .activity-heatmap {
-  --ah-card-bg: #0b0c0e;
-  --ah-card-border: rgb(255 255 255 / 9%);
+  --ah-card-bg: rgb(255 255 255 / 3.5%);
+  --ah-card-border: rgb(255 255 255 / 7.5%);
   --ah-card-shadow: none;
   --ah-title: var(--sidebar-foreground, #f1f3f7);
   --ah-meta: var(--sidebar-muted-foreground, #a3a3a3);
   --ah-header-hover: rgb(255 255 255 / 6%);
-  /* Levels measured from the reference: empty cell, then dark → bright green. */
-  --ah-cell-0: #15171c;
+  /* Levels measured from the reference: soft empty cell, then dark → bright green. */
+  --ah-cell-0: rgb(255 255 255 / 6%);
   --ah-cell-1: #093d28;
   --ah-cell-2: #005f31;
   --ah-cell-3: #1d9440;
   --ah-cell-4: #2ebf52;
   --ah-ring: #35d45c;
-  --ah-hover-ring: rgb(255 255 255 / 45%);
-  --ah-dot: rgb(255 255 255 / 24%);
-  --ah-dot-hover: rgb(255 255 255 / 54%);
+  --ah-hover-ring: rgb(255 255 255 / 42%);
+  --ah-dot: rgb(255 255 255 / 22%);
+  --ah-dot-hover: rgb(255 255 255 / 52%);
   --ah-dot-active: var(--ah-ring);
   --ah-usage-stroke: #35d45c;
   --ah-usage-guide: rgb(255 255 255 / 8%);
@@ -73,41 +73,45 @@
   container-type: inline-size;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
-  padding: 10px 12px 9px;
+  padding: 6px 8px 7px;
   border: 1px solid var(--ah-card-border);
-  border-radius: 12px;
+  border-radius: 10px;
   background: var(--ah-card-bg);
   box-shadow: var(--ah-card-shadow);
   color: var(--ah-title);
 }
 
-.ah-card--carousel {
-  padding-right: 8px;
+.activity-heatmap[data-collapsed="true"] .ah-card {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.ah-header-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
 }
 
 .ah-header {
   display: flex;
+  flex: 1 1 auto;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
-  width: 100%;
+  gap: 6px;
   min-width: 0;
   margin: 0;
-  padding: 2px 2px;
+  padding: 1px 2px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 5px;
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
   cursor: pointer;
   transition: background-color 120ms ease;
-}
-
-.ah-card--carousel .ah-header {
-  padding-right: 4px;
 }
 
 .ah-header:hover {
@@ -121,18 +125,31 @@
 
 .ah-title {
   flex: none;
-  font-size: 0.8125rem;
-  font-weight: 500;
+  font-size: 0.72rem;
+  font-weight: 600;
   line-height: 1.25;
-  letter-spacing: -0.005em;
+  letter-spacing: -0.01em;
   white-space: nowrap;
 }
 
 .ah-header-meta {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
+}
+
+.ah-header-action {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  opacity: 0.42;
+  transition: opacity 140ms ease;
+}
+
+.ah-card:hover .ah-header-action,
+.ah-header-action:focus-within {
+  opacity: 0.92;
 }
 
 /* Quiet backfill indicator: always reserves its slot so loading never shifts the label. */
@@ -165,7 +182,7 @@
   min-width: 0;
   overflow: hidden;
   color: var(--ah-meta);
-  font-size: 0.75rem;
+  font-size: 0.66rem;
   font-weight: 400;
   font-variant-numeric: tabular-nums;
   line-height: 1.25;
@@ -173,11 +190,10 @@
   text-overflow: ellipsis;
 }
 
-/* Vertical carousel stage: main slide viewport + right indicator dot rail. */
+/* Carousel stage: full-width slide viewport (dots live cleanly in header bar). */
 .ah-stage {
   display: flex;
   align-items: stretch;
-  gap: 6px;
   min-width: 0;
 }
 
@@ -186,7 +202,7 @@
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
-  border-radius: 6px;
+  border-radius: 5px;
   touch-action: pan-x;
   outline: none;
 }
@@ -200,14 +216,14 @@
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: minmax(92px, auto);
+  grid-template-rows: minmax(76px, auto);
   width: 100%;
   min-width: 0;
 }
 
 .ah-carousel-sizer {
   grid-area: 1 / 1;
-  padding: 2px 2px 1px;
+  padding: 2px;
   visibility: hidden;
   pointer-events: none;
   user-select: none;
@@ -233,11 +249,11 @@
   min-width: 0;
   min-height: 0;
   box-sizing: border-box;
-  padding: 2px 2px 1px;
+  padding: 2px;
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
+  justify-content: center;
   opacity: 0;
   transition: opacity 220ms ease;
 }
@@ -254,24 +270,22 @@
   pointer-events: none;
 }
 
-/* Right-side vertical pagination dots ("项目点"). */
+/* Compact inline horizontal pagination dots inside the header bar. */
 .ah-dots {
   flex: none;
-  align-self: center;
-  display: flex;
-  flex-direction: column;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 3px;
-  padding: 2px 0;
+  gap: 2px;
+  padding-left: 2px;
 }
 
 .ah-dot-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 14px;
-  height: 14px;
+  width: 10px;
+  height: 16px;
   margin: 0;
   padding: 0;
   border: 0;
@@ -279,21 +293,21 @@
   background: transparent;
   cursor: pointer;
   outline: none;
-  transition: height 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .ah-dot-btn[data-active="true"] {
-  height: 20px;
+  width: 15px;
 }
 
 .ah-dot {
   display: block;
-  width: 5px;
-  height: 5px;
+  width: 4px;
+  height: 4px;
   border-radius: 999px;
   background: var(--ah-dot);
   transition:
-    height 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 220ms cubic-bezier(0.22, 1, 0.36, 1),
     background-color 160ms ease,
     transform 160ms ease;
 }
@@ -304,7 +318,7 @@
 }
 
 .ah-dot-btn[data-active="true"] .ah-dot {
-  height: 14px;
+  width: 11px;
   background: var(--ah-dot-active);
   transform: none;
 }
@@ -317,8 +331,8 @@
 .ah-body {
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  gap: 8px;
+  justify-content: center;
+  gap: 6px;
   width: 100%;
   height: 100%;
   /* Cap the grid at ~13px cells on very wide sidebars; no effect at normal widths. */
@@ -332,15 +346,12 @@
   grid-auto-flow: column;
   grid-template-rows: repeat(7, auto);
   grid-auto-columns: minmax(0, 1fr);
-  gap: 3px;
+  gap: 2.5px;
   width: 100%;
   min-width: 0;
 }
 
 @container (max-width: 228px) {
-  .ah-stage {
-    gap: 4px;
-  }
   .ah-grid {
     gap: 2px;
   }
@@ -351,7 +362,7 @@
   width: 100%;
   min-width: 0;
   aspect-ratio: 1 / 1;
-  border-radius: 22%;
+  border-radius: 24%;
   background: var(--ah-cell-0);
   transition:
     box-shadow 120ms ease,
@@ -381,17 +392,17 @@
 
 .ah-cell:not(.ah-cell--future):hover {
   box-shadow: 0 0 0 1px var(--ah-hover-ring);
-  filter: brightness(1.14);
+  filter: brightness(1.12);
 }
 
-/* Today: a crisp green hairline ring, drawn just outside the cell like the reference. */
+/* Today: crisp subtle green hairline ring drawn just outside the cell. */
 .ah-cell[data-today="true"] {
-  box-shadow: 0 0 0 1.5px var(--ah-ring);
+  box-shadow: 0 0 0 1.25px var(--ah-ring);
 }
 
 .ah-cell[data-today="true"]:hover {
-  box-shadow: 0 0 0 1.5px var(--ah-ring);
-  filter: brightness(1.14);
+  box-shadow: 0 0 0 1.25px var(--ah-ring);
+  filter: brightness(1.12);
 }
 
 .ah-cell:focus-visible {
@@ -462,23 +473,19 @@
   background: var(--ah-cell-4);
 }
 
-/* GitHub inline username chip & compact setup state. */
+/* GitHub inline account switch icon button in header & compact setup state. */
 .ah-gh-handle {
-  display: block;
-  max-width: 100%;
-  height: 15px;
-  overflow: hidden;
-  padding: 0 3px;
-  margin: 0 0 0 -3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin: 0;
   border: 0;
   border-radius: 4px;
   background: transparent;
   color: var(--ah-meta);
-  font-size: 0.6875rem;
-  line-height: 15px;
-  text-align: left;
-  white-space: nowrap;
-  text-overflow: ellipsis;
   cursor: pointer;
   transition:
     background-color 120ms ease,
@@ -599,7 +606,7 @@
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
   width: 100%;
   height: 100%;
   min-width: 0;
@@ -608,9 +615,9 @@
 .ah-usage-plot {
   position: relative;
   flex: 1 1 auto;
-  min-height: 60px;
+  min-height: 46px;
   width: 100%;
-  border-radius: 6px;
+  border-radius: 5px;
   outline: none;
   cursor: crosshair;
 }

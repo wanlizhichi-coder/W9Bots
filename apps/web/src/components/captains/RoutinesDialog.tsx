@@ -14,9 +14,13 @@ import {
 } from "../ui/dialog";
 import type { Captain } from "./captains.logic";
 import { PixelAvatar } from "./PixelAvatar";
-import { isRoutineValid, RoutineFields, useScheduleLabel } from "./RoutineFields";
 import {
-  DEFAULT_ROUTINE,
+  isRoutineValid,
+  LOCALIZED_DEFAULT_ROUTINE,
+  RoutineFields,
+  useScheduleLabel,
+} from "./RoutineFields";
+import {
   isLive,
   type Routine,
   type RoutineDraft,
@@ -33,7 +37,7 @@ export function RoutineTiming({ routine }: { routine: Routine }) {
     <>
       {labelOf(task.schedule, timeZone, task.nextRunAt)}
       {!isLive(task) ? (
-        ` · ${task.blockedByPolicy ?? "paused"}`
+        ` · ${task.blockedByPolicy ?? "已暂停"}`
       ) : task.nextRunAt === null ? null : (
         <>
           {" · "}
@@ -49,7 +53,7 @@ export function RoutinesDialog(props: { readonly captain: Captain; readonly onCl
   const { thread, look } = props.captain;
   const routines = routinesOf(useRoutines([thread.environmentId]), thread);
   const { addRoutine, runRoutine, toggleRoutine, deleteRoutine } = useCaptainActions();
-  const [draft, setDraft] = useState<RoutineDraft>(DEFAULT_ROUTINE);
+  const [draft, setDraft] = useState<RoutineDraft>(LOCALIZED_DEFAULT_ROUTINE);
   const [busy, setBusy] = useState(false);
   const act = async (work: Promise<boolean>) => {
     setBusy(true);
@@ -62,6 +66,7 @@ export function RoutinesDialog(props: { readonly captain: Captain; readonly onCl
       type="button"
       variant="ghost"
       size="icon-sm"
+      title={label}
       aria-label={label}
       disabled={busy}
       onClick={go}
@@ -78,7 +83,7 @@ export function RoutinesDialog(props: { readonly captain: Captain; readonly onCl
             {thread.title}
           </DialogTitle>
           <DialogDescription>
-            Routines run in this captain's thread, so it remembers what it did last time.
+            定时任务会在这个 Bot 的会话中运行，因此它能记住上次做过什么。
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
@@ -96,12 +101,12 @@ export function RoutinesDialog(props: { readonly captain: Captain; readonly onCl
                     </p>
                   </div>
                   {control(
-                    "Run now",
+                    "立即运行",
                     <SkipForwardIcon className="size-3.5" />,
                     () => void act(runRoutine(routine)),
                   )}
                   {control(
-                    task.enabled ? "Pause" : "Resume",
+                    task.enabled ? "暂停" : "继续",
                     task.enabled ? (
                       <PauseIcon className="size-3.5" />
                     ) : (
@@ -110,7 +115,7 @@ export function RoutinesDialog(props: { readonly captain: Captain; readonly onCl
                     () => void act(toggleRoutine(routine)),
                   )}
                   {control(
-                    "Delete routine",
+                    "删除定时任务",
                     <Trash2Icon className="size-3.5" />,
                     () => void act(deleteRoutine(routine)),
                   )}
@@ -118,7 +123,7 @@ export function RoutinesDialog(props: { readonly captain: Captain; readonly onCl
               );
             })}
             {routines.length === 0 ? (
-              <li className="py-2 text-muted-foreground text-sm">Nothing scheduled yet.</li>
+              <li className="py-2 text-muted-foreground text-sm">暂无定时任务。</li>
             ) : null}
           </ul>
           <form
@@ -130,25 +135,25 @@ export function RoutinesDialog(props: { readonly captain: Captain; readonly onCl
               void act(addRoutine(thread, { ...draft, prompt: draft.prompt.trim() }));
             }}
           >
-            <p className="font-medium text-sm">New routine</p>
+            <p className="font-medium text-sm">新建定时任务</p>
             <RoutineFields
               id="routine-cadence"
               none={false}
               value={draft}
-              fallback={DEFAULT_ROUTINE}
+              fallback={LOCALIZED_DEFAULT_ROUTINE}
               onChange={(next) => next && setDraft(next)}
             />
             <p className="text-muted-foreground text-xs">
-              You can also just tell {thread.title} when to run, in its chat.
+              也可以直接在对话中告诉 {thread.title} 何时运行。
             </p>
           </form>
         </DialogPanel>
         <DialogFooter>
           <Button type="button" variant="outline" onClick={props.onClose}>
-            Done
+            完成
           </Button>
           <Button type="submit" form="new-routine" disabled={busy || !isRoutineValid(draft)}>
-            Add routine
+            添加定时任务
           </Button>
         </DialogFooter>
       </DialogPopup>

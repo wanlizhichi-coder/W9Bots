@@ -95,12 +95,15 @@ export interface V3TaskItem {
   decisionStatus: string;
   stallCount: number;
   assignee: string | null;
+  assigneeBotId?: string | null;
   priority: number;
   rowVersion: number;
   submissionId: string | null;
   prChecks: Array<{ prId: string; state: string; ci: string; review: string }>;
   createdAtMs: number;
   updatedAtMs: number;
+  pendingApprovalId?: string | null;
+  allowedApprovalId?: string | null;
 }
 
 export interface V3KanbanBoard {
@@ -177,6 +180,7 @@ export interface V3ResumableSseOptions {
   baseUrl?: string;
   initialBackoffMs?: number;
   maxBackoffMs?: number;
+  readIdleTimeoutMs?: number;
 }
 
 export interface V3SwrCacheEntry<T> {
@@ -217,7 +221,8 @@ export interface V3PostRoomMessageResult {
   message: V3GroupMessage;
   seq: number;
   messageId: string;
-  wakeTargets: string[];
+  wakeTargets?: ReadonlyArray<string>;
+  wakeupsQueued?: ReadonlyArray<unknown>;
   relayPaused: boolean;
 }
 
@@ -605,11 +610,30 @@ async function v3Request(
   }
 }
 
-async function v3Json<T>(
-  path: string,
-  init: RequestInit = {},
-  opts?: V3RequestOptions,
-): Promise<T> {
+async function throwV3ResponseError(response: Response): Promise<never> {
+  let message = `Gateway HTTP ${response.status}`;
+  let code = `HTTP_${response.status}`;
+  let details: unknown = undefined;
+  try {
+    const text = await response.text();
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        if (typeof parsed.error === "string") message = parsed.error;
+        else if (typeof parsed.message === "string") message = parsed.message;
+        if (typeof parsed.code === "string") code = parsed.code;
+        details = parsed;
+      } catch {
+        message = text;
+      }
+    }
+  } catch {
+    // ignore body read error
+  }
+  throw new V3GatewayError(message, response.status, code, details);
+}
+
+function buildJsonRequestInit(init: RequestInit): RequestInit {
   const headers: Record<string, string> = {
     Accept: "application/json",
     ...(init.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)
@@ -619,32 +643,44 @@ async function v3Json<T>(
   if (init.body !== undefined && !headers["Content-Type"] && !headers["content-type"]) {
     headers["Content-Type"] = "application/json";
   }
+  return { ...init, headers };
+}
 
-  const response = await v3Request(path, { ...init, headers }, opts);
+async function v3Json<T>(
+  path: string,
+  init: RequestInit = {},
+  opts?: V3RequestOptions,
+): Promise<T> {
+  const response = await v3Request(path, buildJsonRequestInit(init), opts);
   if (!response.ok) {
-    let message = `Gateway HTTP ${response.status}`;
-    let code = `HTTP_${response.status}`;
-    let details: unknown = undefined;
-    try {
-      const text = await response.text();
-      if (text) {
-        try {
-          const parsed = JSON.parse(text) as Record<string, unknown>;
-          if (typeof parsed.error === "string") message = parsed.error;
-          else if (typeof parsed.message === "string") message = parsed.message;
-          if (typeof parsed.code === "string") code = parsed.code;
-          details = parsed;
-        } catch {
-          message = text;
-        }
-      }
-    } catch {
-      // ignore body read error
-    }
-    throw new V3GatewayError(message, response.status, code, details);
+    await throwV3ResponseError(response);
   }
 
   return (await response.json()) as T;
+}
+
+/** Like `v3Json`, but tolerates `204 No Content` / empty bodies (used by DELETE / PATCH). */
+async function v3JsonMaybeEmpty<T>(
+  path: string,
+  init: RequestInit = {},
+  opts?: V3RequestOptions,
+): Promise<T | null> {
+  const response = await v3Request(path, buildJsonRequestInit(init), opts);
+  if (!response.ok) {
+    await throwV3ResponseError(response);
+  }
+  let text = "";
+  try {
+    text = await response.text();
+  } catch {
+    return null;
+  }
+  if (!text.trim()) return null;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
 }
 
 // ============================================================================
@@ -991,19 +1027,47 @@ export async function fetchIncrementalBotMessages(
 // Resumable Fetch-Based SSE Client (Bearer Auth + Last-Event-ID + Resync)
 // ============================================================================
 
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted || ms <= 0) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const onAbort = () => {
+const V3_SSE_READ_IDLE_TIMEOUT_MS = 65_000;
+const V3_SSE_VISIBILITY_STALE_MS = 30_000;
+
+async function readV3ChunkWithIdleTimeout<T>(
+  reader: ReadableStreamDefaultReader<T>,
+  timeoutMs: number,
+  onTimeout: () => void,
+): Promise<ReadableStreamReadResult<T>> {
+  let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  let timedOut = false;
+  try {
+    return await new Promise<ReadableStreamReadResult<T>>((resolve, reject) => {
+      timer = globalThis.setTimeout(() => {
+        timedOut = true;
+        try {
+          onTimeout();
+        } catch {
+          // ignore abort callback error
+        }
+        reject(
+          new V3GatewayError(
+            `SSE read idle timeout after ${timeoutMs}ms`,
+            0,
+            "SSE_READ_IDLE_TIMEOUT",
+          ),
+        );
+      }, timeoutMs);
+      reader.read().then(
+        (result) => {
+          if (!timedOut) resolve(result);
+        },
+        (err) => {
+          if (!timedOut) reject(err);
+        },
+      );
+    });
+  } finally {
+    if (timer !== null) {
       globalThis.clearTimeout(timer);
-      resolve();
-    };
-    const timer = globalThis.setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
+    }
+  }
 }
 
 export function subscribeResumableSse(
@@ -1018,16 +1082,6 @@ export function subscribeResumableSse(
     return () => {};
   }
 
-  const onExternalAbort = () => internalCtrl.abort();
-  externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
-
-  const unsubscribe = () => {
-    if (!internalCtrl.signal.aborted) {
-      internalCtrl.abort();
-    }
-    externalSignal?.removeEventListener("abort", onExternalAbort);
-  };
-
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
   const initialBackoffMs =
     typeof opts.initialBackoffMs === "number" && opts.initialBackoffMs >= 0
@@ -1037,196 +1091,335 @@ export function subscribeResumableSse(
     typeof opts.maxBackoffMs === "number" && opts.maxBackoffMs >= initialBackoffMs
       ? opts.maxBackoffMs
       : 10_000;
+  const readIdleTimeoutMs =
+    typeof opts.readIdleTimeoutMs === "number" &&
+    Number.isFinite(opts.readIdleTimeoutMs) &&
+    opts.readIdleTimeoutMs > 0
+      ? opts.readIdleTimeoutMs
+      : V3_SSE_READ_IDLE_TIMEOUT_MS;
+
+  let activeAttemptCtrl: AbortController | null = null;
+  let wakeSleep: (() => void) | null = null;
+  let backoffMs = initialBackoffMs;
+  let immediateReconnect = false;
+  let lastByteAtMs = Date.now();
+  let wasHidden =
+    typeof document !== "undefined" && document.visibilityState === "hidden";
+
+  const triggerWakeReconnect = () => {
+    if (internalCtrl.signal.aborted) return;
+    backoffMs = initialBackoffMs;
+    immediateReconnect = true;
+    if (activeAttemptCtrl && !activeAttemptCtrl.signal.aborted) {
+      activeAttemptCtrl.abort();
+    }
+    if (wakeSleep) {
+      const wake = wakeSleep;
+      wakeSleep = null;
+      wake();
+    }
+  };
+
+  const onOnline = () => {
+    triggerWakeReconnect();
+  };
+
+  const onVisibilityChange = () => {
+    if (typeof document === "undefined") return;
+    if (document.visibilityState === "hidden") {
+      wasHidden = true;
+      return;
+    }
+    if (document.visibilityState === "visible") {
+      const resumedFromHidden = wasHidden;
+      wasHidden = false;
+      if (resumedFromHidden && Date.now() - lastByteAtMs > V3_SSE_VISIBILITY_STALE_MS) {
+        triggerWakeReconnect();
+      }
+    }
+  };
+
+  let listenersCleanedUp = false;
+  const cleanupEnvListeners = () => {
+    if (listenersCleanedUp) return;
+    listenersCleanedUp = true;
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("online", onOnline);
+    }
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+  };
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("online", onOnline);
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+
+  const onExternalAbort = () => internalCtrl.abort();
+  externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
+  internalCtrl.signal.addEventListener(
+    "abort",
+    () => {
+      cleanupEnvListeners();
+      if (activeAttemptCtrl && !activeAttemptCtrl.signal.aborted) {
+        activeAttemptCtrl.abort();
+      }
+      if (wakeSleep) {
+        const wake = wakeSleep;
+        wakeSleep = null;
+        wake();
+      }
+    },
+    { once: true },
+  );
+
+  const unsubscribe = () => {
+    cleanupEnvListeners();
+    if (!internalCtrl.signal.aborted) {
+      internalCtrl.abort();
+    }
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  };
 
   void (async () => {
     let lastEventId: string | undefined = opts.initialLastEventId || undefined;
-    let backoffMs = initialBackoffMs;
     let serverRetryMs: number | null = null;
 
-    while (!internalCtrl.signal.aborted) {
-      let receivedFrame = false;
-
-      try {
-        if (typeof fetchImpl !== "function") {
-          throw new V3GatewayError("Fetch implementation is unavailable", 0, "FETCH_UNAVAILABLE");
+    try {
+      while (!internalCtrl.signal.aborted) {
+        let receivedFrame = false;
+        immediateReconnect = false;
+        const attemptCtrl = new AbortController();
+        activeAttemptCtrl = attemptCtrl;
+        const onLoopAbort = () => {
+          if (!attemptCtrl.signal.aborted) attemptCtrl.abort();
+        };
+        if (internalCtrl.signal.aborted) {
+          attemptCtrl.abort();
+        } else {
+          internalCtrl.signal.addEventListener("abort", onLoopAbort, { once: true });
         }
 
-        const isAbsolute = path.startsWith("http://") || path.startsWith("https://");
-        const baseUrl = isAbsolute
-          ? ""
-          : await resolveV3GatewayBaseUrl({
-              fetchImpl,
-              ...(opts.baseUrl === undefined ? {} : { baseUrl: opts.baseUrl }),
-            });
-        const fullUrl = isAbsolute ? path : `${baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
-
-        const headers = buildAuthHeaders({
-          Accept: "text/event-stream",
-          "Cache-Control": "no-cache",
-        });
-        if (lastEventId) {
-          headers["Last-Event-ID"] = lastEventId;
-        }
-
-        const response = await fetchImpl(fullUrl, {
-          method: "GET",
-          headers,
-          signal: internalCtrl.signal,
-        });
-
-        if (!response.ok || !response.body) {
-          throw new V3GatewayError(
-            `SSE HTTP ${response.status}`,
-            response.status,
-            `SSE_HTTP_${response.status}`,
-          );
-        }
-
-        backoffMs = initialBackoffMs;
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-
-        let buffer = "";
-        let currentEvent = "message";
-        let currentId: string | undefined = undefined;
-        let dataLines: string[] = [];
-
-        const dispatchFrame = () => {
-          const eventName = currentEvent || "message";
-          const frameId = currentId;
-          const hasData = dataLines.length > 0;
-          const rawData = dataLines.join("\n");
-
-          currentEvent = "message";
-          currentId = undefined;
-          dataLines = [];
-
-          if (!hasData && eventName === "message") {
-            return;
+        try {
+          if (typeof fetchImpl !== "function") {
+            throw new V3GatewayError("Fetch implementation is unavailable", 0, "FETCH_UNAVAILABLE");
           }
 
-          receivedFrame = true;
-          if (frameId !== undefined && frameId !== "" && eventName !== "resync") {
-            lastEventId = frameId;
+          const isAbsolute = path.startsWith("http://") || path.startsWith("https://");
+          const baseUrl = isAbsolute
+            ? ""
+            : await resolveV3GatewayBaseUrl({
+                fetchImpl,
+                ...(opts.baseUrl === undefined ? {} : { baseUrl: opts.baseUrl }),
+              });
+          const fullUrl = isAbsolute ? path : `${baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
+
+          const headers = buildAuthHeaders({
+            Accept: "text/event-stream",
+            "Cache-Control": "no-cache",
+          });
+          if (lastEventId) {
+            headers["Last-Event-ID"] = lastEventId;
           }
 
-          let parsedData: unknown = rawData;
-          if (rawData.length > 0) {
-            try {
-              parsedData = JSON.parse(rawData);
-            } catch {
-              parsedData = rawData;
+          const response = await fetchImpl(fullUrl, {
+            method: "GET",
+            headers,
+            signal: attemptCtrl.signal,
+          });
+
+          if (!response.ok || !response.body) {
+            throw new V3GatewayError(
+              `SSE HTTP ${response.status}`,
+              response.status,
+              `SSE_HTTP_${response.status}`,
+            );
+          }
+
+          backoffMs = initialBackoffMs;
+          lastByteAtMs = Date.now();
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+
+          let buffer = "";
+          let currentEvent = "message";
+          let currentId: string | undefined = undefined;
+          let dataLines: string[] = [];
+
+          const dispatchFrame = () => {
+            const eventName = currentEvent || "message";
+            const frameId = currentId;
+            const hasData = dataLines.length > 0;
+            const rawData = dataLines.join("\n");
+
+            currentEvent = "message";
+            currentId = undefined;
+            dataLines = [];
+
+            if (!hasData && eventName === "message") {
+              return;
             }
-          }
 
-          if (eventName === "resync") {
+            receivedFrame = true;
+            if (frameId !== undefined && frameId !== "" && eventName !== "resync") {
+              lastEventId = frameId;
+            }
+
+            let parsedData: unknown = rawData;
+            if (rawData.length > 0) {
+              try {
+                parsedData = JSON.parse(rawData);
+              } catch {
+                parsedData = rawData;
+              }
+            }
+
+            if (eventName === "resync") {
+              try {
+                opts.onResync?.(parsedData);
+              } catch {
+                // isolate callback failure
+              }
+              return;
+            }
+
             try {
-              opts.onResync?.(parsedData);
+              opts.onEvent({
+                ...(frameId !== undefined && frameId !== "" ? { id: frameId } : {}),
+                event: eventName,
+                data: parsedData,
+              });
             } catch {
               // isolate callback failure
             }
-            return;
-          }
+          };
+
+          const processLine = (rawLine: string) => {
+            const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+            if (line === "") {
+              dispatchFrame();
+              return;
+            }
+            if (line.startsWith(":")) {
+              return;
+            }
+            const colonIdx = line.indexOf(":");
+            const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+            let value = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
+            if (value.startsWith(" ")) {
+              value = value.slice(1);
+            }
+
+            if (field === "event") {
+              currentEvent = value || "message";
+            } else if (field === "data") {
+              dataLines.push(value);
+            } else if (field === "id") {
+              if (!value.includes("\0")) {
+                currentId = value;
+              }
+            } else if (field === "retry") {
+              const parsed = Number.parseInt(value, 10);
+              if (Number.isFinite(parsed) && parsed >= 0) {
+                serverRetryMs = parsed;
+              }
+            }
+          };
 
           try {
-            opts.onEvent({
-              ...(frameId !== undefined && frameId !== "" ? { id: frameId } : {}),
-              event: eventName,
-              data: parsedData,
-            });
-          } catch {
-            // isolate callback failure
-          }
-        };
-
-        const processLine = (rawLine: string) => {
-          const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-          if (line === "") {
-            dispatchFrame();
-            return;
-          }
-          if (line.startsWith(":")) {
-            return;
-          }
-          const colonIdx = line.indexOf(":");
-          const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
-          let value = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
-          if (value.startsWith(" ")) {
-            value = value.slice(1);
-          }
-
-          if (field === "event") {
-            currentEvent = value || "message";
-          } else if (field === "data") {
-            dataLines.push(value);
-          } else if (field === "id") {
-            if (!value.includes("\0")) {
-              currentId = value;
-            }
-          } else if (field === "retry") {
-            const parsed = Number.parseInt(value, 10);
-            if (Number.isFinite(parsed) && parsed >= 0) {
-              serverRetryMs = parsed;
-            }
-          }
-        };
-
-        try {
-          while (!internalCtrl.signal.aborted) {
-            const { value, done } = await reader.read();
-            if (done) {
-              const tail = decoder.decode();
-              if (tail) buffer += tail;
-              if (buffer.length > 0) {
-                for (const line of buffer.split(/\r\n|\n|\r/)) {
-                  processLine(line);
+            while (!internalCtrl.signal.aborted && !attemptCtrl.signal.aborted) {
+              const { value, done } = await readV3ChunkWithIdleTimeout(
+                reader,
+                readIdleTimeoutMs,
+                () => {
+                  if (!attemptCtrl.signal.aborted) attemptCtrl.abort();
+                  void reader.cancel().catch(() => {});
+                },
+              );
+              if (done) {
+                const tail = decoder.decode();
+                if (tail) buffer += tail;
+                if (buffer.length > 0) {
+                  for (const line of buffer.split(/\r\n|\n|\r/)) {
+                    processLine(line);
+                  }
+                  buffer = "";
                 }
-                buffer = "";
+                if (dataLines.length > 0) {
+                  dispatchFrame();
+                }
+                break;
               }
-              if (dataLines.length > 0) {
-                dispatchFrame();
-              }
-              break;
-            }
 
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split(/\r\n|\n|\r/);
-            buffer = lines.pop() ?? "";
-            for (const line of lines) {
-              processLine(line);
-              if (internalCtrl.signal.aborted) break;
+              lastByteAtMs = Date.now();
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split(/\r\n|\n|\r/);
+              buffer = lines.pop() ?? "";
+              for (const line of lines) {
+                processLine(line);
+                if (internalCtrl.signal.aborted || attemptCtrl.signal.aborted) break;
+              }
+            }
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch {
+              // ignore
+            }
+          }
+        } catch (err) {
+          if (internalCtrl.signal.aborted) break;
+          if (!immediateReconnect) {
+            try {
+              opts.onError?.(err);
+            } catch {
+              // isolate error callback
             }
           }
         } finally {
-          try {
-            reader.releaseLock();
-          } catch {
-            // ignore
+          internalCtrl.signal.removeEventListener("abort", onLoopAbort);
+          if (activeAttemptCtrl === attemptCtrl) {
+            activeAttemptCtrl = null;
           }
         }
-      } catch (err) {
+
         if (internalCtrl.signal.aborted) break;
-        try {
-          opts.onError?.(err);
-        } catch {
-          // isolate error callback
+        if (immediateReconnect) continue;
+
+        const delay = serverRetryMs !== null ? serverRetryMs : backoffMs;
+        if (delay > 0) {
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              globalThis.clearTimeout(timer);
+              internalCtrl.signal.removeEventListener("abort", finish);
+              if (wakeSleep === finish) wakeSleep = null;
+              resolve();
+            };
+            const timer = globalThis.setTimeout(finish, delay);
+            wakeSleep = finish;
+            internalCtrl.signal.addEventListener("abort", finish, { once: true });
+          });
+        }
+        if (internalCtrl.signal.aborted) break;
+        if (immediateReconnect) continue;
+
+        if (receivedFrame) {
+          backoffMs = initialBackoffMs;
+        } else {
+          backoffMs = Math.min(maxBackoffMs, Math.max(initialBackoffMs, Math.round(backoffMs * 2)));
         }
       }
-
-      if (internalCtrl.signal.aborted) break;
-
-      const delay = serverRetryMs !== null ? serverRetryMs : backoffMs;
-      await sleepWithAbort(delay, internalCtrl.signal);
-      if (internalCtrl.signal.aborted) break;
-
-      if (receivedFrame) {
-        backoffMs = initialBackoffMs;
-      } else {
-        backoffMs = Math.min(maxBackoffMs, Math.max(initialBackoffMs, Math.round(backoffMs * 2)));
-      }
+    } finally {
+      cleanupEnvListeners();
+      externalSignal?.removeEventListener("abort", onExternalAbort);
     }
-
-    externalSignal?.removeEventListener("abort", onExternalAbort);
   })();
 
   return unsubscribe;
@@ -1412,20 +1605,26 @@ function normalizeTaskItem(raw: unknown): V3TaskItem {
       })
     : [];
 
+  const assignee = asNullableString(r.assignee ?? r.assigneeBotId ?? r.assignee_bot_id);
+  const assigneeBotId = asNullableString(r.assigneeBotId ?? r.assignee_bot_id ?? r.assignee);
+
   return {
     taskId: asString(r.taskId ?? r.task_id),
     title: asString(r.title),
-    spec: asString(r.spec),
+    spec: asString(r.spec ?? r.description),
     status: asString(r.status),
     decisionStatus: asString(r.decisionStatus ?? r.decision_status, "none"),
     stallCount: asNumber(r.stallCount ?? r.stall_count, 0),
-    assignee: asNullableString(r.assignee),
+    assignee,
+    assigneeBotId,
     priority: asNumber(r.priority, 0),
     rowVersion: asNumber(r.rowVersion ?? r.row_version, 1),
     submissionId: asNullableString(r.submissionId ?? r.submission_id),
     prChecks,
     createdAtMs: asNumber(r.createdAtMs ?? r.created_at_ms, 0),
     updatedAtMs: asNumber(r.updatedAtMs ?? r.updated_at_ms, 0),
+    pendingApprovalId: asNullableString(r.pendingApprovalId ?? r.pending_approval_id),
+    allowedApprovalId: asNullableString(r.allowedApprovalId ?? r.allowed_approval_id),
   };
 }
 
@@ -1468,6 +1667,82 @@ export async function listPendingApprovals(
           : []
       : [];
   return rawList.map(normalizeApprovalCard);
+}
+
+export async function createV3Approval(input: { kind: string; botKey: string; sourceSessionKey: string; taskId?: string; actionPayload?: Record<string, unknown>; presentation?: Record<string, unknown>; ttlMs?: number }, opts?: V3RequestOptions): Promise<V3ApprovalCard> {
+  const data = await v3Json<unknown>("/api/v3/approvals", { method: "POST", body: JSON.stringify(input) }, opts);
+  const payload = data && typeof data === "object" && "approval" in (data as Record<string, unknown>) ? (data as Record<string, unknown>).approval : data;
+  return normalizeApprovalCard(payload);
+}
+
+/**
+ * High-level approval request used by the Mission board.
+ *
+ * Wire contract (gateway `POST /api/v3/approvals` → `approvals.createApproval`):
+ *   - `kind`, `botKey`, `sourceSessionKey` MUST be non-empty strings (400 otherwise);
+ *   - `taskId` is a nullable string; `actionPayload` and `presentation` MUST be plain objects
+ *     (they are JSON-serialized and `actionPayload` is hashed into the request binding);
+ *   - `ttlMs` (if given) MUST be a positive number;
+ *   - `allowedDecisions` defaults to `[allow-once, deny]` server-side.
+ *
+ * Rich UI fields (`actionType`, `targetId`, `summary`, `riskLevel`) are folded into
+ * `actionPayload` / `presentation` so the gateway never sees unexpected top-level shapes
+ * and no request is rejected with 400.
+ */
+export async function requestV3Approval(
+  input: {
+    kind: string;
+    botKey: string;
+    sourceSessionKey: string;
+    actionType?: string;
+    targetId?: string;
+    taskId?: string | null;
+    summary?: string;
+    riskLevel?: string;
+    actionPayload?: Record<string, unknown>;
+    presentation?: Record<string, unknown>;
+    ttlMs?: number;
+  },
+  opts?: V3RequestOptions,
+): Promise<V3ApprovalCard> {
+  const kind = input.kind.trim();
+  const botKey = input.botKey.trim();
+  const sourceSessionKey = input.sourceSessionKey.trim();
+  if (!kind || !botKey || !sourceSessionKey) {
+    throw new V3GatewayError(
+      "kind, botKey and sourceSessionKey are required",
+      0,
+      "INVALID_ARGUMENT",
+    );
+  }
+  const taskId = typeof input.taskId === "string" && input.taskId.trim() ? input.taskId.trim() : null;
+  const actionType = input.actionType?.trim();
+  const targetId = input.targetId?.trim();
+  const actionPayload: Record<string, unknown> = {
+    ...(actionType ? { actionType } : {}),
+    ...(targetId ? { targetId } : {}),
+    ...(taskId ? { taskId } : {}),
+    ...(input.actionPayload ?? {}),
+  };
+  const presentation: Record<string, unknown> = {
+    ...(input.summary ? { summary: input.summary } : {}),
+    ...(input.riskLevel ? { riskLevel: input.riskLevel } : {}),
+    ...(input.presentation ?? {}),
+  };
+  return createV3Approval(
+    {
+      kind,
+      botKey,
+      sourceSessionKey,
+      ...(taskId ? { taskId } : {}),
+      actionPayload,
+      presentation,
+      ...(typeof input.ttlMs === "number" && Number.isFinite(input.ttlMs) && input.ttlMs > 0
+        ? { ttlMs: input.ttlMs }
+        : {}),
+    },
+    opts,
+  );
 }
 
 export async function decideV3Approval(
@@ -1588,6 +1863,46 @@ export async function createV3Room(
   return normalizeGroupRoom(data);
 }
 
+export async function addV3RoomMember(
+  roomId: string,
+  input: {
+    memberId: string;
+    botId: string;
+    threadId: string;
+    displayName: string;
+    handle: string;
+    hostId?: string;
+    roleSnapshot?: string;
+  },
+  opts?: V3RequestOptions,
+): Promise<V3GroupMember> {
+  // Gateway `groupRooms.addMember` requires non-empty memberId + threadId + botId
+  // (throws TypeError → 400 INVALID_ARGUMENT otherwise), so guard before the network call.
+  if (!input.memberId.trim() || !input.threadId.trim() || !input.botId.trim()) {
+    throw new V3GatewayError(
+      "memberId, threadId and botId are required",
+      0,
+      "INVALID_ARGUMENT",
+    );
+  }
+  const payload = {
+    memberId: input.memberId.trim(),
+    botId: input.botId.trim(),
+    threadId: input.threadId.trim(),
+    displayName: input.displayName,
+    handle: input.handle,
+    ...(input.hostId ? { hostId: input.hostId } : {}),
+    ...(input.roleSnapshot ? { roleSnapshot: input.roleSnapshot } : {}),
+  };
+  const data = await v3Json<unknown>(
+    `/api/v3/rooms/${encodeURIComponent(roomId)}/members`,
+    { method: "POST", body: JSON.stringify(payload) },
+    opts,
+  );
+  const rec = data && typeof data === "object" && "member" in (data as Record<string, unknown>) ? (data as Record<string, unknown>).member : data;
+  return normalizeGroupMember(rec);
+}
+
 export async function listV3RoomMessages(
   roomId: string,
   afterSeq?: number,
@@ -1635,12 +1950,77 @@ export async function postV3RoomMessage(
   );
   const rec = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
   const message = normalizeGroupMessage(rec.message ?? rec);
+  const rawWakeups = rec.wakeupsQueued ?? rec.wakeups_queued;
+  const wakeTargets = asStringArray(rec.wakeTargets ?? rec.wake_targets);
   return {
     message,
     seq: asNumber(rec.seq, message.seq),
     messageId: asString(rec.messageId ?? rec.message_id, message.messageId),
-    wakeTargets: asStringArray(rec.wakeTargets ?? rec.wake_targets),
+    ...(wakeTargets.length > 0 ? { wakeTargets } : {}),
+    ...(Array.isArray(rawWakeups) ? { wakeupsQueued: rawWakeups as ReadonlyArray<unknown> } : {}),
     relayPaused: Boolean(rec.relayPaused ?? rec.relay_paused),
+  };
+}
+
+/** Remove (soft-delete) a member from a group room. `DELETE /api/v3/rooms/:roomId/members/:memberId`. */
+export async function removeV3RoomMember(
+  roomId: string,
+  memberId: string,
+  opts?: V3RequestOptions,
+): Promise<{ removed: boolean; roomId: string; memberId: string }> {
+  const data = await v3JsonMaybeEmpty<unknown>(
+    `/api/v3/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(memberId)}`,
+    { method: "DELETE" },
+    opts,
+  );
+  const rec = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
+  const rawRemoved = rec.removed ?? rec.deleted ?? rec.ok;
+  return {
+    removed: rawRemoved === undefined ? true : Boolean(rawRemoved),
+    roomId: asString(rec.roomId ?? rec.room_id, roomId),
+    memberId: asString(rec.memberId ?? rec.member_id, memberId),
+  };
+}
+
+/** Update lightweight room settings. `PATCH /api/v3/rooms/:roomId`. */
+export async function updateV3Room(
+  roomId: string,
+  patch: { title?: string; replyPolicy?: string; maxAgentHops?: number },
+  opts?: V3RequestOptions,
+): Promise<V3GroupRoom> {
+  const body: Record<string, unknown> = {};
+  if (typeof patch.title === "string") body.title = patch.title;
+  if (typeof patch.replyPolicy === "string") body.replyPolicy = patch.replyPolicy;
+  if (typeof patch.maxAgentHops === "number" && Number.isFinite(patch.maxAgentHops)) {
+    body.maxAgentHops = patch.maxAgentHops;
+  }
+  const data = await v3JsonMaybeEmpty<unknown>(
+    `/api/v3/rooms/${encodeURIComponent(roomId)}`,
+    { method: "PATCH", body: JSON.stringify(body) },
+    opts,
+  );
+  const payload =
+    data && typeof data === "object" && "room" in (data as Record<string, unknown>)
+      ? (data as Record<string, unknown>).room
+      : data;
+  return normalizeGroupRoom(payload ?? { roomId, ...body });
+}
+
+/** Archive / delete a group room. `DELETE /api/v3/rooms/:roomId`. */
+export async function deleteV3Room(
+  roomId: string,
+  opts?: V3RequestOptions,
+): Promise<{ deleted: boolean; roomId: string }> {
+  const data = await v3JsonMaybeEmpty<unknown>(
+    `/api/v3/rooms/${encodeURIComponent(roomId)}`,
+    { method: "DELETE" },
+    opts,
+  );
+  const rec = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
+  const rawDeleted = rec.deleted ?? rec.removed ?? rec.ok;
+  return {
+    deleted: rawDeleted === undefined ? true : Boolean(rawDeleted),
+    roomId: asString(rec.roomId ?? rec.room_id, roomId),
   };
 }
 
@@ -1689,6 +2069,44 @@ export async function fetchV3KanbanBoard(opts?: V3RequestOptions): Promise<V3Kan
   return normalizeKanbanBoard(data);
 }
 
+export async function createV3Task(
+  input: {
+    title: string;
+    description?: string;
+    assigneeBotId?: string;
+    priority?: number;
+  },
+  opts?: V3RequestOptions,
+): Promise<V3TaskItem> {
+  const title = input.title.trim();
+  if (!title) {
+    throw new V3GatewayError("title is required", 400, "TITLE_REQUIRED");
+  }
+  const description = input.description?.trim();
+  const assigneeBotId = input.assigneeBotId?.trim();
+  const payloadBody: Record<string, unknown> = {
+    title,
+    ...(description ? { spec: description, description } : {}),
+    ...(assigneeBotId ? { assigneeBotId, assignee: assigneeBotId } : {}),
+    ...(typeof input.priority === "number" && Number.isFinite(input.priority)
+      ? { priority: input.priority }
+      : {}),
+  };
+  const data = await v3Json<unknown>(
+    "/api/v3/tasks",
+    {
+      method: "POST",
+      body: JSON.stringify(payloadBody),
+    },
+    opts,
+  );
+  const payload =
+    data && typeof data === "object" && "task" in (data as Record<string, unknown>)
+      ? (data as Record<string, unknown>).task
+      : data;
+  return normalizeTaskItem(payload);
+}
+
 export async function claimV3Task(
   taskId: string,
   workerId: string,
@@ -1733,6 +2151,80 @@ export async function reviewV3Task(
       ? (data as Record<string, unknown>).task
       : data;
   return normalizeTaskItem(payload);
+}
+
+/** Edit a task's title / spec / priority / assignee. `PATCH /api/v3/tasks/:taskId`. */
+export async function updateV3Task(
+  taskId: string,
+  patch: { title?: string; spec?: string; priority?: number; assignee?: string | null },
+  opts?: V3RequestOptions,
+): Promise<V3TaskItem> {
+  const body: Record<string, unknown> = {};
+  if (typeof patch.title === "string") body.title = patch.title;
+  if (typeof patch.spec === "string") body.spec = patch.spec;
+  if (typeof patch.priority === "number" && Number.isFinite(patch.priority)) {
+    body.priority = patch.priority;
+  }
+  if (patch.assignee !== undefined) body.assignee = patch.assignee;
+  const data = await v3JsonMaybeEmpty<unknown>(
+    `/api/v3/tasks/${encodeURIComponent(taskId)}`,
+    { method: "PATCH", body: JSON.stringify(body) },
+    opts,
+  );
+  const payload =
+    data && typeof data === "object" && "task" in (data as Record<string, unknown>)
+      ? (data as Record<string, unknown>).task
+      : data;
+  return normalizeTaskItem(payload ?? { taskId, ...body });
+}
+
+/** Explicit state-machine transition. `POST /api/v3/tasks/:taskId/transition`. */
+export async function transitionV3Task(
+  taskId: string,
+  input: { toStatus: string; actor?: string; reason?: string },
+  opts?: V3RequestOptions,
+): Promise<V3TaskItem> {
+  const toStatus = input.toStatus.trim();
+  if (!toStatus) {
+    throw new V3GatewayError("toStatus is required", 400, "INVALID_ARGUMENT");
+  }
+  const body: Record<string, unknown> = { toStatus, status: toStatus };
+  if (typeof input.actor === "string" && input.actor.trim()) {
+    body.actor = input.actor.trim();
+  }
+  if (typeof input.reason === "string" && input.reason.trim()) {
+    const reason = input.reason.trim();
+    body.reason = reason;
+    body.note = reason;
+  }
+  const data = await v3JsonMaybeEmpty<unknown>(
+    `/api/v3/tasks/${encodeURIComponent(taskId)}/transition`,
+    { method: "POST", body: JSON.stringify(body) },
+    opts,
+  );
+  const payload =
+    data && typeof data === "object" && "task" in (data as Record<string, unknown>)
+      ? (data as Record<string, unknown>).task
+      : data;
+  return normalizeTaskItem(payload ?? { taskId, status: toStatus });
+}
+
+/** Cancel / archive (delete) a task. `DELETE /api/v3/tasks/:taskId`. */
+export async function deleteV3Task(
+  taskId: string,
+  opts?: V3RequestOptions,
+): Promise<{ deleted: boolean; taskId: string }> {
+  const data = await v3JsonMaybeEmpty<unknown>(
+    `/api/v3/tasks/${encodeURIComponent(taskId)}`,
+    { method: "DELETE" },
+    opts,
+  );
+  const rec = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
+  const rawDeleted = rec.deleted ?? rec.removed ?? rec.ok;
+  return {
+    deleted: rawDeleted === undefined ? true : Boolean(rawDeleted),
+    taskId: asString(rec.taskId ?? rec.task_id, taskId),
+  };
 }
 
 export async function unfreezeV3Task(

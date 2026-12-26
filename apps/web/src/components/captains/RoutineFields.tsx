@@ -2,17 +2,25 @@ import type { ScheduledTaskSchedule } from "@t3tools/contracts";
 import { useMessages } from "gt-react";
 
 import { useClientSettings } from "../../hooks/useSettings";
-import { scheduleLabel, weekdayShortLabel } from "../settings/scheduledTasksSettings.logic";
+import { scheduleLabel } from "../settings/scheduledTasksSettings.logic";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Textarea } from "../ui/textarea";
-import type { Cadence, RoutineDraft } from "./routines";
+import { type Cadence, DEFAULT_ROUTINE, type RoutineDraft } from "./routines";
+
+export const LOCALIZED_DEFAULT_ROUTINE: RoutineDraft = {
+  ...DEFAULT_ROUTINE,
+  prompt: "例行巡检：查看记录与相关线程，推进当前任务，只汇报有变化或需要我处理的事项。",
+};
+
+const WEEKDAY_LABELS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
+const weekdayLabel = (day: number): string => WEEKDAY_LABELS[day] ?? String(day);
 
 const CADENCES: ReadonlyArray<{ readonly value: Cadence; readonly label: string }> = [
-  { value: "weekdays", label: "Every weekday" },
-  { value: "daily", label: "Every day" },
-  { value: "weekly", label: "Every week" },
-  { value: "hourly", label: "Every few hours" },
+  { value: "weekdays", label: "每个工作日" },
+  { value: "daily", label: "每天" },
+  { value: "weekly", label: "每周" },
+  { value: "hourly", label: "每隔几小时" },
 ];
 
 /** "Weekdays at 9:00 AM", or "Every 4 hours" where the stock label counts minutes. */
@@ -21,7 +29,7 @@ export function useScheduleLabel() {
   const m = useMessages();
   return (schedule: ScheduledTaskSchedule, timeZone?: string, runAt?: string | null): string => {
     const hours = schedule.type === "interval" ? schedule.everyMs / 3_600_000 : 0;
-    if (hours >= 1 && Number.isInteger(hours)) return hours === 1 ? "Hourly" : `Every ${hours} h`;
+    if (hours >= 1 && Number.isInteger(hours)) return hours === 1 ? "每小时" : `每 ${hours} 小时`;
     return scheduleLabel(schedule, timestampFormat, timeZone, runAt, m);
   };
 }
@@ -48,11 +56,11 @@ export function RoutineFields(props: {
         >
           <SelectTrigger id={id} className="flex-1">
             <SelectValue>
-              {CADENCES.find((cadence) => cadence.value === value?.cadence)?.label ?? "No routine"}
+              {CADENCES.find((cadence) => cadence.value === value?.cadence)?.label ?? "不设置定时任务"}
             </SelectValue>
           </SelectTrigger>
           <SelectPopup>
-            {props.none ? <SelectItem value="none">No routine</SelectItem> : null}
+            {props.none ? <SelectItem value="none">不设置定时任务</SelectItem> : null}
             {CADENCES.map((cadence) => (
               <SelectItem key={cadence.value} value={cadence.value}>
                 {cadence.label}
@@ -65,13 +73,13 @@ export function RoutineFields(props: {
             value={String(value.weekday)}
             onValueChange={(next) => patch({ weekday: Number(next) })}
           >
-            <SelectTrigger aria-label="Day" className="w-24">
-              <SelectValue>{weekdayShortLabel(value.weekday)}</SelectValue>
+            <SelectTrigger aria-label="星期" className="w-24">
+              <SelectValue>{weekdayLabel(value.weekday)}</SelectValue>
             </SelectTrigger>
             <SelectPopup>
               {[1, 2, 3, 4, 5, 6, 0].map((day) => (
                 <SelectItem key={day} value={String(day)}>
-                  {weekdayShortLabel(day)}
+                  {weekdayLabel(day)}
                 </SelectItem>
               ))}
             </SelectPopup>
@@ -80,7 +88,7 @@ export function RoutineFields(props: {
         {value === null ? null : value.cadence === "hourly" ? (
           <Input
             type="number"
-            aria-label="Hours between runs"
+            aria-label="执行间隔小时数"
             min={1}
             max={168}
             className="w-24"
@@ -90,7 +98,7 @@ export function RoutineFields(props: {
         ) : (
           <Input
             type="time"
-            aria-label="Time"
+            aria-label="执行时间"
             className="w-32"
             value={value.timeOfDay}
             onChange={(event) => patch({ timeOfDay: event.target.value })}
@@ -99,7 +107,8 @@ export function RoutineFields(props: {
       </div>
       {value === null ? null : (
         <Textarea
-          aria-label="What to do on each run"
+          aria-label="每次执行的内容"
+          placeholder="填写每次定时运行时要让 Bot 执行的内容"
           dir="auto"
           rows={2}
           value={value.prompt}

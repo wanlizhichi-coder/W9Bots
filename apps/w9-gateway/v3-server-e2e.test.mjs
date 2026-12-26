@@ -596,7 +596,7 @@ test("e2e: kanban & task chain via v3Client — claim, submit, review, freeze, u
 
   // A pending (not yet allowed) approval cannot unfreeze.
   const pendingApproval = await rawApi(gw.baseUrl, "POST", "/api/v3/approvals", {
-    body: { kind: "unfreeze", botKey: "bot_e2e", sourceSessionKey: "sess_unfreeze" },
+    body: { kind: "task.unfreeze", botKey: "bot_e2e", sourceSessionKey: "sess_unfreeze", taskId: "task_e2e_2", actionPayload: { taskId: "task_e2e_2" } },
   });
   assert.equal(pendingApproval.status, 201, pendingApproval.text);
   await assert.rejects(

@@ -1694,3 +1694,149 @@ test("edge: queue.createActorRunner / store-bound runner / per-job onSteer / inv
     store.close();
   }
 });
+
+// ===========================================================================
+// Wave 2 / Slice M2 — v3 SSE connection cap (503) & slow-client backpressure
+// ===========================================================================
+
+function fakeSseRes({ writableLength = 0 } = {}) {
+  const listeners = {};
+  const res = {
+    headersSent: false,
+    writableEnded: false,
+    destroyed: false,
+    writableLength,
+    status: 0,
+    headers: {},
+    body: "",
+    destroyCalls: 0,
+    setHeader(k, v) {
+      res.headers[String(k).toLowerCase()] = v;
+    },
+    writeHead(status, headers = {}) {
+      res.status = status;
+      for (const [k, v] of Object.entries(headers || {})) res.headers[String(k).toLowerCase()] = v;
+      res.headersSent = true;
+    },
+    flushHeaders() {},
+    write(chunk) {
+      res.body += String(chunk ?? "");
+      return true;
+    },
+    end(chunk) {
+      if (chunk !== undefined && chunk !== null) res.body += String(chunk);
+      res.writableEnded = true;
+    },
+    destroy() {
+      res.destroyCalls += 1;
+      res.destroyed = true;
+      for (const fn of listeners.close || []) fn();
+    },
+    on(event, fn) {
+      (listeners[event] ||= []).push(fn);
+    },
+    emitClose() {
+      for (const fn of listeners.close || []) fn();
+    },
+  };
+  return res;
+}
+
+function fakeSseReq(url = "/") {
+  const listeners = {};
+  return {
+    url,
+    headers: {},
+    on(event, fn) {
+      (listeners[event] ||= []).push(fn);
+    },
+  };
+}
+
+test("attachSseResponse enforces maxSseConnections (503 beyond) and releases slots on close", async () => {
+  const store = openV3Database(":memory:");
+  const clock = makeClock();
+  const mgr = createChunkedStreamManager({ store, now: clock.now, maxSseConnections: 2 });
+  try {
+    mgr.createStream({ streamId: "s-cap", botKey: "bot-cap" });
+    const r1 = fakeSseRes();
+    const r2 = fakeSseRes();
+    const s1 = mgr.attachSseResponse(fakeSseReq("/?sid=s-cap"), r1, "s-cap", { heartbeatMs: 0 });
+    const s2 = mgr.attachSseResponse(fakeSseReq("/?sid=s-cap"), r2, "s-cap", { heartbeatMs: 0 });
+    assert.ok(s1 && s2);
+    assert.equal(r1.status, 200);
+    assert.equal(mgr.sseConnectionCount(), 2);
+    await new Promise((r) => setImmediate(r));
+
+    // Third concurrent connection is rejected with 503 JSON, never subscribed.
+    const r3 = fakeSseRes();
+    const s3 = mgr.attachSseResponse(fakeSseReq("/?sid=s-cap"), r3, "s-cap", { heartbeatMs: 0 });
+    assert.equal(s3, null);
+    assert.equal(r3.status, 503);
+    assert.equal(JSON.parse(r3.body).error, "sse_capacity_exceeded");
+    assert.equal(mgr.sseConnectionCount(), 2);
+
+    // Closing one connection frees its slot.
+    r1.emitClose();
+    assert.equal(mgr.sseConnectionCount(), 1);
+    const r4 = fakeSseRes();
+    const s4 = mgr.attachSseResponse(fakeSseReq("/?sid=s-cap"), r4, "s-cap", { heartbeatMs: 0 });
+    assert.ok(s4);
+    assert.equal(r4.status, 200);
+    assert.equal(mgr.sseConnectionCount(), 2);
+    r2.emitClose();
+    r4.emitClose();
+    assert.equal(mgr.sseConnectionCount(), 0);
+  } finally {
+    store.close();
+  }
+});
+
+test("attachSseResponse destroys slow clients whose buffered bytes exceed the backpressure limit and unsubscribes them", async () => {
+  const store = openV3Database(":memory:");
+  const clock = makeClock();
+  const mgr = createChunkedStreamManager({
+    store,
+    now: clock.now,
+    maxSseBufferedBytes: 2048,
+    heartbeatMs: 0,
+  });
+  try {
+    mgr.createStream({ streamId: "s-slow", botKey: "bot-slow" });
+    // Client starts healthy (attach replays up-to-date), then its socket stops draining.
+    const slow = fakeSseRes();
+    const sub = mgr.attachSseResponse(fakeSseReq("/?sid=s-slow"), slow, "s-slow", { heartbeatMs: 0 });
+    assert.ok(sub);
+    await sub.ready;
+    assert.equal(mgr.subscriberCount("s-slow"), 1);
+    slow.writableLength = 1024 * 1024 + 1; // buffered bytes now exceed the 2KB test limit
+    // Normal client alongside it must keep receiving frames.
+    const healthy = fakeSseRes();
+    const subHealthy = mgr.attachSseResponse(fakeSseReq("/?sid=s-slow"), healthy, "s-slow", { heartbeatMs: 0 });
+    await subHealthy.ready;
+
+    mgr.appendEvent("s-slow", { type: "token", data: { t: "boom" } });
+    assert.equal(slow.destroyed, true, "slow client must be destroyed");
+    assert.equal(slow.destroyCalls, 1);
+    assert.equal(mgr.subscriberCount("s-slow"), 1, "slow subscriber was removed; only healthy client remains");
+    assert.equal(mgr.sseConnectionCount(), 1, "slow connection slot released");
+    assert.ok(healthy.body.includes("boom"), "healthy client still receives the frame");
+
+    mgr.appendEvent("s-slow", { type: "token", data: { t: "after" } });
+    assert.ok(!slow.body.includes("after"), "no further frames are written to the destroyed client");
+    assert.ok(healthy.body.includes("after"));
+    healthy.emitClose();
+    assert.equal(mgr.sseConnectionCount(), 0);
+
+    // A client that is already over the buffer limit during the attach replay is
+    // dropped immediately and never lingers in the subscriber registry.
+    const verySlow = fakeSseRes({ writableLength: 1024 * 1024 + 1 });
+    const dropped = mgr.attachSseResponse(fakeSseReq("/?sid=s-slow"), verySlow, "s-slow", { heartbeatMs: 0 });
+    assert.equal(dropped, null);
+    assert.equal(verySlow.destroyed, true);
+    assert.equal(mgr.subscriberCount("s-slow"), 0);
+    assert.equal(mgr.sseConnectionCount(), 0);
+  } finally {
+    store.close();
+  }
+});

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { createReportOutbox, summarizeOpenWorkerWaits } from "./reportOutbox.mjs";
+import { createReportOutbox, summarizeOpenWorkerWaits, STALE_WARN_AGE_MS, STALE_WARN_LABEL } from "./reportOutbox.mjs";
 
 async function cleanupTempDir(dir) {
   await fsp.rm(dir, { recursive: true, force: true, maxRetries: 3 });
@@ -598,4 +598,292 @@ test("summarizeOpenWorkerWaits covers running, attention, recentFailed, stale fi
   assert.ok(!summary.promptBlock.includes("t-attn-stale"));
   assert.ok(!summary.promptBlock.includes("t-fail-stale"));
   assert.ok(!summary.promptBlock.includes("t-done"));
+});
+
+test("outbox redacts secrets on disk, writes 0600 permissions, normalizes null fields, and persists stage updates", async (t) => {
+  const dataDir = await makeTempDir();
+  const redact = (s) => String(s).replace(/sk-secret-[a-z0-9]+/gi, "[REDACTED]");
+  const outbox = createReportOutbox({
+    dataDir,
+    deliver: async () => ({ ok: true }),
+    logger: createSilentLogger(),
+    redact,
+  });
+  t.after(async () => {
+    outbox.dispose();
+    await cleanupTempDir(dataDir);
+  });
+
+  await outbox.enqueue({
+    reportId: "rep-secret-1",
+    botKey: "env-1:bot-1",
+    eventKind: "completed",
+    worker: { title: "Leak check", latestAssistantReply: "token is sk-secret-1234567890" },
+    botContext: null,
+  });
+  await outbox.updateStage("rep-secret-1", { persisted: true, broadcasted: true });
+  await outbox.markFailed("rep-secret-1", "upstream failed with sk-secret-9999999999");
+
+  const filePath = path.join(dataDir, "report-outbox.json");
+  const raw = await fsp.readFile(filePath, "utf8");
+  assert.equal(raw.includes("sk-secret-"), false);
+  const st = await fsp.stat(filePath);
+  assert.equal(st.mode & 0o777, 0o600);
+
+  const parsed = JSON.parse(raw);
+  assert.deepEqual(parsed.entries[0].botContext, {});
+  assert.deepEqual(parsed.entries[0].stage, { persisted: true, broadcasted: true });
+  assert.match(parsed.entries[0].lastError, /\[REDACTED\]/);
+
+  // Verify null worker/botContext normalize on restore too
+  const outbox2 = createReportOutbox({
+    dataDir,
+    deliver: async () => ({ ok: true }),
+    logger: createSilentLogger(),
+    redact,
+  });
+  t.after(() => outbox2.dispose());
+  const res = await outbox2.restore();
+  assert.equal(res.restoredCount, 1);
+});
+
+test("outbox respects { skipped: true } sentinel, rewrites legacy unredacted files on restore, and rolls back on persist failure", async (t) => {
+  const dataDir = await makeTempDir();
+  const redact = (s) => String(s).replace(/sk-legacy-[a-z0-9]+/gi, "[REDACTED]");
+  t.after(() => cleanupTempDir(dataDir));
+
+  // 1) Legacy unredacted outbox file on disk is marked dirty and rewritten redacted on restore()
+  const outboxFile = path.join(dataDir, "report-outbox.json");
+  let fakeNow = Date.now();
+  await fsp.writeFile(
+    outboxFile,
+    JSON.stringify({
+      version: 1,
+      entries: [
+        {
+          reportId: "rep-legacy-1",
+          botKey: "env-1:bot-1",
+          eventKind: "completed",
+          worker: { title: "leaked sk-legacy-abcdef123456" },
+          botContext: {},
+          createdAt: new Date(fakeNow).toISOString(),
+          attempts: 0,
+          nextAttemptAt: fakeNow + 500,
+          lastError: "err sk-legacy-999999",
+        },
+      ],
+    }),
+    "utf8",
+  );
+
+  let skipMode = true;
+  let deliverCalls = 0;
+  const outbox = createReportOutbox({
+    dataDir,
+    now: () => fakeNow,
+    deliver: async () => {
+      deliverCalls += 1;
+      return skipMode ? { skipped: true } : { ok: true };
+    },
+    logger: createSilentLogger(),
+    redact,
+    firstRetryMs: 300,
+  });
+  t.after(() => outbox.dispose());
+
+  await outbox.restore();
+  const rewritten = await fsp.readFile(outboxFile, "utf8");
+  assert.equal(rewritten.includes("sk-legacy-"), false);
+  assert.match(rewritten, /\[REDACTED\]/);
+
+  // 2) { skipped: true } leaves entry untouched AND defers timer (no 0ms hot-spin!)
+  fakeNow += 1000;
+  const skippedRes = await outbox.processDue();
+  assert.deepEqual(skippedRes, { attempted: 1, delivered: 0, failed: 0, dropped: 0 });
+  assert.equal(outbox.status().pendingCount, 1);
+  assert.equal(outbox.status().entries[0].attempts, 0);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(deliverCalls, 1);
+
+  // 3) Roll back in-memory mutation if persistence fails (e.g. dataDir becomes a file)
+  const badPath = path.join(dataDir, "not-a-dir");
+  await fsp.writeFile(badPath, "blocker", "utf8");
+  const failingOutbox = createReportOutbox({
+    dataDir: path.join(badPath, "nested"),
+    deliver: async () => ({ ok: true }),
+    logger: createSilentLogger(),
+  });
+  t.after(() => failingOutbox.dispose());
+  await assert.rejects(
+    failingOutbox.enqueue({ reportId: "rep-cant-persist", botKey: "env-1:b1", eventKind: "completed" }),
+  );
+  assert.equal(failingOutbox.status().pendingCount, 0);
+});
+
+test("summarizeOpenWorkerWaits flags dispatched workers silent beyond STALE_WARN_AGE_MS as likely-lost", () => {
+  assert.equal(STALE_WARN_AGE_MS, 2 * 60 * 60 * 1000);
+  const now = Date.parse("2026-12-24T12:00:00.000Z");
+  const hoursAgo = (h) => new Date(now - h * 60 * 60 * 1000).toISOString();
+
+  const workers = [
+    // Fresh heartbeat/report within 2h -> NOT flagged
+    {
+      threadId: "t-fresh",
+      environmentId: "env-mac",
+      title: "刚更新过的任务",
+      status: "dispatched",
+      dispatchedAt: hoursAgo(3),
+      updatedAt: hoursAgo(1),
+    },
+    // Exactly at the 2h boundary -> NOT flagged (must exceed)
+    {
+      threadId: "t-boundary",
+      environmentId: "env-mac",
+      title: "刚好两小时",
+      status: "dispatched",
+      dispatchedAt: hoursAgo(2),
+      updatedAt: hoursAgo(2),
+    },
+    // Silent 10h (no report, no heartbeat) -> flagged in prompt text
+    {
+      threadId: "t-zombie-10h",
+      environmentId: "env-mac",
+      title: "十小时僵尸任务",
+      status: "dispatched",
+      dispatchedAt: hoursAgo(10),
+      updatedAt: hoursAgo(10),
+    },
+    // Dispatched with only dispatchedAt (never updated) and 3h old -> flagged
+    {
+      threadId: "t-zombie-3h",
+      environmentId: "env-client",
+      title: "三小时无回传",
+      status: "dispatched",
+      dispatchedAt: hoursAgo(3),
+    },
+    // Attention/failed are not dispatched status -> never get the stale label
+    {
+      threadId: "t-attn-old",
+      environmentId: "env-srv",
+      title: "旧审批",
+      status: "attention",
+      updatedAt: hoursAgo(30),
+    },
+  ];
+
+  const summary = summarizeOpenWorkerWaits(workers, now);
+  assert.equal(summary.runningCount, 4);
+  const byId = Object.fromEntries(summary.running.map((w) => [w.threadId, w]));
+  assert.equal(byId["t-fresh"].stale, false);
+  assert.equal(byId["t-boundary"].stale, false);
+  assert.equal(byId["t-zombie-10h"].stale, true);
+  assert.equal(byId["t-zombie-3h"].stale, true);
+
+  const lines = summary.promptBlock.split("\n");
+  const lineFor = (id) => lines.find((l) => l.includes(id)) || "";
+  assert.ok(lineFor("t-zombie-10h").includes(STALE_WARN_LABEL), "10h silent dispatched worker must carry stale label");
+  assert.ok(lineFor("t-zombie-3h").includes("【疑似失联/超2小时未回传】"), "3h silent dispatched worker must carry stale label");
+  assert.ok(!lineFor("t-fresh").includes("疑似失联"), "fresh worker must not be flagged stale");
+  assert.ok(!lineFor("t-boundary").includes("疑似失联"), "exact 2h boundary must not be flagged stale");
+  assert.ok(!summary.promptBlock.includes("t-attn-old）【疑似失联"), "attention entries must not get dispatched stale label");
+
+  // Default nowMs path works without throwing
+  const live = summarizeOpenWorkerWaits(workers);
+  assert.equal(live.runningCount >= 0, true);
+});
+
+test("summarizeOpenWorkerWaits honors maxRunningAgeMs and environment override", () => {
+  const now = Date.parse("2026-12-24T12:00:00.000Z");
+  const workers = [{ threadId: "old", status: "dispatched", updatedAt: new Date(now - 7 * 60 * 60 * 1000).toISOString() }];
+  assert.equal(summarizeOpenWorkerWaits(workers, now, 6 * 60 * 60 * 1000).runningCount, 0);
+  const previous = process.env.W9_WORKER_POLL_MAX_AGE_MS;
+  process.env.W9_WORKER_POLL_MAX_AGE_MS = String(8 * 60 * 60 * 1000);
+  try { assert.equal(summarizeOpenWorkerWaits(workers, now).runningCount, 1); } finally { if (previous === undefined) delete process.env.W9_WORKER_POLL_MAX_AGE_MS; else process.env.W9_WORKER_POLL_MAX_AGE_MS = previous; }
+});
+
+test("two report outbox instances merge concurrent enqueues", async (t) => {
+  const dataDir = await makeTempDir();
+  t.after(() => cleanupTempDir(dataDir));
+  const first = createReportOutbox({ dataDir, deliver: async () => ({ ok: true }), firstRetryMs: 60000 });
+  const second = createReportOutbox({ dataDir, deliver: async () => ({ ok: true }), firstRetryMs: 60000 });
+  t.after(() => { first.dispose(); second.dispose(); });
+  await Promise.all(Array.from({ length: 20 }, (_, index) => (index % 2 ? first : second).enqueue({ reportId: `cross-${index}`, botKey: "Tibo" })));
+  const restored = createReportOutbox({ dataDir, deliver: async () => ({ ok: true }) });
+  t.after(() => restored.dispose());
+  assert.equal((await restored.restore()).restoredCount, 20);
+});
+
+// ---------------------------------------------------------------------------
+// Nonce-guarded lockfile
+// ---------------------------------------------------------------------------
+
+test("outbox lock: stale foreign lock is reclaimed and released cleanly", async (t) => {
+  const dataDir = await makeTempDir();
+  t.after(() => cleanupTempDir(dataDir));
+  const lockPath = path.join(dataDir, "report-outbox.json.lock");
+  await fsp.writeFile(
+    lockPath,
+    JSON.stringify({ pid: 999999, nonce: "1111222233334444", acquiredAt: Date.now() - 5000 }),
+    "utf8",
+  );
+  const outbox = createReportOutbox({
+    dataDir,
+    deliver: async () => ({ ok: true }),
+    logger: createSilentLogger(),
+    lockStaleMs: 60,
+    lockTimeoutMs: 2000,
+    lockPollMinMs: 10,
+    lockPollMaxMs: 15,
+  });
+  t.after(() => outbox.dispose());
+
+  const item = await outbox.enqueue(makeSampleEntry({ reportId: "lock-stale-1" }));
+  assert.equal(item.reportId, "lock-stale-1");
+  assert.equal(outbox.status().pendingCount, 1);
+  await assert.rejects(fsp.readFile(lockPath, "utf8"), (error) => error.code === "ENOENT");
+  assert.deepEqual((await fsp.readdir(dataDir)).sort(), ["report-outbox.json"]);
+});
+
+test("outbox lock: a fresh foreign lock makes enqueue time out and is never deleted", async (t) => {
+  const dataDir = await makeTempDir();
+  t.after(() => cleanupTempDir(dataDir));
+  const lockPath = path.join(dataDir, "report-outbox.json.lock");
+  const foreign = JSON.stringify({ pid: 4242, nonce: "aaaabbbbccccdddd", acquiredAt: Date.now() });
+  await fsp.writeFile(lockPath, foreign, "utf8");
+
+  const outbox = createReportOutbox({
+    dataDir,
+    deliver: async () => ({ ok: true }),
+    logger: createSilentLogger(),
+    lockStaleMs: 5000,
+    lockTimeoutMs: 120,
+    lockPollMinMs: 10,
+    lockPollMaxMs: 15,
+  });
+  t.after(() => outbox.dispose());
+
+  const started = Date.now();
+  await assert.rejects(
+    outbox.enqueue(makeSampleEntry({ reportId: "lock-fresh-1" })),
+    /Timed out acquiring report outbox lock/,
+  );
+  assert.ok(Date.now() - started < 3000, "timeout override must keep the test fast");
+  assert.equal(await fsp.readFile(lockPath, "utf8"), foreign, "foreign lock must be preserved");
+  assert.equal(outbox.status().pendingCount, 0, "failed enqueue must roll back in-memory state");
+});
+
+// ---------------------------------------------------------------------------
+// Structured silent report helpers (re-exported from reportOutbox.mjs)
+// ---------------------------------------------------------------------------
+
+test("reportOutbox re-exports structured silent report helpers", async () => {
+  const mod = await import("./reportOutbox.mjs");
+  assert.equal(typeof mod.isStructuredSilentReport, "function");
+  assert.equal(typeof mod.shouldSuppressSilentReport, "function");
+  assert.equal(mod.isStructuredSilentReport('{"silent":true}'), true);
+  assert.equal(mod.isStructuredSilentReport('{"status":"noop","error":"db down"}'), false);
+  assert.equal(mod.isStructuredSilentReport("已完成迁移并推送，无异常。"), false);
+  const decision = mod.shouldSuppressSilentReport("HEARTBEAT_OK");
+  assert.equal(decision.suppress, true);
+  assert.equal(decision.cleaned, "");
 });

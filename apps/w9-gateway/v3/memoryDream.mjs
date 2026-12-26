@@ -761,6 +761,8 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       model,
       tokensUsed,
       messages,
+      retracts: retractsOpt,
+      proposalDecisions: proposalDecisionsOpt,
     } = ctx;
     const nowStr = nowIso(nowMs);
     const invalidOut = (msg) =>
@@ -778,6 +780,13 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
     const mergesRaw = readArray("merges");
     const teamRaw = readArray("team_promotions");
     const rejectedRaw = readArray("rejected_proposals");
+    const retractsRaw = Array.isArray(retractsOpt) && retractsOpt.length > 0 ? retractsOpt : readArray("retracts");
+    const proposalDecisionsRaw =
+      Array.isArray(proposalDecisionsOpt) && proposalDecisionsOpt.length > 0
+        ? proposalDecisionsOpt
+        : output.proposalDecisions !== undefined && output.proposalDecisions !== null
+          ? readArray("proposalDecisions")
+          : readArray("proposal_decisions");
 
     const normalizeDreamAdd = (item, label) => {
       if (!isPlainObject(item)) throw invalidOut(`${label} must be an object`);
@@ -897,6 +906,44 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       if (rejectedIds.has(id)) throw invalidOut(`${label} duplicates proposal id "${id}"`);
       rejectedIds.add(id);
       return { id, reason };
+    });
+
+    // retracts: [{ factId, reason }] — soft-invalidate active facts.
+    const retractedIds = new Set();
+    const retracts = retractsRaw.map((item, i) => {
+      const label = `retracts[${i}]`;
+      let factId;
+      let reason = "retracted_by_dream";
+      if (typeof item === "string") {
+        factId = item.trim();
+      } else if (isPlainObject(item)) {
+        const idRaw = item.factId ?? item.fact_id ?? item.id;
+        factId = typeof idRaw === "string" ? idRaw.trim() : "";
+        if (item.reason !== undefined && item.reason !== null) reason = scrubSecrets(String(item.reason)).trim() || reason;
+      }
+      if (!factId) throw invalidOut(`${label} must be a factId or an object with factId`);
+      if (retractedIds.has(factId)) throw invalidOut(`${label} duplicates fact id "${factId}"`);
+      retractedIds.add(factId);
+      return { factId, reason };
+    });
+
+    // proposalDecisions: [{ proposalId, decision: "accept" | "reject", reason }].
+    const decidedIds = new Set();
+    const proposalDecisions = proposalDecisionsRaw.map((item, i) => {
+      const label = `proposalDecisions[${i}]`;
+      if (!isPlainObject(item)) throw invalidOut(`${label} must be an object`);
+      const idRaw = item.proposalId ?? item.proposal_id ?? item.id;
+      const proposalId = typeof idRaw === "string" ? idRaw.trim() : "";
+      if (!proposalId) throw invalidOut(`${label}.proposalId must be a non-empty string`);
+      const decisionRaw = String(item.decision ?? "").trim().toLowerCase();
+      const accept = ["accept", "accepted", "approve", "approved"].includes(decisionRaw);
+      const reject = ["reject", "rejected", "deny", "denied"].includes(decisionRaw);
+      if (!accept && !reject) throw invalidOut(`${label}.decision must be "accept" or "reject"`);
+      if (decidedIds.has(proposalId)) throw invalidOut(`${label} duplicates proposal id "${proposalId}"`);
+      decidedIds.add(proposalId);
+      let reason = accept ? "accepted_by_dream" : "rejected_by_dream";
+      if (item.reason !== undefined && item.reason !== null) reason = scrubSecrets(String(item.reason)).trim() || reason;
+      return { proposalId, accept, reason };
     });
 
     // ---- Application (inside the caller's transaction) ----
@@ -1108,12 +1155,120 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       }
     }
 
+    // 6) retracts: soft-invalidate active facts (status='expired', bi-temporal end).
+    let retractedCount = 0;
+    const retractedFactIds = [];
+    const retractAudit = [];
+    for (let i = 0; i < retracts.length; i++) {
+      const rt = retracts[i];
+      if (!activeMap.has(rt.factId)) {
+        throw invalidOut(`retracts[${i}].factId "${rt.factId}" does not reference an active fact in namespace "${namespace}"`);
+      }
+      const applied = softInvalidateFact(db, rt.factId, {
+        invalidAt: nowStr,
+        expiredAt: nowStr,
+        status: FACT_STATUS.EXPIRED,
+        supersededBy: null,
+        updatedAt: nowStr,
+      });
+      if (applied) {
+        activeMap.delete(rt.factId);
+        retractedCount++;
+        retractedFactIds.push(rt.factId);
+        changed = true;
+      }
+      retractAudit.push({ factId: rt.factId, reason: rt.reason, applied });
+    }
+
+    // 7) proposalDecisions: accept (promote to fact) or reject pending proposals.
+    let proposalsAccepted = 0;
+    let proposalsRejected = 0;
+    const proposalDecisionAudit = [];
+    if (proposalDecisions.length > 0) {
+      const pendingRows = db
+        .prepare("SELECT * FROM memory_proposals WHERE namespace = ? AND status = 'pending'")
+        .all(namespace);
+      const pendingMap = new Map(pendingRows.map((r) => [r.id, r]));
+      for (let i = 0; i < proposalDecisions.length; i++) {
+        const pd = proposalDecisions[i];
+        const row = pendingMap.get(pd.proposalId);
+        if (!row) {
+          throw invalidOut(
+            `proposalDecisions[${i}].proposalId "${pd.proposalId}" is not a pending proposal in namespace "${namespace}"`,
+          );
+        }
+        if (!pd.accept) {
+          const r = db
+            .prepare(
+              "UPDATE memory_proposals SET status = 'rejected', decided_at = ?, decision_reason = ? WHERE id = ? AND status = 'pending'",
+            )
+            .run(nowStr, pd.reason, pd.proposalId);
+          if (Number(r.changes) !== 1) throw invalidOut(`proposalDecisions[${i}] failed to reject "${pd.proposalId}"`);
+          pendingMap.delete(pd.proposalId);
+          proposalsRejected++;
+          proposalDecisionAudit.push({ proposalId: pd.proposalId, decision: "reject", reason: pd.reason });
+          continue;
+        }
+        const record = normalizeFactRecord(
+          {
+            subject: (row.subject ?? "").trim() || "general",
+            predicate: (row.predicate ?? "").trim() || "note",
+            value: (row.value ?? "").trim() || row.fact_text,
+            factText: row.fact_text,
+            sourceRef: row.source_ref,
+            confidence: row.confidence,
+          },
+          0.75,
+        );
+        const res = insertFactTx(db, {
+          namespace,
+          visibility: nsVisibility,
+          subject: record.subject,
+          predicate: record.predicate,
+          value: record.value,
+          factText: record.factText,
+          sourceType: "dream_proposal_accept",
+          sourceRef: record.sourceRef ?? `dream:proposal:${pd.proposalId}`,
+          confidence: record.confidence,
+          validAt: nowStr,
+          nowMs,
+          explicitSupersede: true,
+        });
+        const r = db
+          .prepare(
+            "UPDATE memory_proposals SET status = 'accepted', decided_at = ?, decision_reason = ? WHERE id = ? AND status = 'pending'",
+          )
+          .run(nowStr, pd.reason, pd.proposalId);
+        if (Number(r.changes) !== 1) throw invalidOut(`proposalDecisions[${i}] failed to accept "${pd.proposalId}"`);
+        pendingMap.delete(pd.proposalId);
+        proposalsAccepted++;
+        changed = true;
+        if (!res.deduped) {
+          addedCount++;
+          activeMap.set(res.fact.id, res.fact);
+        }
+        for (const sid of res.supersededIds) {
+          activeMap.delete(sid);
+          supersededCount++;
+        }
+        proposalDecisionAudit.push({
+          proposalId: pd.proposalId,
+          decision: "accept",
+          reason: pd.reason,
+          factId: res.fact.id,
+          deduped: Boolean(res.deduped),
+        });
+      }
+    }
+
     // ---- Audit row, cursor advance, revision bump ----
     const tokens =
       tokensUsed !== undefined && tokensUsed !== null && Number.isFinite(Number(tokensUsed)) && Number(tokensUsed) >= 0
         ? Math.trunc(Number(tokensUsed))
         : estimateTokens(JSON.stringify(messages ?? [])) + estimateTokens(JSON.stringify(output ?? {}));
     const runId = randomId("dream");
+    // Keep the legacy `counts` shape byte-compatible when the new optional
+    // arrays are absent (existing tests deep-equal it).
     const counts = {
       added: addedCount,
       superseded: supersededCount,
@@ -1121,7 +1276,12 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       teamPromoted: teamPromotedCount,
       rejectedProposals: rejectedCount,
     };
-    const summary = JSON.stringify({
+    if (retracts.length > 0) counts.retracted = retractedCount;
+    if (proposalDecisions.length > 0) {
+      counts.proposalsAccepted = proposalsAccepted;
+      counts.proposalsRejected = proposalsRejected;
+    }
+    const summaryPayload = {
       counts,
       ops: {
         adds: adds.length,
@@ -1129,8 +1289,13 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
         merges: merges.length,
         team_promotions: teamPromotions.length,
         rejected_proposals: rejected.length,
+        ...(retracts.length > 0 ? { retracts: retracts.length } : {}),
+        ...(proposalDecisions.length > 0 ? { proposal_decisions: proposalDecisions.length } : {}),
       },
-    });
+      ...(retractAudit.length > 0 ? { retracts: retractAudit } : {}),
+      ...(proposalDecisionAudit.length > 0 ? { proposalDecisions: proposalDecisionAudit } : {}),
+    };
+    const summary = JSON.stringify(summaryPayload);
     db.prepare(
       `INSERT INTO memory_consolidation_runs
         (id, bot_key, trigger, started_at, finished_at, status, model, cursor_from, cursor_to,
@@ -1180,6 +1345,10 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       factsMerged: mergedCount,
       teamPromoted: teamPromotedCount,
       rejectedProposals: rejectedCount,
+      factsRetracted: retractedCount,
+      retractedFactIds,
+      proposalsAccepted,
+      proposalsRejected,
       tokensUsed: tokens,
       memoryRevision,
       cursor,
@@ -1198,6 +1367,8 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       cursorTo = null,
       model = null,
       tokensUsed = null,
+      retracts = undefined,
+      proposalDecisions = undefined,
     } = opts;
     if (typeof botKey !== "string" || !botKey.trim()) throw invalid("botKey must be a non-empty string");
     if (typeof consolidatorFn !== "function") throw invalid("consolidatorFn must be a function");
@@ -1246,6 +1417,8 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
           model,
           tokensUsed,
           messages,
+          retracts,
+          proposalDecisions,
         }),
       );
       lastActivityAt.set(key, nowMs);

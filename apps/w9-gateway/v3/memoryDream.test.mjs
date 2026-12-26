@@ -1897,3 +1897,140 @@ test("assembleBudgetedPromptContext skips recently injected unchanged facts via 
     close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Wave 2 / Slice M2 — Dream retracts & proposalDecisions
+// ---------------------------------------------------------------------------
+test("runDreamConsolidation applies retracts and proposalDecisions, records audit, and rolls back invalid decisions", async () => {
+  const clock = makeClock(T0);
+  const { store, engine, close } = makeEngine(clock);
+  try {
+    const ns = "bot:dream-m2";
+    const oldFact = engine.rememberFact({ namespace: ns, subject: "user", predicate: "city", value: "Shanghai", factText: "用户住在上海", sourceRef: "msg-1" });
+    const keepFact = engine.rememberFact({ namespace: ns, subject: "user", predicate: "drink", value: "tea", factText: "用户喜欢喝茶", sourceRef: "msg-2" });
+    const acceptProp = engine.submitProposal({ namespace: ns, branchId: "w1", subject: "user", predicate: "editor", value: "vim", factText: "用户使用 vim 编辑器", sourceRef: "w1:t1", confidence: 0.7 });
+    const rejectProp = engine.submitProposal({ namespace: ns, branchId: "w1", subject: "user", predicate: "pet", value: "dragon", factText: "用户养了一条龙", sourceRef: "w1:t2", confidence: 0.3 });
+    const revBefore = engine.getMemoryRevision(ns);
+
+    // Case A: retract + accept + reject in one consolidation (retracts passed via opts, decisions via output).
+    const result = await engine.runDreamConsolidation({
+      botKey: ns,
+      namespace: ns,
+      trigger: "manual",
+      messages: [{ id: "m1", role: "user", content: "hi" }],
+      retracts: [{ factId: oldFact.id, reason: "user moved away" }],
+      consolidatorFn: async () => ({
+        adds: [],
+        proposalDecisions: [
+          { proposalId: acceptProp.id, decision: "accept", reason: "confirmed by user" },
+          { proposalId: rejectProp.id, decision: "reject", reason: "hallucinated" },
+        ],
+      }),
+    });
+    assert.equal(result.skipped, false);
+    assert.equal(result.factsRetracted, 1);
+    assert.deepEqual(result.retractedFactIds, [oldFact.id]);
+    assert.equal(result.proposalsAccepted, 1);
+    assert.equal(result.proposalsRejected, 1);
+    assert.equal(result.counts.retracted, 1);
+    assert.equal(result.counts.proposalsAccepted, 1);
+    assert.equal(result.counts.proposalsRejected, 1);
+
+    const retracted = engine.getFact(oldFact.id);
+    assert.equal(retracted.status, "expired", "retract soft-invalidates (no physical delete)");
+    assert.ok(retracted.invalid_at && retracted.expired_at);
+    assert.equal(retracted.superseded_by, null);
+    assert.equal(engine.getFact(keepFact.id).status, "active", "unrelated facts stay active");
+
+    const acceptedRow = rows(store, "SELECT * FROM memory_proposals WHERE id = ?", acceptProp.id)[0];
+    assert.equal(acceptedRow.status, "accepted");
+    assert.equal(acceptedRow.decision_reason, "confirmed by user");
+    assert.ok(acceptedRow.decided_at);
+    const rejectedRow = rows(store, "SELECT * FROM memory_proposals WHERE id = ?", rejectProp.id)[0];
+    assert.equal(rejectedRow.status, "rejected");
+    assert.equal(rejectedRow.decision_reason, "hallucinated");
+    const activeAfter = engine.queryActiveFacts({ namespace: ns, query: "", limit: 50 });
+    assert.ok(activeAfter.some((f) => f.predicate === "editor" && f.value === "vim"), "accepted proposal lands as a fact");
+    assert.ok(!activeAfter.some((f) => f.predicate === "city"), "retracted fact is no longer active");
+    assert.ok(engine.getMemoryRevision(ns) > revBefore, "real changes bump memory revision");
+
+    // Audit record lives in memory_consolidation_runs.summary.
+    const runRow = rows(store, "SELECT * FROM memory_consolidation_runs WHERE id = ?", result.runId)[0];
+    const summary = JSON.parse(runRow.summary);
+    assert.equal(summary.ops.retracts, 1);
+    assert.equal(summary.ops.proposal_decisions, 2);
+    assert.deepEqual(summary.retracts, [{ factId: oldFact.id, reason: "user moved away", applied: true }]);
+    assert.equal(summary.proposalDecisions.length, 2);
+    assert.equal(summary.proposalDecisions[0].decision, "accept");
+    assert.equal(summary.proposalDecisions[1].decision, "reject");
+
+    // Case B: retracting a non-active / unknown fact rolls the whole batch back.
+    const batchProp = engine.submitProposal({ namespace: ns, branchId: "w1", subject: "user", predicate: "lang", value: "rust", factText: "用户使用 rust", sourceRef: "w1:t3" });
+    const revBeforeBad = engine.getMemoryRevision(ns);
+    await expectReject(
+      () =>
+        engine.runDreamConsolidation({
+          botKey: ns,
+          namespace: ns,
+          trigger: "manual",
+          messages: [],
+          consolidatorFn: async () => ({
+            adds: [{ subject: "user", predicate: "noise", value: "should-rollback", factText: "should rollback" }],
+            retracts: [{ factId: oldFact.id, reason: "already retracted" }],
+            proposalDecisions: [{ proposalId: batchProp.id, decision: "accept" }],
+          }),
+        }),
+      MEMORY_ERROR_CODES.DREAM_INVALID_OUTPUT,
+    );
+    assert.equal(engine.getMemoryRevision(ns), revBeforeBad, "failed batch must not bump revision");
+    assert.equal(rows(store, "SELECT status FROM memory_proposals WHERE id = ?", batchProp.id)[0].status, "pending");
+    assert.ok(
+      !engine.queryActiveFacts({ namespace: ns, query: "", limit: 50 }).some((f) => f.value === "should-rollback"),
+      "adds rolled back with the batch",
+    );
+
+    // Case C: invalid proposal decision (non-pending proposal) rejects the batch.
+    await expectReject(
+      () =>
+        engine.runDreamConsolidation({
+          botKey: ns,
+          namespace: ns,
+          trigger: "manual",
+          messages: [],
+          consolidatorFn: async () => ({
+            proposalDecisions: [{ proposalId: acceptProp.id, decision: "reject" }],
+          }),
+        }),
+      MEMORY_ERROR_CODES.DREAM_INVALID_OUTPUT,
+    );
+    // Case D: unknown decision value is rejected during shape validation.
+    await expectReject(
+      () =>
+        engine.runDreamConsolidation({
+          botKey: ns,
+          namespace: ns,
+          trigger: "manual",
+          messages: [],
+          consolidatorFn: async () => ({
+            proposalDecisions: [{ proposalId: batchProp.id, decision: "maybe" }],
+          }),
+        }),
+      MEMORY_ERROR_CODES.DREAM_INVALID_OUTPUT,
+    );
+
+    // Case E: legacy output (adds/supersedes only) keeps the exact legacy counts shape.
+    const legacy = await engine.runDreamConsolidation({
+      botKey: ns,
+      namespace: ns,
+      trigger: "manual",
+      messages: [],
+      consolidatorFn: async () => ({
+        adds: [{ subject: "user", predicate: "legacy", value: "yes", factText: "旧格式仍可用" }],
+      }),
+    });
+    assert.deepEqual(Object.keys(legacy.counts).sort(), ["added", "merged", "rejectedProposals", "superseded", "teamPromoted"]);
+    assert.equal(legacy.counts.added, 1);
+  } finally {
+    close();
+  }
+});

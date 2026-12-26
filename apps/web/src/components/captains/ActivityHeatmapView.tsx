@@ -47,7 +47,6 @@ interface TooltipState {
   readonly bottom: number;
 }
 
-const LEGEND_LEVELS = [0, 1, 2, 3, 4] as const;
 const SIZER_CELLS = Array.from({ length: HEATMAP_WEEKS * HEATMAP_DAYS_PER_WEEK }, (_, i) => i);
 const TOOLTIP_HALF_WIDTH = 82;
 const NAVIGATION_KEYS: ReadonlySet<string> = new Set<HeatmapNavigationKey>([
@@ -159,22 +158,17 @@ export const HeatmapGridBody = memo(function HeatmapGridBody({
           ),
         )}
       </div>
-      <div className="ah-legend-row">
-        {legendLeading ? <div className="ah-legend-leading">{legendLeading}</div> : null}
-        <div className="ah-legend" aria-hidden="true">
-          <span className="ah-legend-label">Less</span>
-          {LEGEND_LEVELS.map((level) => (
-            <span key={level} className="ah-legend-swatch" data-level={level} />
-          ))}
-          <span className="ah-legend-label">More</span>
+      {legendLeading ? (
+        <div className="ah-legend-row">
+          <div className="ah-legend-leading">{legendLeading}</div>
         </div>
-      </div>
+      ) : null}
     </div>
   );
 });
 
 /**
- * Invisible responsive height reference mirroring the 20-week grid + legend footprint so every
+ * Invisible responsive height reference mirroring the 20-week grid footprint so every
  * vertical carousel slide shares the exact same height without clipping or layout jump.
  */
 export const HeatmapCarouselSizer = memo(function HeatmapCarouselSizer() {
@@ -184,15 +178,6 @@ export const HeatmapCarouselSizer = memo(function HeatmapCarouselSizer() {
         {SIZER_CELLS.map((idx) => (
           <span key={idx} className="ah-cell" />
         ))}
-      </div>
-      <div className="ah-legend-row">
-        <div className="ah-legend">
-          <span className="ah-legend-label">Less</span>
-          {LEGEND_LEVELS.map((level) => (
-            <span key={level} className="ah-legend-swatch" data-level={level} />
-          ))}
-          <span className="ah-legend-label">More</span>
-        </div>
       </div>
     </div>
   );

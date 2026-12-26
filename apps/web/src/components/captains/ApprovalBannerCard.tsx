@@ -180,13 +180,25 @@ export function sortApprovalCards(cards: readonly V3ApprovalCard[]): V3ApprovalC
   });
 }
 
-function shouldAcceptIncoming(existing: V3ApprovalCard, incoming: V3ApprovalCard): boolean {
+export type ApprovalCardWithOptimistic = V3ApprovalCard & {
+  readonly optimistic?: boolean;
+};
+
+function shouldAcceptIncoming(
+  existing: ApprovalCardWithOptimistic,
+  incoming: ApprovalCardWithOptimistic,
+): boolean {
   if (existing === incoming) return false;
   const epochDelta = (incoming.runtimeEpoch ?? 0) - (existing.runtimeEpoch ?? 0);
   if (epochDelta !== 0) return epochDelta > 0;
   const revisionDelta = (incoming.revision ?? 0) - (existing.revision ?? 0);
   if (revisionDelta !== 0) return revisionDelta > 0;
-  // 同一 revision 下，绝不允许迟到的 pending 回声把已终态卡片「复活」。
+  // 同一 (runtimeEpoch, revision) 下，允许权威服务端卡片覆盖本地乐观终态，
+  // 避免服务端实际仍为 pending 时被本地乐观态误隐藏。
+  if (existing.optimistic === true && incoming.optimistic !== true) {
+    return true;
+  }
+  // 同一 revision 下，绝不允许迟到的 pending 回声把权威终态卡片「复活」。
   return !(existing.status !== "pending" && incoming.status === "pending");
 }
 
@@ -196,11 +208,11 @@ function shouldAcceptIncoming(existing: V3ApprovalCard, incoming: V3ApprovalCard
  * 无变化时返回原数组引用（便于 React 状态跳过重渲染）。
  */
 export function mergeApprovalCards(
-  current: readonly V3ApprovalCard[],
-  incoming: readonly V3ApprovalCard[],
-): V3ApprovalCard[] {
-  if (!incoming || incoming.length === 0) return current as V3ApprovalCard[];
-  const byId = new Map<string, V3ApprovalCard>();
+  current: readonly ApprovalCardWithOptimistic[],
+  incoming: readonly ApprovalCardWithOptimistic[],
+): ApprovalCardWithOptimistic[] {
+  if (!incoming || incoming.length === 0) return current as ApprovalCardWithOptimistic[];
+  const byId = new Map<string, ApprovalCardWithOptimistic>();
   for (const card of current ?? []) {
     if (card && typeof card.approvalId === "string" && card.approvalId) {
       byId.set(card.approvalId, card);
@@ -215,10 +227,13 @@ export function mergeApprovalCards(
       changed = true;
     }
   }
-  return changed ? [...byId.values()] : (current as V3ApprovalCard[]);
+  return changed ? [...byId.values()] : (current as ApprovalCardWithOptimistic[]);
 }
 
-function pruneStaleCards(cards: readonly V3ApprovalCard[], nowMs: number): V3ApprovalCard[] {
+function pruneStaleCards(
+  cards: readonly ApprovalCardWithOptimistic[],
+  nowMs: number,
+): ApprovalCardWithOptimistic[] {
   let changed = false;
   const next = cards.filter((card) => {
     const stale =
@@ -228,7 +243,7 @@ function pruneStaleCards(cards: readonly V3ApprovalCard[], nowMs: number): V3App
     if (stale) changed = true;
     return !stale;
   });
-  return changed ? next : (cards as V3ApprovalCard[]);
+  return changed ? next : (cards as ApprovalCardWithOptimistic[]);
 }
 
 function resolveDecisionSpecs(allowedDecisions: readonly string[] | undefined): DecisionSpec[] {
@@ -267,18 +282,22 @@ function extractApprovalCards(payload: unknown): V3ApprovalCard[] {
   return [];
 }
 
-function optimisticTerminalCard(card: V3ApprovalCard, decision: string): V3ApprovalCard {
+function optimisticTerminalCard(
+  card: V3ApprovalCard,
+  decision: string,
+): ApprovalCardWithOptimistic {
   const status: V3ApprovalCard["status"] = decision === "deny" ? "denied" : "allowed";
   return {
     ...card,
     status,
     decision,
     resolvedAtMs: Date.now(),
+    optimistic: true,
   };
 }
 
 interface DecisionResolution {
-  card: V3ApprovalCard | null;
+  card: ApprovalCardWithOptimistic | null;
   error: string | null;
 }
 
@@ -394,6 +413,8 @@ export interface ApprovalCardItemProps {
   onRetry?: (() => void) | undefined;
   /** 点击「跳到来源线程」。 */
   onJumpToSource?: ((sourceSessionKey: string) => void) | undefined;
+  /** 可选：把原始 `card.botKey` 映射为 Bot 昵称（未命中时回退原始 botKey）。 */
+  botNameMap?: Readonly<Record<string, string>> | undefined;
   className?: string | undefined;
 }
 
@@ -421,6 +442,7 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
     onDecide,
     onRetry,
     onJumpToSource,
+    botNameMap,
     className,
   } = props;
 
@@ -437,6 +459,7 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
   const statusMeta = STATUS_META[effectiveStatus];
 
   const title = presentation.title?.trim() || card.kind?.trim() || "待确认操作";
+  const botLabel = card.botKey ? (botNameMap?.[card.botKey]?.trim() || card.botKey) : "";
   const summary = presentation.summary?.trim() || "";
   const command = presentation.command?.trim() || "";
   const host = presentation.host?.trim() || "";
@@ -529,8 +552,11 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
         {card.botKey || canJump ? (
           <div className="flex flex-wrap items-center gap-1.5">
             {card.botKey ? (
-              <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
-                {card.botKey}
+              <span
+                title={botLabel !== card.botKey ? card.botKey : undefined}
+                className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+              >
+                {botLabel}
               </span>
             ) : null}
             {canJump && onJumpToSource ? (
@@ -686,8 +712,11 @@ export interface ApprovalBannerTrayProps {
   sessionKey: string;
   className?: string | undefined;
   onJumpToSource?: ((sourceSessionKey: string) => void) | undefined;
+  readonly onDecided?: ((approvalId: string, decision: string) => void) | undefined;
   /** 初始卡片快照（纯展示与测试用）；后续仍以实时订阅为准。 */
   initialCards?: readonly V3ApprovalCard[] | undefined;
+  /** 可选：把原始 `card.botKey` 映射为 Bot 昵称。 */
+  botNameMap?: Readonly<Record<string, string>> | undefined;
 }
 
 interface ApprovalCardError {
@@ -703,7 +732,7 @@ interface ApprovalCardError {
  * - 决策请求携带 `expectedRequestBinding` 与 `resolvedRole: "operator-ui"`，乐观禁用防双击。
  */
 export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
-  const { sessionKey, className, onJumpToSource, initialCards } = props;
+  const { sessionKey, className, onJumpToSource, onDecided, initialCards, botNameMap } = props;
 
   const initialCardsRef = useRef<readonly V3ApprovalCard[] | undefined>(initialCards);
   initialCardsRef.current = initialCards;
@@ -711,7 +740,7 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
   const mountedRef = useRef(true);
   const busyRef = useRef<Set<string>>(new Set());
 
-  const [cards, setCards] = useState<V3ApprovalCard[]>(() =>
+  const [cards, setCards] = useState<ApprovalCardWithOptimistic[]>(() =>
     mergeApprovalCards([], initialCards ?? []),
   );
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -836,6 +865,8 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
             ...previous,
             [approvalId]: { message: errorMessage, decision },
           }));
+        } else {
+          onDecided?.(approvalId, decision);
         }
       } catch (error) {
         if (!mountedRef.current) return;
@@ -850,7 +881,7 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
         }
       }
     })();
-  }, []);
+  }, [onDecided]);
 
   const pendingCount = pendingCards.length;
   if (pendingCount === 0 || visibleCards.length === 0) return null;
@@ -883,7 +914,7 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
           </span>
           <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
             <span className="font-semibold text-[13px] text-amber-950 tracking-tight dark:text-amber-50">
-              Needs You
+              待你确认
             </span>
             <span aria-hidden="true" className="text-amber-700/60 dark:text-amber-200/50">
               ·
@@ -938,6 +969,7 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
                       : undefined
                   }
                   onJumpToSource={onJumpToSource}
+                  botNameMap={botNameMap}
                 />
               );
             })}

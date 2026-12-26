@@ -7,9 +7,9 @@
  *   - ~/lib/utils 的 `cn`
  *
  * 导出的公开 API：
- *   - `MissionKanbanBoard`：自动拉取 + 轮询 `fetchV3KanbanBoard()` 的 5 列看板。
+ *   - `MissionKanbanBoard`：自动拉取 + 轮询 `fetchV3KanbanBoard()` 的 5 列看板（含右侧任务详情抽屉）。
  *   - `FloatingTaskDock`：按 `groupLabel` 分组折叠的轻量任务坞，默认折叠精简态。
- *   - `summarizeKanbanCounts` / `groupDockTasksByLabel`：纯函数，供复用与测试。
+ *   - `summarizeKanbanCounts` / `groupDockTasksByLabel` / `taskPriorityLabel`：纯函数，供复用与测试。
  *
  * 说明：看板快捷操作的 operator 身份（claim / review / unfreeze）当前以本地常量
  * `OPERATOR_ID` / `OPERATOR_ROLE` 占位，见下方常量定义注释。
@@ -25,8 +25,10 @@ import {
   GitBranchIcon,
   LoaderCircleIcon,
   PlayIcon,
+  PlusIcon,
   RefreshCwIcon,
   RotateCwIcon,
+  Trash2Icon,
   Undo2Icon,
   UserPlusIcon,
   UserRoundIcon,
@@ -45,10 +47,15 @@ import { cn } from "~/lib/utils";
 import { ApprovalBannerTray } from "./ApprovalBannerCard";
 import {
   claimV3Task,
+  createV3Task,
+  deleteV3Task,
   fetchV3KanbanBoard,
   reviewV3Task,
   shouldAutoDismissDockTask,
+  transitionV3Task,
   unfreezeV3Task,
+  updateV3Task,
+  requestV3Approval,
   type V3DockTask,
   type V3KanbanBoard,
   type V3TaskItem,
@@ -69,16 +76,15 @@ type KanbanColumnKey = "building" | "validating" | "needs_review" | "ready" | "a
 interface KanbanColumnDef {
   readonly key: KanbanColumnKey;
   readonly label: string;
-  readonly hint: string;
 }
 
 /** 冻结的 5 列泳道（顺序即渲染顺序）。 */
 const KANBAN_COLUMNS: readonly KanbanColumnDef[] = [
-  { key: "building", label: "执行中", hint: "Building" },
-  { key: "validating", label: "验证中", hint: "Validating" },
-  { key: "needs_review", label: "待审批 / 阻塞", hint: "Needs review" },
-  { key: "ready", label: "可合并", hint: "Ready" },
-  { key: "archive", label: "已归档", hint: "Archive" },
+  { key: "building", label: "执行中" },
+  { key: "validating", label: "验证中" },
+  { key: "needs_review", label: "待审批 / 阻塞" },
+  { key: "ready", label: "可合并" },
+  { key: "archive", label: "已归档" },
 ];
 
 const EMPTY_TASKS: readonly V3TaskItem[] = [];
@@ -103,6 +109,65 @@ const DECISION_STATUS_LABELS: Readonly<Record<string, string>> = {
   spec_conflict: "规格冲突",
 };
 
+const PRIORITY_OPTIONS: ReadonlyArray<{ readonly value: number; readonly label: "高" | "中" | "低" }> = [
+  { value: 10, label: "高" },
+  { value: 50, label: "中" },
+  { value: 90, label: "低" },
+];
+
+type TransitionTone = "default" | "success" | "warning" | "danger";
+
+interface TaskTransitionOption {
+  readonly status: string;
+  readonly label: string;
+  readonly tone: TransitionTone;
+}
+
+/** 与网关 `TASK_TRANSITIONS` 对齐的可选下一状态（顺序即按钮顺序）。 */
+const TASK_NEXT_TRANSITIONS: Readonly<Record<string, readonly TaskTransitionOption[]>> = {
+  planned: [
+    { status: "prepared", label: "标记就绪", tone: "default" },
+    { status: "assigned", label: "已指派", tone: "default" },
+    { status: "in_progress", label: "开始执行", tone: "success" },
+    { status: "submitted", label: "提交验收", tone: "success" },
+    { status: "cancelled", label: "取消任务", tone: "danger" },
+  ],
+  prepared: [
+    { status: "assigned", label: "已指派", tone: "default" },
+    { status: "cancelled", label: "取消任务", tone: "danger" },
+  ],
+  assigned: [
+    { status: "in_progress", label: "开始执行", tone: "success" },
+    { status: "submitted", label: "提交验收", tone: "success" },
+    { status: "cancelled", label: "取消任务", tone: "danger" },
+  ],
+  in_progress: [
+    { status: "submitted", label: "提交验收", tone: "success" },
+    { status: "blocked", label: "标记阻塞", tone: "warning" },
+    { status: "cancelled", label: "取消任务", tone: "danger" },
+  ],
+  submitted: [
+    { status: "completed", label: "通过验收", tone: "success" },
+    { status: "revision", label: "退回修改", tone: "warning" },
+    { status: "blocked", label: "标记阻塞", tone: "warning" },
+    { status: "cancelled", label: "取消任务", tone: "danger" },
+  ],
+  completed: [],
+  revision: [],
+  blocked: [],
+  cancelled: [],
+};
+
+/** 看板可选的 Bot 选项（由宿主 Dock 注入）。 */
+export interface KanbanBotOption {
+  readonly botId: string;
+  readonly displayName: string;
+  readonly handle?: string | undefined;
+  readonly threadId?: string | undefined;
+  readonly hostId?: string | undefined;
+  readonly roleSnapshot?: string | undefined;
+}
+
 function taskStatusLabel(status: string): string {
   return TASK_STATUS_LABELS[status] ?? status;
 }
@@ -113,6 +178,36 @@ function decisionStatusLabel(status: string): string {
 
 function isBlockingDecision(status: string): boolean {
   return status === "frozen" || status === "blocked";
+}
+
+/** 把数值优先级映射为直观的「高 / 中 / 低」（高=10 / 中=50 / 低=90）。 */
+export function taskPriorityLabel(priority: number): "高" | "中" | "低" {
+  if (!Number.isFinite(priority) || priority <= 0) return "中";
+  if (priority <= 25) return "高";
+  if (priority <= 65) return "中";
+  return "低";
+}
+
+function nearestPriorityOption(priority: number): number {
+  if (!Number.isFinite(priority) || priority <= 0) return 50;
+  if (priority <= 25) return 10;
+  if (priority <= 65) return 50;
+  return 90;
+}
+
+function effectiveAssignee(task: V3TaskItem): string {
+  return (task.assignee || task.assigneeBotId || "").trim();
+}
+
+/** 认领人展示名：`operator-ui` → 「我」，其余 botKey 经 availableBots 映射为昵称。 */
+export function formatAssigneeLabel(
+  assignee: string | null | undefined,
+  botNameById?: ReadonlyMap<string, string>,
+): string {
+  const key = typeof assignee === "string" ? assignee.trim() : "";
+  if (!key) return "未认领";
+  if (key === "operator-ui") return "我";
+  return botNameById?.get(key) ?? key;
 }
 
 /** 对齐网关 `prProgressLevel`：值越小越阻塞（most-behind）。 */
@@ -258,6 +353,25 @@ function StatusBadge(props: { readonly status: string }) {
   );
 }
 
+function PriorityBadge(props: { readonly priority: number }) {
+  const label = taskPriorityLabel(props.priority);
+  return (
+    <span
+      title={`优先级：${label}`}
+      className={cn(
+        "inline-flex shrink-0 items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium",
+        label === "高"
+          ? "border-red-500/40 bg-red-500/10 text-red-600 dark:text-red-400"
+          : label === "中"
+            ? "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400"
+            : "border-border/60 bg-muted/60 text-muted-foreground",
+      )}
+    >
+      {label}
+    </span>
+  );
+}
+
 function DecisionBadge(props: { readonly decisionStatus: string }) {
   const { decisionStatus } = props;
   if (!decisionStatus || decisionStatus === "open" || decisionStatus === "none") return null;
@@ -279,7 +393,7 @@ function DecisionBadge(props: { readonly decisionStatus: string }) {
 
 function QuickAction(props: {
   readonly label: string;
-  readonly tone: "default" | "success" | "warning";
+  readonly tone: "default" | "success" | "warning" | "danger";
   readonly disabled?: boolean | undefined;
   readonly busy?: boolean | undefined;
   readonly onClick: () => void;
@@ -301,6 +415,8 @@ function QuickAction(props: {
           "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500/15 dark:text-emerald-400",
         tone === "warning" &&
           "border-amber-500/40 bg-amber-500/10 text-amber-600 hover:bg-amber-500/15 dark:text-amber-400",
+        tone === "danger" &&
+          "border-red-500/40 bg-red-500/10 text-red-600 hover:bg-red-500/15 dark:text-red-400",
         tone === "default" &&
           "border-border/70 bg-background text-muted-foreground hover:bg-accent hover:text-foreground",
       )}
@@ -315,30 +431,39 @@ function TaskCard(props: {
   readonly task: V3TaskItem;
   readonly busy: boolean;
   readonly claimable: boolean;
+  readonly selected: boolean;
+  readonly assigneeLabel: string;
+  readonly rejecting: boolean;
+  readonly rejectReason: string;
   readonly onSelect?: ((task: V3TaskItem) => void) | undefined;
   readonly onApprove: (task: V3TaskItem) => void;
   readonly onReject: (task: V3TaskItem) => void;
+  readonly onRejectReasonChange: (value: string) => void;
+  readonly onRejectSubmit: (task: V3TaskItem) => void;
+  readonly onRejectCancel: () => void;
   readonly onUnfreeze: (task: V3TaskItem) => void;
   readonly onClaim: (task: V3TaskItem) => void;
 }) {
-  const { task, busy, claimable, onSelect } = props;
+  const { task, busy, claimable, onSelect, selected, assigneeLabel, rejecting, rejectReason } = props;
   const isSubmitted = task.status === "submitted";
   const isFrozen = task.decisionStatus === "frozen";
-  const showClaim = claimable && !task.assignee;
+  const showClaim = claimable && !effectiveAssignee(task);
 
   return (
     <article
+      data-task-card={task.taskId}
       {...(onSelect ? { onClick: () => onSelect(task) } : {})}
       className={cn(
         "rounded-lg border border-border/60 bg-card p-2.5 text-left transition-colors",
         onSelect ? "cursor-pointer hover:border-border" : undefined,
+        selected && "border-primary/50 ring-1 ring-primary/40",
       )}
     >
       <div className="flex items-start gap-1.5">
-        <h4 className="min-w-0 flex-1 truncate text-xs font-medium text-foreground" dir="auto">
+        <h4 className="min-w-0 flex-1 truncate text-xs font-medium text-foreground" dir="auto" title={task.title}>
           {task.title}
         </h4>
-        <span className="shrink-0 text-[10px] text-muted-foreground">P{task.priority}</span>
+        <PriorityBadge priority={task.priority} />
       </div>
 
       <div className="mt-1.5 flex flex-wrap items-center gap-1">
@@ -346,7 +471,7 @@ function TaskCard(props: {
         <DecisionBadge decisionStatus={task.decisionStatus} />
         <span className="inline-flex items-center gap-0.5 text-[10px] text-muted-foreground">
           <UserRoundIcon className="size-2.5" />
-          {task.assignee || "未认领"}
+          {assigneeLabel}
         </span>
       </div>
 
@@ -361,7 +486,7 @@ function TaskCard(props: {
               label="通过验收"
               tone="success"
               disabled={busy}
-              busy={busy}
+              busy={busy && !rejecting}
               onClick={() => props.onApprove(task)}
             >
               <CheckIcon className="size-3" />
@@ -370,7 +495,6 @@ function TaskCard(props: {
               label="退回修改"
               tone="default"
               disabled={busy}
-              busy={busy}
               onClick={() => props.onReject(task)}
             >
               <Undo2Icon className="size-3" />
@@ -379,13 +503,23 @@ function TaskCard(props: {
         ) : null}
         {isFrozen ? (
           <QuickAction
-            label="解冻"
-            tone="warning"
-            disabled={busy}
-            busy={busy}
+            label={
+              task.allowedApprovalId
+                ? "确认解冻"
+                : task.pendingApprovalId
+                  ? "等待上方审批"
+                  : "申请解冻"
+            }
+            tone={task.allowedApprovalId ? "success" : "warning"}
+            disabled={busy || Boolean(task.pendingApprovalId && !task.allowedApprovalId)}
+            busy={busy && !rejecting}
             onClick={() => props.onUnfreeze(task)}
           >
-            <PlayIcon className="size-3" />
+            {task.pendingApprovalId && !task.allowedApprovalId ? (
+              <CircleAlertIcon className="size-3" />
+            ) : (
+              <PlayIcon className="size-3" />
+            )}
           </QuickAction>
         ) : null}
         {showClaim ? (
@@ -393,14 +527,100 @@ function TaskCard(props: {
             label="认领"
             tone="default"
             disabled={busy}
-            busy={busy}
+            busy={busy && !rejecting}
             onClick={() => props.onClaim(task)}
           >
             <UserPlusIcon className="size-3" />
           </QuickAction>
         ) : null}
       </div>
+
+      {rejecting ? (
+        <div
+          className="mt-2 flex items-center gap-1"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <input
+            type="text"
+            autoFocus
+            value={rejectReason}
+            onChange={(event) => props.onRejectReasonChange(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (event.key === "Enter") {
+                event.preventDefault();
+                props.onRejectSubmit(task);
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                event.nativeEvent.stopImmediatePropagation();
+                props.onRejectCancel();
+              }
+            }}
+            placeholder="退回原因（可选）"
+            aria-label="退回原因"
+            disabled={busy}
+            className="h-6 min-w-0 flex-1 rounded-md border border-border/70 bg-background px-1.5 text-[11px] text-foreground outline-none focus:ring-2 focus:ring-ring"
+          />
+          <button
+            type="button"
+            disabled={busy}
+            onClick={(event) => {
+              event.stopPropagation();
+              props.onRejectSubmit(task);
+            }}
+            className="h-6 cursor-pointer rounded-md bg-destructive px-2 text-[11px] font-medium text-destructive-foreground disabled:opacity-50"
+          >
+            确认退回
+          </button>
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              props.onRejectCancel();
+            }}
+            className="h-6 cursor-pointer rounded-md px-1.5 text-[11px] text-muted-foreground hover:bg-accent"
+          >
+            取消
+          </button>
+        </div>
+      ) : null}
     </article>
+  );
+}
+
+function TransitionButton(props: {
+  readonly option: TaskTransitionOption;
+  readonly busy: boolean;
+  readonly onClick: () => void;
+}) {
+  const { option, busy, onClick } = props;
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      onClick={onClick}
+      className={cn(
+        "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+        option.tone === "success" &&
+          "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500/15 dark:text-emerald-400",
+        option.tone === "warning" &&
+          "border-amber-500/40 bg-amber-500/10 text-amber-600 hover:bg-amber-500/15 dark:text-amber-400",
+        option.tone === "danger" &&
+          "border-red-500/40 bg-red-500/10 text-red-600 hover:bg-red-500/15 dark:text-red-400",
+        option.tone === "default" &&
+          "border-border/70 bg-background text-muted-foreground hover:bg-accent hover:text-foreground",
+      )}
+    >
+      {option.status === "completed" ? (
+        <CheckIcon className="size-3" />
+      ) : option.status === "cancelled" ? (
+        <XIcon className="size-3" />
+      ) : (
+        <PlayIcon className="size-3" />
+      )}
+      <span>{option.label}</span>
+    </button>
   );
 }
 
@@ -410,11 +630,13 @@ function TaskCard(props: {
 
 export function MissionKanbanBoard(props: {
   readonly operatorId?: string | undefined;
-  readonly operatorRole?: "operator" | "owner" | undefined;
+  readonly operatorRole?: "operator" | undefined;
   readonly onClose?: (() => void) | undefined;
   readonly onSelectTask?: ((task: V3TaskItem) => void) | undefined;
   readonly pollIntervalMs?: number | undefined;
   readonly className?: string | undefined;
+  readonly availableBots?: ReadonlyArray<KanbanBotOption> | undefined;
+  readonly onJumpToBot?: ((botKey: string) => void) | undefined;
 }) {
   const {
     operatorId = "operator-ui",
@@ -423,6 +645,8 @@ export function MissionKanbanBoard(props: {
     onSelectTask,
     pollIntervalMs,
     className,
+    availableBots,
+    onJumpToBot,
   } = props;
 
   const [board, setBoard] = useState<V3KanbanBoard | null>(null);
@@ -431,7 +655,42 @@ export function MissionKanbanBoard(props: {
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyTaskIds, setBusyTaskIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newTaskTitle, setNewTaskTitle] = useState("");
+  const [newTaskDescription, setNewTaskDescription] = useState("");
+  const [newTaskAssignee, setNewTaskAssignee] = useState("");
+  const [newTaskPriority, setNewTaskPriority] = useState(50);
+  const [creatingTask, setCreatingTask] = useState(false);
+  const [rejectingTaskId, setRejectingTaskId] = useState<string | null>(null);
+  const [rejectReason, setRejectReason] = useState("");
+  const [assigneeFilter, setAssigneeFilter] = useState<string | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [drawerBusy, setDrawerBusy] = useState(false);
+  const [drawerError, setDrawerError] = useState<string | null>(null);
+  const [confirmDeleteSelected, setConfirmDeleteSelected] = useState(false);
+  const [editTitle, setEditTitle] = useState("");
+  const [editSpec, setEditSpec] = useState("");
+  const [editAssignee, setEditAssignee] = useState("");
+  const [editPriority, setEditPriority] = useState(50);
   const mountedRef = useRef(true);
+  const loadGenRef = useRef(0);
+
+  const botOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const list: KanbanBotOption[] = [];
+    for (const bot of availableBots ?? []) {
+      const botId = bot.botId.trim();
+      if (!botId || seen.has(botId)) continue;
+      seen.add(botId);
+      list.push({ ...bot, botId, displayName: bot.displayName.trim() || botId });
+    }
+    return list;
+  }, [availableBots]);
+  const botNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const bot of botOptions) map.set(bot.botId, bot.displayName);
+    return map;
+  }, [botOptions]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -441,20 +700,21 @@ export function MissionKanbanBoard(props: {
   }, []);
 
   const load = useCallback(async (kind: "initial" | "refresh" | "poll") => {
+    const gen = ++loadGenRef.current;
     if (kind === "initial") setLoading(true);
     if (kind === "refresh") setRefreshing(true);
     try {
       const next = await fetchV3KanbanBoard();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || gen !== loadGenRef.current) return;
       setBoard(next);
       setError(null);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || gen !== loadGenRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (!mountedRef.current) return;
-      if (kind === "initial") setLoading(false);
-      if (kind === "refresh") setRefreshing(false);
+      if (!mountedRef.current || gen !== loadGenRef.current) return;
+      setLoading(false);
+      setRefreshing(false);
     }
   }, []);
 
@@ -499,30 +759,64 @@ export function MissionKanbanBoard(props: {
     [operatorId, operatorRole, withBusy],
   );
 
-  const handleReject = useCallback(
+  const openReject = useCallback((task: V3TaskItem) => {
+    setRejectingTaskId(task.taskId);
+    setRejectReason("");
+  }, []);
+
+  const cancelReject = useCallback(() => {
+    setRejectingTaskId(null);
+    setRejectReason("");
+  }, []);
+
+  const submitReject = useCallback(
     (task: V3TaskItem) => {
+      const reason = rejectReason.trim() || "operator rejected for rework";
+      setRejectingTaskId(null);
+      setRejectReason("");
       void withBusy(task.taskId, () =>
         reviewV3Task(task.taskId, {
           reviewerId: operatorId,
           reviewerRole: operatorRole,
           submissionId: task.submissionId ?? "",
           approve: false,
-          reason: "operator rejected for rework",
+          reason,
         }),
       );
     },
-    [operatorId, operatorRole, withBusy],
+    [operatorId, operatorRole, rejectReason, withBusy],
   );
 
+  // Frozen task three-state real approval flow:
+  //   1. 申请解冻  → POST /api/v3/approvals (kind: "task.unfreeze", sourceSessionKey: "board:global")
+  //   2. 等待上方审批 → board shows pendingApprovalId; ApprovalBannerTray("board:global") lets a human decide it
+  //   3. 确认解冻  → POST /api/v3/tasks/:taskId/unfreeze with task.allowedApprovalId
+  // `withBusy` refreshes the board (and thus pendingApprovalId / allowedApprovalId) as soon as
+  // each request resolves; approvals themselves stream live through ApprovalBannerTray.
   const handleUnfreeze = useCallback(
     (task: V3TaskItem) => {
-      void withBusy(task.taskId, () =>
-        unfreezeV3Task(task.taskId, {
-          humanActor: { id: operatorId, role: operatorRole },
-          // 占位：真实 approvalId 应由人类审批流（ApprovalBannerTray 的 allow 决策）下发。
-          approvalId: `human-approval:${task.taskId}`,
-        }),
-      );
+      if (!task.allowedApprovalId && task.pendingApprovalId) return;
+      void withBusy(task.taskId, async () => {
+        if (task.allowedApprovalId) {
+          await unfreezeV3Task(task.taskId, {
+            humanActor: { id: operatorId, role: operatorRole },
+            approvalId: task.allowedApprovalId,
+          });
+          return;
+        }
+        await requestV3Approval({
+          kind: "task.unfreeze",
+          botKey: task.assignee?.trim() || "board",
+          sourceSessionKey: "board:global",
+          actionType: "task.unfreeze",
+          targetId: task.taskId,
+          taskId: task.taskId,
+          summary: "该任务因连续停滞被冻结，需要人工确认后解冻继续执行。",
+          riskLevel: "high",
+          actionPayload: { taskId: task.taskId },
+          presentation: { title: `解冻任务「${task.title}」` },
+        });
+      });
     },
     [operatorId, operatorRole, withBusy],
   );
@@ -534,16 +828,188 @@ export function MissionKanbanBoard(props: {
     [operatorId, withBusy],
   );
 
+  const handleCreateTask = useCallback(async () => {
+    const title = newTaskTitle.trim();
+    if (!title || creatingTask) return;
+    setCreatingTask(true);
+    setActionError(null);
+    try {
+      const description = newTaskDescription.trim();
+      await createV3Task({
+        title,
+        ...(description ? { description } : {}),
+        ...(newTaskAssignee ? { assigneeBotId: newTaskAssignee } : {}),
+        priority: newTaskPriority,
+      });
+      if (!mountedRef.current) return;
+      setNewTaskTitle("");
+      setNewTaskDescription("");
+      setNewTaskAssignee("");
+      setNewTaskPriority(50);
+      setCreateOpen(false);
+      await load("refresh");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) setCreatingTask(false);
+    }
+  }, [creatingTask, load, newTaskAssignee, newTaskDescription, newTaskPriority, newTaskTitle]);
+
   const counts = useMemo(() => (board ? summarizeKanbanCounts(board) : null), [board]);
+
+  const selectedTask = useMemo(() => {
+    if (!selectedTaskId || !board) return null;
+    for (const column of KANBAN_COLUMNS) {
+      const found = (board[column.key] ?? EMPTY_TASKS).find((task) => task.taskId === selectedTaskId);
+      if (found) return found;
+    }
+    return null;
+  }, [board, selectedTaskId]);
+
+  const selectedTaskRowVersion = selectedTask?.rowVersion;
+  const selectedTaskUpdatedAtMs = selectedTask?.updatedAtMs;
+  useEffect(() => {
+    if (!selectedTaskId) {
+      setDrawerError(null);
+      setConfirmDeleteSelected(false);
+      return;
+    }
+    const task = board
+      ? KANBAN_COLUMNS.flatMap((column) => board[column.key] ?? EMPTY_TASKS).find(
+          (item) => item.taskId === selectedTaskId,
+        )
+      : undefined;
+    if (!task) return;
+    setEditTitle(task.title);
+    setEditSpec(task.spec ?? "");
+    setEditAssignee(effectiveAssignee(task));
+    setEditPriority(nearestPriorityOption(task.priority));
+    setDrawerError(null);
+    setConfirmDeleteSelected(false);
+    // Only re-sync the editable draft when switching task or when the server row actually changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedTaskId, selectedTaskRowVersion, selectedTaskUpdatedAtMs]);
+
+  const handleSelectTask = useCallback(
+    (task: V3TaskItem) => {
+      setSelectedTaskId(task.taskId);
+      onSelectTask?.(task);
+    },
+    [onSelectTask],
+  );
+
+  const runDrawerAction = useCallback(
+    async (taskId: string, action: () => Promise<unknown>) => {
+      setDrawerBusy(true);
+      setDrawerError(null);
+      try {
+        await action();
+        await load("poll");
+      } catch (err) {
+        setDrawerError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (mountedRef.current) setDrawerBusy(false);
+      }
+    },
+    [load],
+  );
+
+  const saveTaskEdits = useCallback(() => {
+    if (!selectedTask || drawerBusy) return;
+    const title = editTitle.trim();
+    if (!title) {
+      setDrawerError("任务标题不能为空");
+      return;
+    }
+    const assignee = editAssignee.trim() || null;
+    void runDrawerAction(selectedTask.taskId, () =>
+      updateV3Task(selectedTask.taskId, {
+        title,
+        spec: editSpec,
+        assignee,
+        priority: editPriority,
+      }),
+    );
+  }, [drawerBusy, editAssignee, editPriority, editSpec, editTitle, runDrawerAction, selectedTask]);
+
+  const runTransition = useCallback(
+    (toStatus: string) => {
+      if (!selectedTask || drawerBusy) return;
+      void runDrawerAction(selectedTask.taskId, () =>
+        transitionV3Task(selectedTask.taskId, { toStatus, actor: operatorId }),
+      );
+    },
+    [drawerBusy, operatorId, runDrawerAction, selectedTask],
+  );
+
+  const removeSelectedTask = useCallback(async () => {
+    if (!selectedTask || drawerBusy) return;
+    const taskId = selectedTask.taskId;
+    setDrawerBusy(true);
+    setDrawerError(null);
+    try {
+      await deleteV3Task(taskId);
+      if (!mountedRef.current) return;
+      setSelectedTaskId(null);
+      setConfirmDeleteSelected(false);
+      await load("poll");
+    } catch (err) {
+      if (mountedRef.current) setDrawerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) setDrawerBusy(false);
+    }
+  }, [drawerBusy, load, selectedTask]);
+
+  const filteredCount = useMemo(() => {
+    if (!board) return 0;
+    if (!assigneeFilter) return summarizeKanbanCounts(board).total;
+    let total = 0;
+    for (const column of KANBAN_COLUMNS) {
+      for (const task of board[column.key] ?? EMPTY_TASKS) {
+        if (effectiveAssignee(task) === assigneeFilter) total += 1;
+      }
+    }
+    return total;
+  }, [assigneeFilter, board]);
+
+  const editDirty =
+    selectedTask !== null &&
+    (editTitle.trim() !== selectedTask.title ||
+      editSpec !== (selectedTask.spec ?? "") ||
+      (editAssignee.trim() || null) !== (effectiveAssignee(selectedTask) || null) ||
+      editPriority !== nearestPriorityOption(selectedTask.priority));
+
+  const selectedTransitions = selectedTask ? (TASK_NEXT_TRANSITIONS[selectedTask.status] ?? []) : [];
+  const selectedAssignee = selectedTask ? effectiveAssignee(selectedTask) : "";
+  const selectedAssigneeLabel = formatAssigneeLabel(selectedAssignee, botNameById);
+  const canJumpToAssignee = Boolean(
+    selectedAssignee && onJumpToBot && (selectedAssignee !== "operator-ui" || botNameById.has(selectedAssignee)),
+  );
 
   return (
     <div className={cn("flex h-full min-h-0 flex-col", className)}>
       <header className="flex items-center gap-2 border-b border-border/60 px-3 py-2">
         <h2 className="text-sm font-semibold text-foreground">幕僚长看板</h2>
         {counts ? (
-          <span className="text-xs text-muted-foreground">{counts.total} 项任务</span>
+          <span className="text-xs text-muted-foreground">
+            {assigneeFilter ? `${filteredCount} / ${counts.total} 项任务` : `${counts.total} 项任务`}
+          </span>
         ) : null}
         <div className="ml-auto flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setCreateOpen((open) => !open)}
+            className={cn(
+              "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors",
+              createOpen
+                ? "border-primary/40 bg-primary/10 text-primary"
+                : "border-border/70 bg-background text-foreground hover:bg-accent",
+            )}
+          >
+            <PlusIcon className="size-3.5" />
+            <span>新建任务</span>
+          </button>
           <button
             type="button"
             title="刷新"
@@ -568,8 +1034,134 @@ export function MissionKanbanBoard(props: {
         </div>
       </header>
 
+      {botOptions.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-1 border-b border-border/50 px-3 py-1.5">
+          <span className="mr-0.5 text-[11px] text-muted-foreground">按 Bot 筛选</span>
+          <button
+            type="button"
+            aria-pressed={assigneeFilter === null}
+            onClick={() => setAssigneeFilter(null)}
+            className={cn(
+              "inline-flex h-5 cursor-pointer items-center rounded-full border px-2 text-[11px] transition-colors",
+              assigneeFilter === null
+                ? "border-primary/50 bg-primary/10 text-primary"
+                : "border-border/70 bg-background text-muted-foreground hover:bg-accent hover:text-foreground",
+            )}
+          >
+            全部
+          </button>
+          {botOptions.map((bot) => (
+            <button
+              key={bot.botId}
+              type="button"
+              aria-pressed={assigneeFilter === bot.botId}
+              onClick={() =>
+                setAssigneeFilter((current) => (current === bot.botId ? null : bot.botId))
+              }
+              className={cn(
+                "inline-flex h-5 cursor-pointer items-center rounded-full border px-2 text-[11px] transition-colors",
+                assigneeFilter === bot.botId
+                  ? "border-primary/50 bg-primary/10 text-primary"
+                  : "border-border/70 bg-background text-muted-foreground hover:bg-accent hover:text-foreground",
+              )}
+            >
+              {bot.displayName}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {createOpen ? (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void handleCreateTask();
+          }}
+          className="mx-3 mt-2 flex flex-col gap-2 rounded-lg border border-border/70 bg-muted/25 p-2.5"
+        >
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              autoFocus
+              value={newTaskTitle}
+              onChange={(event) => setNewTaskTitle(event.target.value)}
+              placeholder="输入任务标题（必填）"
+              aria-label="新任务标题"
+              disabled={creatingTask}
+              className="h-7 min-w-0 flex-1 rounded-md border border-border/70 bg-background px-2 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring"
+            />
+            <button
+              type="submit"
+              disabled={creatingTask || !newTaskTitle.trim()}
+              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {creatingTask ? <LoaderCircleIcon className="size-3 animate-spin" /> : null}
+              <span>{creatingTask ? "创建中…" : "创建"}</span>
+            </button>
+            <button
+              type="button"
+              disabled={creatingTask}
+              onClick={() => setCreateOpen(false)}
+              className="inline-flex h-7 cursor-pointer items-center rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+            >
+              取消
+            </button>
+          </div>
+          <textarea
+            rows={2}
+            value={newTaskDescription}
+            onChange={(event) => setNewTaskDescription(event.target.value)}
+            placeholder="补充任务描述或验收要求（可选）"
+            aria-label="新任务描述"
+            disabled={creatingTask}
+            className="w-full resize-none rounded-md border border-border/70 bg-background px-2 py-1.5 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring"
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <span>负责 Bot</span>
+              <select
+                aria-label="新任务负责 Bot"
+                value={newTaskAssignee}
+                disabled={creatingTask}
+                onChange={(event) => setNewTaskAssignee(event.target.value)}
+                className="h-7 rounded-md border border-border/70 bg-background px-1.5 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring"
+              >
+                <option value="">暂不指派</option>
+                {botOptions.map((bot) => (
+                  <option key={bot.botId} value={bot.botId}>
+                    {bot.displayName}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <span>优先级</span>
+              <select
+                aria-label="新任务优先级"
+                value={String(newTaskPriority)}
+                disabled={creatingTask}
+                onChange={(event) => setNewTaskPriority(Number(event.target.value))}
+                className="h-7 rounded-md border border-border/70 bg-background px-1.5 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring"
+              >
+                {PRIORITY_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </form>
+      ) : null}
+
       <div className="px-3 pt-2">
-        <ApprovalBannerTray sessionKey="board:global" />
+        <ApprovalBannerTray
+          sessionKey="board:global"
+          botNameMap={Object.fromEntries(botNameById)}
+          onDecided={() => {
+            void load("refresh");
+          }}
+        />
       </div>
 
       {error || actionError ? (
@@ -579,58 +1171,255 @@ export function MissionKanbanBoard(props: {
         </div>
       ) : null}
 
-      <div className="min-h-0 flex-1 overflow-x-auto overflow-y-hidden">
-        {loading ? (
-          <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground">
-            <LoaderCircleIcon className="size-4 animate-spin" />
-            正在加载看板…
-          </div>
-        ) : board === null ? (
-          <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-            暂无看板数据
-          </div>
-        ) : (
-          <div className="flex h-full gap-3 p-3">
-            {KANBAN_COLUMNS.map((column) => {
-              const tasks = board[column.key] ?? EMPTY_TASKS;
-              return (
-                <section
-                  key={column.key}
-                  className="flex w-64 shrink-0 flex-col rounded-xl border border-border/60 bg-muted/30"
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="min-h-0 min-w-0 flex-1 overflow-x-auto overflow-y-hidden">
+          {loading ? (
+            <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground">
+              <LoaderCircleIcon className="size-4 animate-spin" />
+              正在加载看板…
+            </div>
+          ) : board === null ? (
+            <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
+              暂无看板数据
+            </div>
+          ) : (
+            <div className="flex h-full gap-3 p-3">
+              {KANBAN_COLUMNS.map((column) => {
+                const allTasks = board[column.key] ?? EMPTY_TASKS;
+                const tasks = assigneeFilter
+                  ? allTasks.filter((task) => effectiveAssignee(task) === assigneeFilter)
+                  : allTasks;
+                return (
+                  <section
+                    key={column.key}
+                    className="flex min-w-[14rem] flex-1 flex-col rounded-xl border border-border/60 bg-muted/30"
+                  >
+                    <header className="flex items-center gap-1.5 border-b border-border/50 px-2.5 py-2">
+                      <span className="text-xs font-semibold text-foreground">{column.label}</span>
+                      <span className="ml-auto rounded-full bg-background/70 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                        {tasks.length}
+                      </span>
+                    </header>
+                    <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2">
+                      {tasks.length === 0 ? (
+                        <p className="px-1 pt-3 text-center text-[11px] text-muted-foreground/60">
+                          暂无任务
+                        </p>
+                      ) : (
+                        tasks.map((task) => (
+                          <TaskCard
+                            key={task.taskId}
+                            task={task}
+                            busy={busyTaskIds.has(task.taskId)}
+                            selected={selectedTaskId === task.taskId}
+                            assigneeLabel={formatAssigneeLabel(effectiveAssignee(task), botNameById)}
+                            rejecting={rejectingTaskId === task.taskId}
+                            rejectReason={rejectReason}
+                            claimable={
+                              column.key === "building" &&
+                              !task.assignee &&
+                              !task.assigneeBotId &&
+                              (task.status === "planned" ||
+                                task.status === "prepared" ||
+                                task.status === "assigned")
+                            }
+                            onSelect={handleSelectTask}
+                            onApprove={handleApprove}
+                            onReject={openReject}
+                            onRejectReasonChange={setRejectReason}
+                            onRejectSubmit={submitReject}
+                            onRejectCancel={cancelReject}
+                            onUnfreeze={handleUnfreeze}
+                            onClaim={handleClaim}
+                          />
+                        ))
+                      )}
+                    </div>
+                  </section>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {selectedTask ? (
+          <aside
+            data-task-drawer="true"
+            className="flex w-80 shrink-0 flex-col border-border/60 border-l bg-background"
+          >
+            <header className="flex items-center gap-2 border-b border-border/60 px-3 py-2">
+              <h3 className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">任务详情</h3>
+              <button
+                type="button"
+                title="关闭任务详情"
+                aria-label="关闭任务详情"
+                onClick={() => setSelectedTaskId(null)}
+                className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                <XIcon className="size-3.5" />
+              </button>
+            </header>
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
+              <div className="flex flex-wrap items-center gap-1">
+                <StatusBadge status={selectedTask.status} />
+                <DecisionBadge decisionStatus={selectedTask.decisionStatus} />
+                <PriorityBadge priority={selectedTask.priority} />
+                {canJumpToAssignee && onJumpToBot ? (
+                  <button
+                    type="button"
+                    onClick={() => onJumpToBot(selectedAssignee)}
+                    className="inline-flex h-5 cursor-pointer items-center gap-1 rounded-full border border-border/70 bg-background px-2 text-[10px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  >
+                    <ExternalLinkIcon className="size-2.5" />
+                    <span>跳到 {selectedAssigneeLabel} 的线程</span>
+                  </button>
+                ) : null}
+              </div>
+
+              <label className="block space-y-1">
+                <span className="text-[11px] text-muted-foreground">标题</span>
+                <input
+                  type="text"
+                  value={editTitle}
+                  disabled={drawerBusy}
+                  onChange={(event) => setEditTitle(event.target.value)}
+                  aria-label="任务标题"
+                  className="h-7 w-full rounded-md border border-border/70 bg-background px-2 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[11px] text-muted-foreground">描述 / 验收要求</span>
+                <textarea
+                  rows={6}
+                  value={editSpec}
+                  disabled={drawerBusy}
+                  onChange={(event) => setEditSpec(event.target.value)}
+                  placeholder="补充任务描述或验收要求"
+                  aria-label="任务描述"
+                  className="w-full resize-y rounded-md border border-border/70 bg-background px-2 py-1.5 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
+                />
+              </label>
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-muted-foreground">负责 Bot</span>
+                  <select
+                    aria-label="负责 Bot"
+                    value={editAssignee}
+                    disabled={drawerBusy}
+                    onChange={(event) => setEditAssignee(event.target.value)}
+                    className="h-7 w-full rounded-md border border-border/70 bg-background px-1.5 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
+                  >
+                    <option value="">未指派</option>
+                    {botOptions.map((bot) => (
+                      <option key={bot.botId} value={bot.botId}>
+                        {bot.displayName}
+                      </option>
+                    ))}
+                    {editAssignee &&
+                    !botOptions.some((bot) => bot.botId === editAssignee) ? (
+                      <option value={editAssignee}>
+                        {editAssignee === "operator-ui" ? "我" : editAssignee}
+                      </option>
+                    ) : null}
+                  </select>
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-muted-foreground">优先级</span>
+                  <select
+                    aria-label="优先级"
+                    value={String(editPriority)}
+                    disabled={drawerBusy}
+                    onChange={(event) => setEditPriority(Number(event.target.value))}
+                    className="h-7 w-full rounded-md border border-border/70 bg-background px-1.5 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
+                  >
+                    {PRIORITY_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={drawerBusy || !editTitle.trim()}
+                  onClick={saveTaskEdits}
+                  className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  <header className="flex items-center gap-1.5 border-b border-border/50 px-2.5 py-2">
-                    <span className="text-xs font-semibold text-foreground">{column.label}</span>
-                    <span className="text-[10px] text-muted-foreground">{column.hint}</span>
-                    <span className="ml-auto rounded-full bg-background/70 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                      {tasks.length}
-                    </span>
-                  </header>
-                  <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2">
-                    {tasks.length === 0 ? (
-                      <p className="px-1 pt-3 text-center text-[11px] text-muted-foreground/60">
-                        暂无任务
-                      </p>
-                    ) : (
-                      tasks.map((task) => (
-                        <TaskCard
-                          key={task.taskId}
-                          task={task}
-                          busy={busyTaskIds.has(task.taskId)}
-                          claimable={column.key === "ready"}
-                          onSelect={onSelectTask}
-                          onApprove={handleApprove}
-                          onReject={handleReject}
-                          onUnfreeze={handleUnfreeze}
-                          onClaim={handleClaim}
-                        />
-                      ))
-                    )}
+                  {drawerBusy ? <LoaderCircleIcon className="size-3 animate-spin" /> : <CheckIcon className="size-3" />}
+                  <span>保存修改</span>
+                </button>
+                {editDirty ? (
+                  <span className="text-[11px] text-muted-foreground">有未保存修改</span>
+                ) : null}
+              </div>
+
+              <div className="border-t border-border/50 pt-3">
+                <p className="mb-1.5 text-[11px] font-medium text-muted-foreground">推进 / 变更状态</p>
+                {selectedTransitions.length === 0 ? (
+                  <p className="text-[11px] text-muted-foreground/70">当前状态没有可变更的下一阶段</p>
+                ) : (
+                  <div className="flex flex-wrap gap-1">
+                    {selectedTransitions.map((option) => (
+                      <TransitionButton
+                        key={option.status}
+                        option={option}
+                        busy={drawerBusy}
+                        onClick={() => runTransition(option.status)}
+                      />
+                    ))}
                   </div>
-                </section>
-              );
-            })}
-          </div>
-        )}
+                )}
+              </div>
+
+              {drawerError ? (
+                <p
+                  role="alert"
+                  className="rounded-md border border-red-500/30 bg-red-500/10 px-2 py-1 text-[11px] text-red-600 dark:text-red-400"
+                >
+                  {drawerError}
+                </p>
+              ) : null}
+
+              <div className="border-t border-border/50 pt-3">
+                {confirmDeleteSelected ? (
+                  <div className="flex items-center gap-1.5 text-xs">
+                    <span className="min-w-0 flex-1 text-muted-foreground">确认归档删除此任务？</span>
+                    <button
+                      type="button"
+                      disabled={drawerBusy}
+                      onClick={() => void removeSelectedTask()}
+                      className="inline-flex h-6 cursor-pointer items-center rounded-md bg-destructive px-2 text-[11px] font-medium text-destructive-foreground disabled:opacity-50"
+                    >
+                      确认归档
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteSelected(false)}
+                      className="inline-flex h-6 cursor-pointer items-center rounded-md px-1.5 text-[11px] text-muted-foreground hover:bg-accent"
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={drawerBusy}
+                    onClick={() => setConfirmDeleteSelected(true)}
+                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-destructive/40 px-2 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/10 disabled:opacity-50"
+                  >
+                    <Trash2Icon className="size-3" />
+                    <span>取消归档</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </aside>
+        ) : null}
       </div>
     </div>
   );
@@ -686,9 +1475,21 @@ function DockTaskRow(props: {
                   : "bg-muted-foreground/50",
           )}
         />
-        <span className="min-w-0 flex-1 truncate text-xs text-foreground" dir="auto">
-          {task.title || task.id}
-        </span>
+        {threadUrl && onOpenThread ? (
+          <button
+            type="button"
+            title="打开对应 Bot 线程"
+            onClick={() => onOpenThread(threadUrl)}
+            className="min-w-0 flex-1 cursor-pointer truncate text-left text-xs text-foreground hover:underline"
+            dir="auto"
+          >
+            {task.title || task.id}
+          </button>
+        ) : (
+          <span className="min-w-0 flex-1 truncate text-xs text-foreground" dir="auto">
+            {task.title || task.id}
+          </span>
+        )}
         <div className="flex shrink-0 items-center gap-0.5">
           {failed && onRetry ? (
             <DockIconButton title="重试" onClick={() => onRetry(task.id)}>

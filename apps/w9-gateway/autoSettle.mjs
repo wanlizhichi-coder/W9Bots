@@ -18,11 +18,76 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { execFile } from "node:child_process";
 
 export const AUTO_SETTLE_DISPATCH_ACTIONS = new Set([
   "dispatch_task",
   "delegate_to_home_thread",
 ]);
+
+/**
+ * W1-B P1: bounded retry policy for a completed ordinary worker whose FIRST report was
+ * persisted but whose auto-settle RPC failed (so `entry.status === "completed"` while
+ * `entry.lastSettledAt` is still null). Delays before each retry: 60s -> 5min -> 15min,
+ * then 15min for retries 4 and 5; at most 5 automatic retries.
+ */
+export const AUTO_SETTLE_MAX_RETRIES = 5;
+export const AUTO_SETTLE_RETRY_BACKOFF_MS = Object.freeze([60_000, 300_000, 900_000, 900_000, 900_000]);
+
+/**
+ * Decides whether an unsettled completed worker is due for an auto-settle retry.
+ * Legacy entries with no schedule get a first backoff window (`needsSchedule: true`).
+ */
+export function planAutoSettleRetry(entry, nowMs = Date.now()) {
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const rawCount = Number(entry?.settleRetryCount);
+  const retryCount = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
+  if (entry?.settleRetryExhaustedAt) {
+    return { due: false, retryCount, nextRetryAtMs: null, exhausted: true, needsSchedule: false };
+  }
+  if (retryCount >= AUTO_SETTLE_MAX_RETRIES) {
+    return { due: false, retryCount, nextRetryAtMs: null, exhausted: true, needsSchedule: false };
+  }
+  const rawNext = Number(entry?.nextSettleRetryAtMs);
+  const nextRetryAtMs = Number.isFinite(rawNext) && rawNext > 0 ? rawNext : null;
+  if (nextRetryAtMs === null) {
+    return {
+      due: false,
+      retryCount,
+      nextRetryAtMs: now + AUTO_SETTLE_RETRY_BACKOFF_MS[0],
+      exhausted: false,
+      needsSchedule: true,
+    };
+  }
+  return { due: now >= nextRetryAtMs, retryCount, nextRetryAtMs, exhausted: false, needsSchedule: false };
+}
+
+/**
+ * Computes the retry bookkeeping patch after a failed auto-settle retry attempt.
+ * Returns `{ retryCount, nextSettleRetryAtMs, settleRetryExhaustedAt, exhausted }`.
+ */
+export function nextAutoSettleRetryState(entry, nowMs = Date.now()) {
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const rawCount = Number(entry?.settleRetryCount);
+  const prev = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
+  const retryCount = prev + 1;
+  if (retryCount >= AUTO_SETTLE_MAX_RETRIES) {
+    return {
+      retryCount,
+      nextSettleRetryAtMs: null,
+      settleRetryExhaustedAt: new Date(now).toISOString(),
+      exhausted: true,
+    };
+  }
+  const delay =
+    AUTO_SETTLE_RETRY_BACKOFF_MS[Math.min(retryCount, AUTO_SETTLE_RETRY_BACKOFF_MS.length - 1)];
+  return {
+    retryCount,
+    nextSettleRetryAtMs: now + delay,
+    settleRetryExhaustedAt: null,
+    exhausted: false,
+  };
+}
 
 const MAX_DISPATCHED_WORKERS = 200;
 const MAX_SETTLED_REPORT_IDS = 300;
@@ -101,13 +166,27 @@ export function normalizeProactiveEventKind(rawEventKind, worker = {}) {
   return "unknown";
 }
 
+function normalizeOptionalTimestamp(value) {
+  if (typeof value === "string" && value.trim()) return value.trim();
+  return null;
+}
+
+function normalizeWatchUntilMs(value) {
+  const n = typeof value === "string" ? Number(value) : value;
+  return typeof n === "number" && Number.isFinite(n) && n > 0 ? n : null;
+}
+
 function normalizeDispatchedWorkerEntry(raw, botHomeThreadId) {
   if (!raw || typeof raw !== "object") return null;
   const threadId = typeof raw.threadId === "string" ? raw.threadId.trim() : "";
   const environmentId = typeof raw.environmentId === "string" ? raw.environmentId.trim() : "";
   const sourceAction = typeof raw.sourceAction === "string" ? raw.sourceAction.trim() : "";
   if (!threadId || !environmentId || !AUTO_SETTLE_DISPATCH_ACTIONS.has(sourceAction)) return null;
-  if (botHomeThreadId && threadId === botHomeThreadId) return null;
+  // Home-thread tracking entries are ONLY valid for gateway-dispatched `delegate_to_home_thread`
+  // actions explicitly flagged `isHomeThread: true`. Ordinary `dispatch_task` workers can never
+  // register the Bot's permanent Home thread.
+  const isHomeThread = raw.isHomeThread === true && sourceAction === "delegate_to_home_thread";
+  if (botHomeThreadId && threadId === botHomeThreadId && !isHomeThread) return null;
   return {
     threadId,
     environmentId,
@@ -123,6 +202,34 @@ function normalizeDispatchedWorkerEntry(raw, botHomeThreadId) {
     lastSettledAt: typeof raw.lastSettledAt === "string" ? raw.lastSettledAt : null,
     lastSettledReportId: typeof raw.lastSettledReportId === "string" ? raw.lastSettledReportId : null,
     lastSettledRunId: typeof raw.lastSettledRunId === "string" ? raw.lastSettledRunId : null,
+    lastReportedRunId: normalizeOptionalTimestamp(raw.lastReportedRunId),
+    lastReportedState: normalizeOptionalTimestamp(raw.lastReportedState),
+    watchStoppedAt: normalizeOptionalTimestamp(raw.watchStoppedAt),
+    // W1-B P1: auto-settle retry bookkeeping survives every normalization pass.
+    settleRetryCount:
+      typeof raw.settleRetryCount === "number" && Number.isFinite(raw.settleRetryCount) && raw.settleRetryCount > 0
+        ? Math.floor(raw.settleRetryCount)
+        : 0,
+    nextSettleRetryAtMs:
+      typeof raw.nextSettleRetryAtMs === "number" &&
+      Number.isFinite(raw.nextSettleRetryAtMs) &&
+      raw.nextSettleRetryAtMs > 0
+        ? raw.nextSettleRetryAtMs
+        : null,
+    settleRetryExhaustedAt: normalizeOptionalTimestamp(raw.settleRetryExhaustedAt),
+    ...(isHomeThread
+      ? {
+          isHomeThread: true,
+          baselineRunId: normalizeOptionalTimestamp(raw.baselineRunId),
+          baselineRunCount:
+            typeof raw.baselineRunCount === "number" && Number.isFinite(raw.baselineRunCount)
+              ? Math.max(0, Math.floor(raw.baselineRunCount))
+              : null,
+          lastReportedRunId: normalizeOptionalTimestamp(raw.lastReportedRunId),
+          lastReportedAt: normalizeOptionalTimestamp(raw.lastReportedAt),
+          watchUntilMs: normalizeWatchUntilMs(raw.watchUntilMs),
+        }
+      : {}),
   };
 }
 
@@ -141,12 +248,29 @@ export function upsertDispatchedWorker(bot, input, options = {}) {
   const sourceAction = typeof input?.sourceAction === "string" ? input.sourceAction.trim() : "";
 
   if (!threadId || !environmentId) return null;
-  if (home && threadId === home.threadId) return null;
+  // Exact Bot Home thread may ONLY be tracked by an explicit gateway Home-thread dispatch entry
+  // (`delegate_to_home_thread` with `isHomeThread: true`). Ordinary workers stay rejected.
+  const allowHomeThread = input?.isHomeThread === true && sourceAction === "delegate_to_home_thread";
+  if (home && threadId === home.threadId && !allowHomeThread) return null;
   if (!Array.isArray(bot.dispatchedWorkers)) bot.dispatchedWorkers = [];
 
   const nowIso = typeof input?.dispatchedAt === "string" && input.dispatchedAt
     ? input.dispatchedAt
     : new Date().toISOString();
+
+  const homeFields = allowHomeThread
+    ? {
+        isHomeThread: true,
+        baselineRunId: normalizeOptionalTimestamp(input.baselineRunId),
+        baselineRunCount:
+          typeof input.baselineRunCount === "number" && Number.isFinite(input.baselineRunCount)
+            ? Math.max(0, Math.floor(input.baselineRunCount))
+            : null,
+        lastReportedRunId: null,
+        lastReportedAt: null,
+        watchUntilMs: normalizeWatchUntilMs(input.watchUntilMs),
+      }
+    : null;
 
   const existing = bot.dispatchedWorkers.find(
     (w) => w.threadId === threadId && w.environmentId === environmentId,
@@ -162,6 +286,16 @@ export function upsertDispatchedWorker(bot, input, options = {}) {
       existing.status = input.status;
     } else {
       existing.status = "dispatched";
+    }
+    if (homeFields && existing.isHomeThread === true) {
+      // Re-arming the same Home thread with a fresh dispatch: reset baseline/report watermark.
+      existing.baselineRunId = homeFields.baselineRunId;
+      existing.baselineRunCount = homeFields.baselineRunCount;
+      existing.lastReportedRunId = null;
+      existing.lastReportedAt = null;
+      existing.watchUntilMs = homeFields.watchUntilMs;
+      existing.dispatchedAt = nowIso;
+      existing.sourceAction = sourceAction;
     }
     return existing;
   }
@@ -185,6 +319,10 @@ export function upsertDispatchedWorker(bot, input, options = {}) {
     lastSettledAt: null,
     lastSettledReportId: null,
     lastSettledRunId: null,
+    settleRetryCount: 0,
+    nextSettleRetryAtMs: null,
+    settleRetryExhaustedAt: null,
+    ...(homeFields || {}),
   };
   bot.dispatchedWorkers.push(entry);
   if (bot.dispatchedWorkers.length > MAX_DISPATCHED_WORKERS) {
@@ -235,7 +373,15 @@ export function ensureBotAutoSettleState(bot) {
               sourceAction: act.name,
               actionId: act.id || "",
               messageId: msg.id || "",
-              dispatchedAt: msg.createdAt || new Date().toISOString(),
+              dispatchedAt: act.dispatchedAt || msg.createdAt || new Date().toISOString(),
+              ...(act.name === "delegate_to_home_thread" && act.isHomeThread === true
+                ? {
+                    isHomeThread: true,
+                    baselineRunId: act.baselineRunId,
+                    baselineRunCount: act.baselineRunCount,
+                    watchUntilMs: act.watchUntilMs,
+                  }
+                : {}),
             });
             if (added) seen.add(key);
           }
@@ -266,6 +412,31 @@ export function evaluateAutoSettleEligibility({
   if (!reportPersisted) {
     return { eligible: false, reason: "report_not_persisted" };
   }
+  // HARD SAFETY RED LINE: the Bot's permanent Home thread can NEVER be auto-settled,
+  // regardless of how it was dispatched, what status was reported, or dedupe flags.
+  const home = parseBotKey(botKey);
+  const rawThreadId = typeof worker?.threadId === "string" ? worker.threadId.trim() : "";
+  const rawEnvironmentId =
+    typeof worker?.environmentId === "string" ? worker.environmentId.trim() : "";
+  const rawDispatchedWorkers = Array.isArray(bot?.dispatchedWorkers) ? bot.dispatchedWorkers : [];
+  const matchedHomeEntry = rawDispatchedWorkers.find(
+    (entry) =>
+      entry &&
+      entry.isHomeThread === true &&
+      typeof entry.threadId === "string" &&
+      entry.threadId.trim() === rawThreadId &&
+      (!rawEnvironmentId ||
+        (typeof entry.environmentId === "string" &&
+          entry.environmentId.trim() === rawEnvironmentId)),
+  );
+  if (
+    worker?.isHomeThread === true ||
+    (home && rawThreadId && rawThreadId === home.threadId) ||
+    matchedHomeEntry
+  ) {
+    return { eligible: false, reason: "bot_home_thread" };
+  }
+
   if (deduplicated) {
     return { eligible: false, reason: "deduplicated" };
   }
@@ -289,27 +460,22 @@ export function evaluateAutoSettleEligibility({
     return { eligible: false, reason: "worker_not_idle" };
   }
 
-  if (worker?.isHomeThread === true || worker?.isUserChat === true) {
+  if (worker?.isUserChat === true) {
     return { eligible: false, reason: "excluded_thread_kind" };
   }
 
-  const threadId = typeof worker?.threadId === "string" ? worker.threadId.trim() : "";
-  const environmentId =
-    typeof worker?.environmentId === "string" ? worker.environmentId.trim() : "";
+  const threadId = rawThreadId;
+  const environmentId = rawEnvironmentId;
   if (!threadId || !environmentId) {
     return { eligible: false, reason: "missing_worker_ref" };
   }
 
-  const home = parseBotKey(botKey);
-  if (home && threadId === home.threadId) {
-    return { eligible: false, reason: "bot_home_thread" };
-  }
-
-  const dispatchedWorkers = Array.isArray(bot?.dispatchedWorkers) ? bot.dispatchedWorkers : [];
+  const dispatchedWorkers = rawDispatchedWorkers;
   const workerEntry = dispatchedWorkers.find(
     (entry) =>
       entry.threadId === threadId &&
       entry.environmentId === environmentId &&
+      entry.isHomeThread !== true &&
       AUTO_SETTLE_DISPATCH_ACTIONS.has(entry.sourceAction),
   );
   if (!workerEntry) {
@@ -361,6 +527,10 @@ export function recordWorkerSettled(bot, { reportId, environmentId, threadId, ru
     entry.status = "completed";
     entry.updatedAt = nowIso;
     entry.lastSettledAt = nowIso;
+    // Settled: clear any pending auto-settle retry bookkeeping.
+    entry.settleRetryCount = 0;
+    entry.nextSettleRetryAtMs = null;
+    entry.settleRetryExhaustedAt = null;
     if (reportId) {
       entry.lastReportId = reportId;
       entry.lastSettledReportId = reportId;
@@ -684,12 +854,572 @@ export function createT3McpClient(options = {}) {
     return callTool(target, "t3_thread_read", args);
   }
 
+  async function sendToThread({ environmentId, threadId, message }) {
+    const target = resolveTarget(environmentId);
+    if (!target) {
+      const err = new Error("T3 MCP credentials not configured on Gateway");
+      err.code = "T3_MCP_UNCONFIGURED";
+      throw err;
+    }
+    if (typeof message !== "string" || !message.trim()) {
+      throw new Error("sendToThread requires a non-empty message");
+    }
+    const args = {
+      threadId,
+      message,
+      ...(target.passEnvironmentId ? { environmentId } : {}),
+    };
+    const result = await callTool(target, "t3_thread_send", args);
+    return {
+      ok: true,
+      via: "t3-mcp",
+      routeMode: target.routeMode,
+      threadId,
+      runId: result?.runId ?? null,
+      delivery: result?.delivery ?? null,
+      requestId: result?.requestId ?? null,
+      raw: result,
+    };
+  }
+
   return {
     resolveTarget,
     isConfigured,
     settleThread,
     readThread,
+    sendToThread,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Official `t3` CLI bridge (local + cross-machine over SSH, execFile only)
+// ---------------------------------------------------------------------------
+
+const CLI_THREAD_ID_RE = /^[a-zA-Z0-9:._-]{1,128}$/;
+const CLI_PROVIDER_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const CLI_SSH_TARGET_RE = /^[a-zA-Z0-9._@-]{1,128}$/;
+// eslint-disable-next-line no-control-regex
+const CLI_SHELL_META_RE = /[;&|`$<>\n\r"']/;
+
+const T3_NATIVE_GEMINI_MODELS = new Set([
+  "gemini-4-neon",
+  "gemini-helium",
+  "gemini-4-hydrogen",
+  "gemini-4-carbon",
+]);
+const T3_NATIVE_CODEX_MODELS = new Set([
+  "gpt-6.3-astra",
+  "gpt-6.2-sol",
+  "gpt-6.1-terra",
+]);
+
+/**
+ * Maps a W9Bots fast-chat model slug to the corresponding T3 Code thread
+ * `{ provider, model }` configuration for `t3 thread configure`.
+ * Never returns a disallowed `fable 5.2` model, and never routes Claude through
+ * `antigravity` (always `claudeAgent`). Returns `null` for unrecognized slugs.
+ */
+export function resolveT3ThreadModelConfig(modelId) {
+  if (typeof modelId !== "string") return null;
+  const raw = modelId.trim();
+  if (!raw || raw.length > 128 || CLI_SHELL_META_RE.test(raw)) return null;
+  const lower = raw.toLowerCase();
+  if (/fable[\s._-]*5[\s._-]*2/.test(lower)) return null;
+  if (lower.startsWith("claude-")) {
+    return { provider: "claudeAgent", model: raw };
+  }
+  if (T3_NATIVE_GEMINI_MODELS.has(lower)) {
+    return { provider: "antigravity", model: lower };
+  }
+  if (lower.startsWith("gemini-")) {
+    return { provider: "antigravity", model: "gemini-4-neon" };
+  }
+  if (T3_NATIVE_CODEX_MODELS.has(lower)) {
+    return { provider: "codex", model: lower };
+  }
+  if (lower.startsWith("gpt-") || lower.startsWith("codex")) {
+    return { provider: "codex", model: "gpt-6.2-sol" };
+  }
+  return null;
+}
+const CLI_DEFAULT_TIMEOUT_MS = 15000;
+// `t3 thread send` should not block a chat turn for the full 15s read timeout; callers may
+// still override per call via `sendToThread({ ..., timeoutMs })`.
+const CLI_SEND_DEFAULT_TIMEOUT_MS = 8000;
+// `t3 thread settle` is a short bookkeeping RPC; 10s default, overridable per call.
+const CLI_SETTLE_DEFAULT_TIMEOUT_MS = 10000;
+const CLI_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+
+function isValidCliThreadId(threadId) {
+  return typeof threadId === "string" && CLI_THREAD_ID_RE.test(threadId);
+}
+
+function isValidCliSshTarget(value) {
+  return typeof value === "string" && CLI_SSH_TARGET_RE.test(value);
+}
+
+function isValidCliT3Bin(value) {
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    value.length <= 512 &&
+    !CLI_SHELL_META_RE.test(value)
+  );
+}
+
+function parseCliHostsConfig(raw) {
+  let parsed = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return {};
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const out = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    const envId = typeof key === "string" ? key.trim() : "";
+    if (!envId || !value || typeof value !== "object") continue;
+    const ssh = typeof value.ssh === "string" ? value.ssh.trim() : "";
+    const t3Bin = typeof value.t3Bin === "string" ? value.t3Bin.trim() : "";
+    if (!isValidCliSshTarget(ssh) || !isValidCliT3Bin(t3Bin)) continue;
+    out[envId] = { ssh, t3Bin };
+  }
+  return out;
+}
+
+/**
+ * Minimal zero-dependency execFile runner with optional stdin payload.
+ * Supports both real `child_process.execFile` (callback) and test-injected mocks:
+ * - callback style: `execFileImpl(cmd, args, opts, cb)` returning a ChildProcess (with stdin)
+ * - promise style: `async (cmd, args, opts) => ({ stdout, stderr })` or a string
+ * Always invoked with an argv array (never a shell).
+ */
+function runCliExecFile(execFileImpl, cmd, args, { timeoutMs, input } = {}) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const settle = (err, stdout, stderr) => {
+      if (settled) return;
+      settled = true;
+      if (err) {
+        const wrapped = new Error(
+          `t3 CLI exec failed (${cmd}): ${err?.message || String(err)}${stderr ? ` :: ${String(stderr).slice(0, 300)}` : ""}`,
+        );
+        wrapped.code = err?.code;
+        wrapped.stderr = stderr ? String(stderr) : "";
+        reject(wrapped);
+        return;
+      }
+      resolve({ stdout: stdout === undefined || stdout === null ? "" : String(stdout), stderr: stderr ? String(stderr) : "" });
+    };
+    const opts = {
+      timeout: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : CLI_DEFAULT_TIMEOUT_MS,
+      maxBuffer: CLI_MAX_OUTPUT_BYTES,
+      encoding: "utf8",
+      windowsHide: true,
+    };
+    let maybePromise;
+    try {
+      maybePromise = execFileImpl(cmd, args, opts, (err, stdout, stderr) => settle(err, stdout, stderr));
+    } catch (err) {
+      settle(err);
+      return;
+    }
+    if (input !== undefined) {
+      const writeStdin = (child) => {
+        try {
+          if (child && child.stdin && typeof child.stdin.end === "function") {
+            child.stdin.end(String(input));
+          }
+        } catch {
+          // stdin may already be closed (e.g. process exited early)
+        }
+      };
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(writeStdin, () => {});
+      } else {
+        writeStdin(maybePromise);
+      }
+    }
+    // Promise-style test mocks resolve directly instead of invoking the callback.
+    if (maybePromise && typeof maybePromise.then === "function") {
+      maybePromise.then(
+        (result) => {
+          if (result && typeof result === "object" && ("stdout" in result || "stderr" in result)) {
+            settle(null, result.stdout, result.stderr);
+          } else if (typeof result === "string") {
+            settle(null, result, "");
+          }
+        },
+        (err) => settle(err),
+      );
+    }
+  });
+}
+
+function parseCliJson(stdout) {
+  const text = String(stdout || "").trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    // Some wrappers print a banner before the JSON payload; take the last JSON object/array.
+    const firstBrace = text.search(/[[{]/);
+    if (firstBrace > 0) {
+      try {
+        return JSON.parse(text.slice(firstBrace));
+      } catch {
+        // fall through
+      }
+    }
+    throw new Error(`t3 CLI returned non-JSON output: ${text.slice(0, 200)}`);
+  }
+}
+
+/**
+ * Normalizes raw `t3 thread show --json` output into the `inspectThreadReadForProactiveReport`
+ * compatible shape (`{ thread, messages, items, recentRuns }`).
+ */
+export function normalizeT3CliThreadShowPayload(parsed) {
+  const payload = parsed && typeof parsed === "object" ? parsed : {};
+  const thread = payload.thread && typeof payload.thread === "object" ? payload.thread : {};
+  const messages = Array.isArray(payload.messages) ? payload.messages : [];
+  const items = messages
+    .filter((m) => m && typeof m === "object")
+    .map((m) => {
+      const rawRunId = m.runId ?? m.run_id;
+      return {
+        type:
+          m.role === "assistant"
+            ? "assistant_message"
+            : m.role === "user"
+              ? "user_message"
+              : m.role === "system"
+                ? "system_message"
+                : "notification",
+        text: typeof m.text === "string" ? m.text : "",
+        runId: typeof rawRunId === "string" ? rawRunId : null,
+      };
+    });
+  if (typeof payload.error === "string" && payload.error.trim()) {
+    // Only the explicit payload.error is an error notification; historical system prompts
+    // stay `system_message` so `latestError` never mistakes them for failures.
+    items.push({ type: "notification", text: payload.error.trim(), runId: null });
+  }
+  const recentRuns = [];
+  const latestRunId = typeof thread.latestRunId === "string" ? thread.latestRunId.trim() : "";
+  if (latestRunId) {
+    recentRuns.push({
+      runId: latestRunId,
+      status: typeof thread.status === "string" ? thread.status : "",
+      ...(typeof thread.runCount === "number" ? { ordinal: thread.runCount } : {}),
+    });
+  }
+  return { thread, messages, items, recentRuns };
+}
+
+/**
+ * Creates a bridge around the official T3 Code `t3` CLI (`~/.t3/bin/t3`) for reading
+ * and sending to local or remote threads without any long-lived MCP token.
+ *
+ * - Local: `t3Bin`
+ * - Remote: `ssh -o BatchMode=yes -o ConnectTimeout=6 <host.ssh> <host.t3Bin> ...`
+ * All invocations use `execFile` argv arrays (never `exec` / shell interpolation).
+ */
+export function createT3CliBridge(options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const t3Home = opts.t3Home || process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
+  const t3Bin = opts.t3Bin ?? process.env.W9_T3_CLI_BIN ?? path.join(t3Home, "bin", "t3");
+  const localEnvironmentId =
+    opts.localEnvironmentId ??
+    process.env.W9_T3_LOCAL_ENV_ID ??
+    readLocalT3EnvironmentId(t3Home);
+  const execFileImpl = typeof opts.execFileImpl === "function" ? opts.execFileImpl : execFile;
+  const injectedExecFile = typeof opts.execFileImpl === "function";
+  const timeoutMsRaw = Number(opts.timeoutMs ?? process.env.W9_T3_CLI_TIMEOUT_MS ?? CLI_DEFAULT_TIMEOUT_MS);
+  const timeoutMs = Number.isFinite(timeoutMsRaw) && timeoutMsRaw > 0 ? timeoutMsRaw : CLI_DEFAULT_TIMEOUT_MS;
+  const cliHosts = parseCliHostsConfig(opts.cliHosts ?? process.env.W9_T3_CLI_HOSTS);
+
+  function hasLocalCli() {
+    if (injectedExecFile) return true;
+    if (!isValidCliT3Bin(t3Bin)) return false;
+    try {
+      return fs.existsSync(t3Bin);
+    } catch {
+      return false;
+    }
+  }
+
+  function normalizeEnvId(environmentId) {
+    return typeof environmentId === "string" ? environmentId.trim() : "";
+  }
+
+  function isLocalEnvironment(envId) {
+    return Boolean(envId && typeof localEnvironmentId === "string" && localEnvironmentId.trim() === envId);
+  }
+
+  function isConfigured(environmentId) {
+    const envId = normalizeEnvId(environmentId);
+    if (envId) {
+      if (isLocalEnvironment(envId)) return hasLocalCli();
+      return Object.prototype.hasOwnProperty.call(cliHosts, envId);
+    }
+    return hasLocalCli() || Object.keys(cliHosts).length > 0;
+  }
+
+  function resolveRoute(environmentId) {
+    const envId = normalizeEnvId(environmentId);
+    if (envId) {
+      if (isLocalEnvironment(envId)) {
+        if (!hasLocalCli()) {
+          throw new Error(`t3 CLI not available locally for environment ${envId}`);
+        }
+        return { mode: "local", cmd: t3Bin, prefixArgs: [] };
+      }
+      const host = cliHosts[envId];
+      if (!host) {
+        const err = new Error(`t3 CLI not configured for environment ${envId}`);
+        err.code = "T3_CLI_UNCONFIGURED";
+        throw err;
+      }
+      return { mode: "remote", cmd: "ssh", prefixArgs: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", host.ssh, host.t3Bin] };
+    }
+    if (hasLocalCli()) return { mode: "local", cmd: t3Bin, prefixArgs: [] };
+    const firstKey = Object.keys(cliHosts)[0];
+    if (firstKey) {
+      const host = cliHosts[firstKey];
+      return { mode: "remote", cmd: "ssh", prefixArgs: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", host.ssh, host.t3Bin] };
+    }
+    const err = new Error("t3 CLI not available on Gateway");
+    err.code = "T3_CLI_UNCONFIGURED";
+    throw err;
+  }
+
+  async function readThread({ environmentId, threadId, limit = 20 } = {}) {
+    if (!isValidCliThreadId(threadId)) {
+      throw new Error(`Invalid threadId for t3 CLI bridge: ${String(threadId).slice(0, 64)}`);
+    }
+    const numericLimit = Number(limit);
+    const safeLimit = Number.isFinite(numericLimit)
+      ? Math.max(1, Math.min(200, Math.floor(numericLimit)))
+      : 20;
+    const route = resolveRoute(environmentId);
+    const args = [
+      ...route.prefixArgs,
+      "thread",
+      "show",
+      threadId,
+      "--messages",
+      String(safeLimit),
+      "--json",
+    ];
+    const { stdout } = await runCliExecFile(execFileImpl, route.cmd, args, { timeoutMs });
+    const parsed = parseCliJson(stdout);
+    const normalized = normalizeT3CliThreadShowPayload(parsed);
+    return { ...normalized, via: "t3-cli", routeMode: route.mode };
+  }
+
+  async function sendToThread({ environmentId, threadId, message, timeoutMs: timeoutOverrideMs } = {}) {
+    if (!isValidCliThreadId(threadId)) {
+      throw new Error(`Invalid threadId for t3 CLI bridge: ${String(threadId).slice(0, 64)}`);
+    }
+    if (typeof message !== "string" || !message.trim()) {
+      throw new Error("t3 CLI bridge sendToThread requires a non-empty message");
+    }
+    const overrideRaw = Number(timeoutOverrideMs);
+    const callTimeoutMs =
+      Number.isFinite(overrideRaw) && overrideRaw > 0 ? overrideRaw : CLI_SEND_DEFAULT_TIMEOUT_MS;
+    const route = resolveRoute(environmentId);
+    const args = [...route.prefixArgs, "thread", "send", threadId, "-", "--json"];
+    const { stdout } = await runCliExecFile(execFileImpl, route.cmd, args, {
+      timeoutMs: callTimeoutMs,
+      input: message,
+    });
+    let parsed = null;
+    if (String(stdout || "").trim()) {
+      try {
+        parsed = parseCliJson(stdout);
+      } catch {
+        parsed = null;
+      }
+    }
+    return {
+      ok: true,
+      via: "t3-cli",
+      routeMode: route.mode,
+      threadId,
+      runId: parsed?.runId ?? null,
+      delivery: parsed?.delivery ?? null,
+      requestId: parsed?.requestId ?? null,
+      raw: parsed,
+    };
+  }
+
+  /**
+   * Official `t3 thread settle <threadId> --json` via `execFile` argv (local or SSH host from
+   * `W9_T3_CLI_HOSTS`; never shell-interpolated). Used as the server-side auto-settle executor
+   * fallback when no T3 MCP token is configured.
+   */
+  async function settleThread({ environmentId, threadId, timeoutMs: timeoutOverrideMs } = {}) {
+    if (!isValidCliThreadId(threadId)) {
+      throw new Error(`Invalid threadId for t3 CLI bridge: ${String(threadId).slice(0, 64)}`);
+    }
+    const overrideRaw = Number(timeoutOverrideMs);
+    const callTimeoutMs =
+      Number.isFinite(overrideRaw) && overrideRaw > 0 ? overrideRaw : CLI_SETTLE_DEFAULT_TIMEOUT_MS;
+    const route = resolveRoute(environmentId);
+    const args = [...route.prefixArgs, "thread", "settle", threadId, "--json"];
+    const { stdout } = await runCliExecFile(execFileImpl, route.cmd, args, { timeoutMs: callTimeoutMs });
+    let parsed = null;
+    if (String(stdout || "").trim()) {
+      try {
+        parsed = parseCliJson(stdout);
+      } catch {
+        parsed = null;
+      }
+    }
+    return {
+      ok: true,
+      settled: true,
+      via: "t3-cli",
+      routeMode: route.mode,
+      threadId,
+      sequence: typeof parsed?.sequence === "number" && Number.isFinite(parsed.sequence) ? parsed.sequence : null,
+      settledAt: typeof parsed?.settledAt === "string" ? parsed.settledAt : null,
+      raw: parsed,
+    };
+  }
+
+  /**
+   * Official `t3 thread configure <threadId> --provider <p> --model <m> --json` via `execFile`
+   * argv (never shell-interpolated). Keeps a Bot's T3 home thread aligned with the user's
+   * selected model in the top BotThreadBanner dropdown.
+   */
+  async function configureThread({ environmentId, threadId, provider, model, timeoutMs: timeoutOverrideMs } = {}) {
+    if (!isValidCliThreadId(threadId)) {
+      throw new Error(`Invalid threadId for t3 CLI bridge: ${String(threadId).slice(0, 64)}`);
+    }
+    const safeProvider = typeof provider === "string" ? provider.trim() : "";
+    const safeModel = typeof model === "string" ? model.trim() : "";
+    if (!CLI_PROVIDER_ID_RE.test(safeProvider)) {
+      throw new Error(`Invalid provider for t3 CLI bridge: ${String(provider).slice(0, 64)}`);
+    }
+    if (!safeModel || safeModel.length > 128 || CLI_SHELL_META_RE.test(safeModel)) {
+      throw new Error(`Invalid model for t3 CLI bridge: ${String(model).slice(0, 64)}`);
+    }
+    if (/fable[\s._-]*5[\s._-]*2/i.test(safeModel)) {
+      throw new Error("Refusing to configure disallowed model fable 5.2");
+    }
+    const overrideRaw = Number(timeoutOverrideMs);
+    const callTimeoutMs =
+      Number.isFinite(overrideRaw) && overrideRaw > 0 ? overrideRaw : CLI_SETTLE_DEFAULT_TIMEOUT_MS;
+    const route = resolveRoute(environmentId);
+    const args = [
+      ...route.prefixArgs,
+      "thread",
+      "configure",
+      threadId,
+      "--provider",
+      safeProvider,
+      "--model",
+      safeModel,
+      "--json",
+    ];
+    const { stdout } = await runCliExecFile(execFileImpl, route.cmd, args, { timeoutMs: callTimeoutMs });
+    let parsed = null;
+    if (String(stdout || "").trim()) {
+      try {
+        parsed = parseCliJson(stdout);
+      } catch {
+        parsed = null;
+      }
+    }
+    return {
+      ok: true,
+      configured: true,
+      via: "t3-cli",
+      routeMode: route.mode,
+      threadId,
+      provider: safeProvider,
+      model: safeModel,
+      raw: parsed,
+    };
+  }
+
+  return {
+    t3Bin,
+    localEnvironmentId: localEnvironmentId || null,
+    hosts: cliHosts,
+    hasLocalCli,
+    isConfigured,
+    readThread,
+    sendToThread,
+    settleThread,
+    configureThread,
+  };
+}
+
+/**
+ * Extracts the numeric `:ordinal:N` suffix of a T3 runId (falling back to a numeric
+ * `run.ordinal` field when present). Returns null when the run carries no ordinal.
+ */
+function extractRunOrdinal(run) {
+  const runId = typeof run?.runId === "string" ? run.runId : "";
+  let ordinal = null;
+  for (const match of runId.matchAll(/:ordinal:(\d+)/g)) {
+    const parsed = Number(match[1]);
+    if (Number.isFinite(parsed)) ordinal = parsed;
+  }
+  if (ordinal !== null) return ordinal;
+  if (typeof run?.ordinal === "number" && Number.isFinite(run.ordinal)) return run.ordinal;
+  return null;
+}
+
+function extractRunTimestampMs(run) {
+  for (const key of ["updatedAt", "createdAt", "startedAt", "completedAt", "finishedAt"]) {
+    const raw = run?.[key];
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+    if (typeof raw === "string" && raw.trim()) {
+      const parsed = Date.parse(raw);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return -Infinity;
+}
+
+/**
+ * Deterministically selects the newest run when `thread.latestRunId` is absent or does not
+ * match any entry in `recentRuns`. Highest numeric `:ordinal:N` wins, then the newest
+ * `updatedAt`/`createdAt` timestamp. Never trusts array order (`runs.at(-1)`): real T3
+ * payloads may list runs newest-first, and blind `.at(-1)` would report yesterday's run.
+ */
+export function pickLatestRunDeterministic(runs) {
+  const list = Array.isArray(runs) ? runs.filter((r) => r && typeof r === "object") : [];
+  if (list.length === 0) return null;
+  const withOrdinal = list.filter((r) => extractRunOrdinal(r) !== null);
+  const pool = withOrdinal.length > 0 ? withOrdinal : list;
+  let best = pool[0];
+  let bestOrdinal = extractRunOrdinal(best);
+  let bestTs = extractRunTimestampMs(best);
+  for (let i = 1; i < pool.length; i += 1) {
+    const candidate = pool[i];
+    const ordinal = extractRunOrdinal(candidate);
+    const ts = extractRunTimestampMs(candidate);
+    if (withOrdinal.length > 0) {
+      if (ordinal > bestOrdinal || (ordinal === bestOrdinal && ts > bestTs)) {
+        best = candidate;
+        bestOrdinal = ordinal;
+        bestTs = ts;
+      }
+    } else if (ts > bestTs) {
+      best = candidate;
+      bestTs = ts;
+    }
+  }
+  return best;
 }
 
 /**
@@ -704,43 +1434,114 @@ export function inspectThreadReadForProactiveReport(readResult) {
   if (thread.archived === true || thread.settled === true) {
     return { state: "already_done" };
   }
-  if (
-    thread.activeRunId != null ||
-    (Array.isArray(thread.pendingBackgroundTasks) && thread.pendingBackgroundTasks.length > 0)
-  ) {
-    return { state: "running" };
-  }
+  const threadStatusRaw = typeof thread.status === "string" ? thread.status.trim().toLowerCase() : "";
+  const threadWorkStateRaw =
+    typeof thread.workState === "string" ? thread.workState.trim().toLowerCase() : "";
+  const latestRunId = thread.latestRunId || null;
+  // Human confirmation / question requests take priority over every "busy" signal: in real
+  // T3 v0.1.17 a thread waiting for the human still has a non-null activeRunId, so checking
+  // activeRunId first would misclassify "attention" as "running" forever.
   if (
     (typeof thread.pendingRequestCount === "number" && thread.pendingRequestCount > 0) ||
     (Array.isArray(thread.pendingQuestionRequestIds) && thread.pendingQuestionRequestIds.length > 0)
   ) {
+    const pendingQ = Array.isArray(thread.pendingQuestionRequestIds) ? thread.pendingQuestionRequestIds.length : 0;
+    const pendingCount =
+      typeof thread.pendingRequestCount === "number" && thread.pendingRequestCount > 0
+        ? thread.pendingRequestCount
+        : pendingQ;
     return {
       state: "attention",
       runId: thread.latestRunId || null,
       runStatus: "waiting",
+      pendingRequestCount: pendingCount,
       pendingSummary: "后台任务正在等待你的确认或补充信息。",
     };
   }
+  // Explicitly recognize "subagents still in flight" states so we never report premature completion.
+  if (
+    threadStatusRaw === "waiting_for_children" ||
+    threadWorkStateRaw === "waiting_for_children" ||
+    thread.hasPendingChildRuns === true
+  ) {
+    return {
+      state: "running",
+      runId: latestRunId,
+      runStatus: threadStatusRaw || "waiting_for_children",
+    };
+  }
+  if (
+    thread.activeRunId != null ||
+    thread.blockedOnThreadWait === true ||
+    (Array.isArray(thread.pendingBackgroundTasks) && thread.pendingBackgroundTasks.length > 0) ||
+    (typeof thread.runningSubagentCount === "number" && thread.runningSubagentCount > 0)
+  ) {
+    return {
+      state: "running",
+      runId: latestRunId,
+      runStatus: threadStatusRaw || "running",
+    };
+  }
 
-  const runs = Array.isArray(readResult.recentRuns) ? readResult.recentRuns : [];
+  // Compatible with both MCP `t3_thread_read` (`items` + `recentRuns`) and raw CLI
+  // `t3 thread show --json` (`messages` + `thread.status`) shapes.
+  const items = Array.isArray(readResult.items)
+    ? readResult.items
+    : Array.isArray(readResult.messages)
+      ? readResult.messages
+          .filter((m) => m && typeof m === "object")
+          .map((m) => {
+            const rawRunId = m.runId ?? m.run_id;
+            return {
+              type:
+                m.role === "assistant"
+                  ? "assistant_message"
+                  : m.role === "user"
+                    ? "user_message"
+                    : m.role === "system"
+                      ? "system_message"
+                      : "notification",
+              text: typeof m.text === "string" ? m.text : "",
+              runId: typeof rawRunId === "string" ? rawRunId : null,
+            };
+          })
+      : [];
+
+  let runs = Array.isArray(readResult.recentRuns) ? readResult.recentRuns.filter(Boolean) : [];
+  const latestRunIdTrimmed = typeof thread.latestRunId === "string" ? thread.latestRunId.trim() : "";
+  if (runs.length === 0 && latestRunIdTrimmed) {
+    runs = [{ runId: latestRunIdTrimmed, status: threadStatusRaw }];
+  }
   const latestRun =
-    (thread.latestRunId ? runs.find((r) => r?.runId === thread.latestRunId) : null) ||
-    runs.at(-1) ||
-    null;
+    (latestRunIdTrimmed
+      ? runs.find((r) => typeof r?.runId === "string" && r.runId.trim() === latestRunIdTrimmed)
+      : null) || pickLatestRunDeterministic(runs);
   if (!latestRun) {
     return { state: "idle" };
   }
 
   const runStatus = String(latestRun.status || "").trim().toLowerCase();
-  if (RUNNING_STATUSES.has(runStatus)) {
+  if (RUNNING_STATUSES.has(runStatus) || runStatus === "waiting_for_children") {
     return { state: "running", runId: latestRun.runId || null, runStatus };
   }
 
-  const items = Array.isArray(readResult.items) ? readResult.items : [];
-  const assistantTexts = items
-    .filter((item) => item?.type === "assistant_message" && typeof item?.text === "string" && item.text.trim())
-    .map((item) => item.text.trim());
-  const latestAssistantReply = assistantTexts.slice(-3).join("\n\n").slice(-6000);
+  // Strictly bind the reported reply to the latest run. Mixing older runs (e.g. yesterday's
+  // ordinal:27 reply) into today's ordinal:29 report is a cross-turn leak. Only fall back to
+  // the very last assistant message when there is no target runId OR no assistant item carries
+  // a runId at all (legacy CLI shape). When messages DO carry runIds but none belongs to the
+  // target run, return an empty reply instead of leaking the previous run's text.
+  const targetRunId = latestRun.runId || null;
+  const allAssistantItems = items.filter(
+    (item) => item?.type === "assistant_message" && typeof item?.text === "string" && item.text.trim(),
+  );
+  const sameRunItems = targetRunId
+    ? allAssistantItems.filter((item) => item.runId === targetRunId)
+    : [];
+  const anyAssistantItemHasRunId = allAssistantItems.some((item) => Boolean(item.runId));
+  const allowLegacyFallback = !targetRunId || !anyAssistantItemHasRunId;
+  const targetItems =
+    sameRunItems.length > 0 ? sameRunItems : allowLegacyFallback ? allAssistantItems.slice(-1) : [];
+  const latestAssistantReply = targetItems.map((item) => item.text.trim()).join("\n\n").slice(-6000);
 
   if (runStatus === "completed") {
     return {

@@ -121,3 +121,171 @@ test("delivery ledger is idempotent, stateful and recovers only dead owners", ()
   assert.equal(ledger.claimForAttempt(delivered.obligation_id, { pid: 1, startedAtMs: 1 }).status, "attempting");
   assert.equal(ledger.markDelivered(delivered.obligation_id).status, "delivered");
 });
+
+test("room manager rejects malformed inputs with INVALID_INPUT 400 and missing rooms with ROOM_NOT_FOUND 404 (P2-6)", () => {
+  const { store } = fixture();
+  const manager = createGroupRoomManager({ store });
+  manager.createRoom({ roomId: "r", title: "R" });
+  const isW9 = (code, status) => (error) => {
+    assert.ok(error, "expected an error");
+    assert.equal(error.code, code, `code (got ${error.code}: ${error.message})`);
+    assert.equal(error.status, status, "status");
+    return true;
+  };
+
+  // Missing room → 404 ROOM_NOT_FOUND.
+  assert.throws(() => manager.addMember("missing", { memberId: "a", threadId: "t", botId: "b" }), isW9("ROOM_NOT_FOUND", 404));
+  assert.throws(() => manager.postMessage("missing", { senderType: "human", content: "x" }), isW9("ROOM_NOT_FOUND", 404));
+  assert.throws(() => manager.stopRoomRelay("missing"), isW9("ROOM_NOT_FOUND", 404));
+  assert.throws(() => manager.updateRoomMemory("missing", { expectedVersion: 1, memoryMd: "x" }), isW9("ROOM_NOT_FOUND", 404));
+
+  // Malformed member fields → 400 INVALID_INPUT (never a raw SQLite bind error).
+  assert.throws(() => manager.addMember("r", { memberId: { bad: true }, threadId: "t", botId: "b" }), isW9("INVALID_INPUT", 400));
+  assert.throws(() => manager.addMember("r", { memberId: "a", threadId: "", botId: "b" }), isW9("INVALID_INPUT", 400));
+  assert.throws(() => manager.addMember("r", { memberId: "a", threadId: "t", botId: 42 }), isW9("INVALID_INPUT", 400));
+  assert.throws(() => manager.addMember("r", { memberId: "a", threadId: "t", botId: "b", displayName: ["x"] }), isW9("INVALID_INPUT", 400));
+  assert.throws(() => manager.addMember("r", { memberId: "a", threadId: "t", botId: "b", handle: "h".repeat(1000) }), isW9("INVALID_INPUT", 400));
+  assert.throws(() => manager.addMember("r", { memberId: "m".repeat(1000), threadId: "t", botId: "b" }), isW9("INVALID_INPUT", 400));
+
+  // Malformed message fields → 400 INVALID_INPUT.
+  assert.throws(() => manager.postMessage("r", { senderType: "robot", content: "x" }), isW9("INVALID_INPUT", 400));
+  assert.throws(() => manager.postMessage("r", { senderType: "human", content: { bad: true } }), isW9("INVALID_INPUT", 400));
+  assert.throws(() => manager.postMessage("r", { senderType: "human", senderName: 123, content: "x" }), isW9("INVALID_INPUT", 400));
+  assert.throws(() => manager.postMessage("r", { senderType: "agent", content: "x", hopCount: -1 }), isW9("INVALID_INPUT", 400));
+  assert.throws(() => manager.postMessage("r", { senderType: "agent", content: "x", hopCount: 1.5 }), isW9("INVALID_INPUT", 400));
+  assert.throws(() => manager.postMessage("r", { senderType: "agent", content: "x", hopCount: "2" }), isW9("INVALID_INPUT", 400));
+  assert.throws(() => manager.postMessage("r", { senderType: "agent", content: "x", hopCount: 100_000 }), isW9("INVALID_INPUT", 400));
+  assert.throws(() => manager.postMessage("r", { senderType: "human", content: "x", replyToSeq: "1" }), isW9("INVALID_INPUT", 400));
+  assert.throws(() => manager.postMessage("r", { senderType: "human", content: "x", visibleToMemberIds: "a" }), isW9("INVALID_INPUT", 400));
+  assert.throws(() => manager.postMessage("r", { senderType: "human", content: "x", metadata: "nope" }), isW9("INVALID_INPUT", 400));
+
+  // Valid payloads still work after the rejected attempts.
+  const member = manager.addMember("r", { memberId: "a", threadId: "t", botId: "b", displayName: "Alice", handle: "@alice" });
+  assert.equal(member.memberId, "a");
+  assert.equal(member.handle, "alice");
+  const posted = manager.postMessage("r", { senderType: "human", senderName: "Alice", content: "hello", hopCount: 0 });
+  assert.equal(posted.seq, 1);
+  store.close();
+});
+
+// ---------------------------------------------------------------------------
+// Wave 2 / Slice M2 — group chat quality, cursor safety, room management
+// ---------------------------------------------------------------------------
+
+test("parseRoomMentions supports @all / @全体 / @全体成员 / @所有人 and strips leading all-mentions", () => {
+  const members = [{ memberId: "m1", displayName: "甲", handle: "jia" }];
+  for (const token of ["@all", "@全体", "@全体成员", "@所有人"]) {
+    const parsed = parseRoomMentions(`${token} 请汇报`, members, { isHuman: true });
+    assert.equal(parsed.mentionAll, true, `${token} must set mentionAll for humans`);
+    assert.equal(parsed.strippedLeadingMention, "请汇报", `${token} leading mention must be stripped`);
+  }
+  // Agent senders also parse mentionAll (postMessage still gates on allowAgentMentions).
+  assert.equal(parseRoomMentions("@全体成员 开会", members, { isHuman: false }).mentionAll, true);
+  // Code spans are still masked and never treated as mentions.
+  assert.equal(parseRoomMentions("`@全体成员`", members, { isHuman: true }).mentionAll, false);
+  // Partial word boundaries: @alliance must not trigger mentionAll.
+  assert.equal(parseRoomMentions("@alliance", members, { isHuman: true }).mentionAll, false);
+});
+
+test("LoopGuard rejects two consecutive low-information or no-new-entity turns (repetitive_loop)", () => {
+  const { store } = fixture();
+  const guard = createBotLoopGuard({ store, maxEvents: 50, windowMs: 600_000, maxHops: 10 });
+  // Round 1: informative (new entities) → allowed.
+  assert.equal(guard.admitMessage({ scopeKey: "r", chainId: "c", senderId: "a", recipientId: "b", body: "build finished for module alpha" }).allowed, true);
+  // Round 2: same entities, different wording/sender → first no-new-entity round allowed.
+  const second = guard.admitMessage({ scopeKey: "r", chainId: "c", senderId: "b", recipientId: "a", body: "alpha build finished" });
+  assert.equal(second.allowed, true, JSON.stringify(second));
+  // Round 3: again no new entities → second consecutive no-new round is rejected.
+  const third = guard.admitMessage({ scopeKey: "r", chainId: "c", senderId: "a", recipientId: "b", body: "finished build alpha" });
+  assert.deepEqual(third, { allowed: false, reason: "repetitive_loop" });
+
+  // Low-information acks: first "好的" allowed (new chain), second consecutive ack rejected.
+  assert.equal(guard.admitMessage({ scopeKey: "r2", chainId: "c2", senderId: "a", recipientId: "b", body: "好的" }).allowed, true);
+  assert.deepEqual(
+    guard.admitMessage({ scopeKey: "r2", chainId: "c2", senderId: "b", recipientId: "a", body: "收到" }),
+    { allowed: false, reason: "repetitive_loop" },
+  );
+  // A fresh entity breaks the loop and is admitted.
+  assert.equal(guard.admitMessage({ scopeKey: "r2", chainId: "c2", senderId: "a", recipientId: "b", body: "deploying release 42 now" }).allowed, true);
+});
+
+test("packIncrementalContext trims from the tail, never skips trimmed messages, and always injects a compact ROSTER", () => {
+  const { store } = fixture();
+  const manager = createGroupRoomManager({ store, maxSingleMsgBytes: 4000, maxContextBudgetBytes: 420 });
+  manager.createRoom({ roomId: "r", title: "R", leaderMemberId: "lead" });
+  manager.addMember("r", { memberId: "lead", threadId: "tl", botId: "bot:lead", displayName: "Lead", handle: "lead", roleSnapshot: "captain" });
+  manager.addMember("r", { memberId: "w1", threadId: "tw", botId: "bot:w1", displayName: "Worker One", handle: "w1", roleSnapshot: "builder" });
+  for (let i = 1; i <= 5; i++) {
+    manager.postMessage("r", { senderType: "human", senderName: "Alice", content: `message-${i} ${"x".repeat(70)}` });
+  }
+  const first = manager.packIncrementalContext("r", "w1");
+  assert.equal(first.rosterIncluded, true, "ROSTER is injected on every wakeup");
+  assert.ok(Array.isArray(first.roster) && first.roster.length === 2);
+  const lead = first.roster.find((m) => m.memberId === "lead");
+  const worker = first.roster.find((m) => m.memberId === "w1");
+  assert.equal(lead.isLeader, true);
+  assert.equal(lead.roleSnapshot, "captain");
+  assert.equal(worker.roleSnapshot, "builder");
+  assert.equal(first.leaderMemberId, "lead");
+  assert.match(first.context, /^ROSTER \(leader: @lead\)/);
+  assert.match(first.context, /Lead \(@lead\) \[lead\] role=captain \[leader\]/);
+  assert.match(first.context, /Worker One \(@w1\) \[w1\] role=builder/);
+
+  // Budget forces trimming: the oldest contiguous prefix is delivered, the rest stays behind the cursor.
+  assert.ok(first.omittedSeqRange, "budget must have trimmed newer messages");
+  assert.ok(first.messages.length >= 1);
+  const deliveredSeqs = first.messages.map((m) => m.seq);
+  assert.deepEqual(deliveredSeqs, Array.from({ length: deliveredSeqs.length }, (_, i) => i + 1), "delivered prefix is contiguous from seq 1");
+  const memberCursor = store.db.prepare("SELECT last_delivered_seq FROM group_room_members WHERE room_id='r' AND member_id='w1'").get().last_delivered_seq;
+  assert.equal(memberCursor, deliveredSeqs[deliveredSeqs.length - 1], "cursor advances only to the last delivered seq");
+  assert.ok(memberCursor < 5, "cursor must not jump to room.last_seq while messages are trimmed");
+
+  // Subsequent wakeups pick up exactly the trimmed messages — nothing is skipped forever.
+  const seen = [...deliveredSeqs];
+  for (let guard = 0; guard < 10; guard++) {
+    const next = manager.packIncrementalContext("r", "w1");
+    if (next.messages.length === 0) break;
+    assert.equal(next.rosterIncluded, true, "ROSTER still injected on follow-up wakeups");
+    seen.push(...next.messages.map((m) => m.seq));
+  }
+  assert.deepEqual(seen, [1, 2, 3, 4, 5], "every message is eventually delivered in order");
+
+  // Even when the first message alone exceeds the budget it is still delivered and the cursor advances.
+  manager.postMessage("r", { senderType: "human", senderName: "Alice", content: "z".repeat(2000) });
+  const huge = manager.packIncrementalContext("r", "w1");
+  assert.equal(huge.messages.length, 1);
+  assert.equal(huge.messages[0].seq, 6);
+  assert.ok(Buffer.byteLength(huge.context) <= 420 + 32, "context is truncated to budget");
+  const afterHuge = store.db.prepare("SELECT last_delivered_seq FROM group_room_members WHERE room_id='r' AND member_id='w1'").get().last_delivered_seq;
+  assert.equal(afterHuge, 6, "cursor advances past the oversized message to avoid a deadlock");
+  assert.equal(manager.packIncrementalContext("r", "w1").messages.length, 0);
+});
+
+test("room manager updateRoom / archiveRoom / deleteRoom manage title, reply policy, hops and lifecycle", () => {
+  const { store } = fixture();
+  const manager = createGroupRoomManager({ store });
+  manager.createRoom({ roomId: "r", title: "Old", maxAgentHops: 4 });
+  manager.addMember("r", { memberId: "a", threadId: "t", botId: "bot:a", displayName: "A", handle: "a" });
+
+  const updated = manager.updateRoom("r", { title: "New Title", replyPolicy: "leader", maxAgentHops: 2 });
+  assert.equal(updated.title, "New Title");
+  assert.equal(updated.unmentionedPolicy, "leader");
+  assert.equal(updated.maxAgentHops, 2);
+  // Object replyPolicy form updates unmentioned policy + allowAgentMentions.
+  const updated2 = manager.updateRoom("r", { replyPolicy: { unmentionedPolicy: "all", allowAgentMentions: false } });
+  assert.equal(updated2.unmentionedPolicy, "all");
+  assert.equal(updated2.allowAgentMentions, false);
+  assert.throws(() => manager.updateRoom("r", { replyPolicy: "bogus" }), (e) => e.code === "INVALID_INPUT" && e.status === 400);
+  assert.throws(() => manager.updateRoom("r", { maxAgentHops: 999 }), (e) => e.code === "INVALID_INPUT" && e.status === 400);
+  assert.throws(() => manager.updateRoom("missing", { title: "x" }), (e) => e.code === "ROOM_NOT_FOUND" && e.status === 404);
+
+  const archived = manager.archiveRoom("r");
+  assert.equal(archived.relayPaused, true);
+  assert.equal(archived.relayPauseReason, "archived");
+  assert.ok(manager.getRoom("r"), "archive keeps the room row");
+
+  assert.equal(manager.deleteRoom("r"), true);
+  assert.equal(manager.getRoom("r"), null);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS c FROM group_room_members WHERE room_id='r'").get().c, 0);
+  assert.equal(manager.deleteRoom("r"), false);
+});

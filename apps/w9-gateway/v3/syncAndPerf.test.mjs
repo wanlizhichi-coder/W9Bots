@@ -143,6 +143,143 @@ test("bounded poller limits concurrency and isolates exponential backoff", async
   assert.equal(poller.getBackoff(workers[0]).count, 2);
 });
 
+test("same messageId from two different botKeys mirrors independently (P2-3)", () => {
+  const store = makeStore();
+  const messages = createIncrementalMessageStore({ store });
+  const a1 = messages.appendMessage({ botKey: "bot-a", messageId: "shared-id", role: "user", content: "from a" });
+  const b1 = messages.appendMessage({ botKey: "bot-b", messageId: "shared-id", role: "user", content: "from b" });
+  assert.equal(a1.seq, 1);
+  assert.equal(b1.seq, 1, "each bot starts its own seq space");
+  assert.equal(a1.content, "from a");
+  assert.equal(b1.content, "from b");
+  assert.equal(a1.botKey, "bot-a");
+  assert.equal(b1.botKey, "bot-b");
+
+  // Idempotent replay is now scoped per bot: bot-a keeps its own row.
+  const a2 = messages.appendMessage({ botKey: "bot-a", messageId: "shared-id", content: "ignored" });
+  assert.equal(a2.content, "from a");
+  assert.equal(a2.seq, 1);
+
+  assert.deepEqual(
+    messages.getDelta({ botKey: "bot-a" }).messages.map((m) => [m.messageId, m.content]),
+    [["shared-id", "from a"]],
+  );
+  assert.deepEqual(
+    messages.getDelta({ botKey: "bot-b" }).messages.map((m) => [m.messageId, m.content]),
+    [["shared-id", "from b"]],
+  );
+  // Patching one bot's row must not touch the other bot's identical messageId.
+  messages.patchMessage({ botKey: "bot-b", messageId: "shared-id", content: "from b refined" });
+  assert.equal(messages.getDelta({ botKey: "bot-a" }).messages[0].content, "from a");
+  assert.equal(messages.getDelta({ botKey: "bot-b" }).messages[0].content, "from b refined");
+  store.close();
+});
+
+test("legacy single-column message_id UNIQUE table is migrated losslessly on open (P2-4)", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE v3_bot_messages (
+      bot_key TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      message_id TEXT NOT NULL UNIQUE,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at_ms INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL,
+      PRIMARY KEY (bot_key, seq)
+    ) WITHOUT ROWID;
+    CREATE INDEX idx_v3_msg_updated ON v3_bot_messages(bot_key, updated_at_ms);
+    INSERT INTO v3_bot_messages
+      (bot_key, seq, message_id, role, content, revision, status, metadata_json, created_at_ms, updated_at_ms)
+    VALUES
+      ('bot-legacy', 1, 'legacy-1', 'assistant', 'old one', 1, 'final', '{"k":1}', 100, 100),
+      ('bot-legacy', 2, 'legacy-2', 'assistant', 'old two', 2, 'refined', '{}', 200, 300);
+  `);
+  const legacySqlBefore = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'v3_bot_messages'")
+    .get().sql;
+  assert.match(legacySqlBefore, /message_id\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i);
+
+  const store = { db, close: () => db.close() };
+  const messages = createIncrementalMessageStore({ store });
+  assert.equal(messages.migrated, true, "legacy schema must trigger migration");
+
+  const schemaSql = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'v3_bot_messages'")
+    .get().sql;
+  assert.match(schemaSql, /UNIQUE\s*\(\s*bot_key\s*,\s*message_id\s*\)/i);
+  assert.doesNotMatch(schemaSql, /message_id\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i);
+  assert.equal(
+    db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_v3_msg_updated'").get()?.name,
+    "idx_v3_msg_updated",
+    "secondary index must be recreated after rebuild",
+  );
+
+  // Original rows and their revision/metadata survive untouched.
+  const legacyDelta = messages.getDelta({ botKey: "bot-legacy" });
+  assert.deepEqual(legacyDelta.messages.map((m) => m.messageId), ["legacy-1", "legacy-2"]);
+  assert.equal(legacyDelta.messages[0].content, "old one");
+  assert.deepEqual(legacyDelta.messages[0].metadata, { k: 1 });
+  assert.equal(legacyDelta.messages[1].revision, 2);
+  assert.equal(legacyDelta.messages[1].status, "refined");
+  assert.equal(legacyDelta.messages[1].updatedAtMs, 300);
+
+  // After migration, a different bot can reuse a legacy message id.
+  const reused = messages.appendMessage({ botKey: "bot-other", messageId: "legacy-1", content: "new bot" });
+  assert.equal(reused.botKey, "bot-other");
+  assert.equal(reused.seq, 1);
+  assert.equal(messages.getDelta({ botKey: "bot-legacy" }).messages.length, 2);
+
+  // Re-opening an already-migrated database is a no-op.
+  const reopened = createIncrementalMessageStore({ store });
+  assert.equal(reopened.migrated, false);
+  store.close();
+});
+
+test("maxMessagesPerBot trims only the oldest seq rows per bot and can be disabled", () => {
+  const store = makeStore();
+  const messages = createIncrementalMessageStore({ store, maxMessagesPerBot: 3 });
+  assert.equal(messages.maxMessagesPerBot, 3);
+  for (let i = 1; i <= 5; i++) {
+    messages.appendMessage({ botKey: "trim-bot", messageId: `m${i}`, content: `c${i}` });
+  }
+  messages.appendMessage({ botKey: "other-bot", messageId: "o1", content: "keep" });
+
+  const trimmed = messages.getDelta({ botKey: "trim-bot" });
+  assert.deepEqual(trimmed.messages.map((m) => m.messageId), ["m3", "m4", "m5"]);
+  assert.deepEqual(trimmed.messages.map((m) => m.seq), [3, 4, 5]);
+  // Other bots are unaffected.
+  assert.deepEqual(messages.getDelta({ botKey: "other-bot" }).messages.map((m) => m.messageId), ["o1"]);
+  // Monotonic seq continues after trimming.
+  const sixth = messages.appendMessage({ botKey: "trim-bot", messageId: "m6", content: "c6" });
+  assert.equal(sixth.seq, 6);
+  assert.deepEqual(
+    messages.getDelta({ botKey: "trim-bot" }).messages.map((m) => m.messageId),
+    ["m4", "m5", "m6"],
+  );
+
+  // Explicit 0 / null disables trimming; default is 2000.
+  const unlimitedStore = makeStore();
+  const unlimited = createIncrementalMessageStore({ store: unlimitedStore, maxMessagesPerBot: 0 });
+  for (let i = 1; i <= 6; i++) unlimited.appendMessage({ botKey: "all", messageId: `x${i}` });
+  assert.equal(unlimited.getDelta({ botKey: "all" }).messages.length, 6);
+  assert.equal(unlimited.maxMessagesPerBot, 0);
+  unlimitedStore.close();
+
+  const nullStore = makeStore();
+  const nullLimited = createIncrementalMessageStore({ store: nullStore, maxMessagesPerBot: null });
+  assert.equal(nullLimited.maxMessagesPerBot, 0);
+  nullStore.close();
+
+  const defaultStore = makeStore();
+  assert.equal(createIncrementalMessageStore({ store: defaultStore }).maxMessagesPerBot, 2000);
+  defaultStore.close();
+  store.close();
+});
+
 test("refine timeout degrades without leaving a timer or mutating the provisional row", async () => {
   const store = makeStore();
   const messages = createIncrementalMessageStore({ store, now: () => 7 });
@@ -152,5 +289,169 @@ test("refine timeout degrades without leaving a timer or mutating the provisiona
   assert.equal(await result.refinementPromise, null);
   assert.ok(performance.now() - started < 1000);
   assert.equal(messages.getDelta({ botKey: "timeout-bot" }).messages[0].status, "provisional");
+  store.close();
+});
+
+test("getDelta reports trimmedBeforeSeq and gapDetected once retention trims old rows (P2-5)", () => {
+  const store = makeStore();
+  const messages = createIncrementalMessageStore({ store, maxMessagesPerBot: 3 });
+
+  // Empty bot: no retained rows => null cursor, no gap.
+  const empty = messages.getDelta({ botKey: "empty-bot" });
+  assert.equal(empty.trimmedBeforeSeq, null);
+  assert.equal(empty.gapDetected, false);
+
+  for (let i = 1; i <= 5; i++) {
+    messages.appendMessage({ botKey: "trim-bot", messageId: `m${i}`, content: `c${i}` });
+  }
+  // Rows 1-2 were trimmed; oldest surviving seq is 3.
+  const fromZero = messages.getDelta({ botKey: "trim-bot", afterSeq: 0 });
+  assert.equal(fromZero.trimmedBeforeSeq, 3);
+  assert.equal(fromZero.gapDetected, false, "afterSeq=0 means a fresh full snapshot");
+  assert.deepEqual(fromZero.messages.map((m) => m.seq), [3, 4, 5]);
+
+  const contiguous = messages.getDelta({ botKey: "trim-bot", afterSeq: 2 });
+  assert.equal(contiguous.trimmedBeforeSeq, 3);
+  assert.equal(contiguous.gapDetected, false, "afterSeq=2 is immediately before the oldest surviving seq");
+  assert.deepEqual(contiguous.messages.map((m) => m.seq), [3, 4, 5]);
+
+  const gapped = messages.getDelta({ botKey: "trim-bot", afterSeq: 1 });
+  assert.equal(gapped.trimmedBeforeSeq, 3);
+  assert.equal(gapped.gapDetected, true, "seq 2 was trimmed away after the caller's cursor");
+  assert.deepEqual(gapped.messages.map((m) => m.seq), [3, 4, 5]);
+
+  // A bot whose rows are all trimmed (retention disabled only) stays null; no
+  // rows are deleted while retainLimit > 0 keeps at least one row.
+  store.close();
+});
+
+test("getDelta clamps limit to [1, 500] and supports the updatedAfterSeq cursor (P2-5)", () => {
+  const store = makeStore();
+  let clock = 1000;
+  const messages = createIncrementalMessageStore({ store, now: () => clock });
+  for (let i = 1; i <= 4; i++) {
+    messages.appendMessage({ botKey: "b", messageId: `m${i}`, content: `c${i}` });
+  }
+  clock = 2000;
+  messages.patchMessage({ botKey: "b", messageId: "m1", content: "c1x" });
+  messages.patchMessage({ botKey: "b", messageId: "m3", content: "c3x" });
+
+  // updatedAfterSeq pages through updated rows without re-delivering earlier ones.
+  const firstPage = messages.getDelta({ botKey: "b", afterSeq: 4, updatedSinceMs: 1500, updatedAfterSeq: 0, limit: 1 });
+  assert.deepEqual(firstPage.updatedMessages.map((m) => m.seq), [1]);
+  assert.equal(firstPage.messages.length, 0);
+  const secondPage = messages.getDelta({ botKey: "b", afterSeq: 4, updatedSinceMs: 1500, updatedAfterSeq: 1, limit: 1 });
+  assert.deepEqual(secondPage.updatedMessages.map((m) => m.seq), [3]);
+  const thirdPage = messages.getDelta({ botKey: "b", afterSeq: 4, updatedSinceMs: 1500, updatedAfterSeq: 3, limit: 1 });
+  assert.deepEqual(thirdPage.updatedMessages.map((m) => m.seq), []);
+
+  // Legacy semantics preserved: default updatedAfterSeq=0 + seq <= afterSeq.
+  const legacy = messages.getDelta({ botKey: "b", afterSeq: 2, updatedSinceMs: 1500 });
+  assert.deepEqual(legacy.updatedMessages.map((m) => m.seq), [1]);
+  const legacyNoUpdates = messages.getDelta({ botKey: "b", afterSeq: 0, updatedSinceMs: 1500 });
+  assert.deepEqual(legacyNoUpdates.updatedMessages.map((m) => m.seq), []);
+
+  // limit lower bound: 0 and negative clamp to 1; non-numeric falls back to the default 100.
+  assert.equal(messages.getDelta({ botKey: "b", limit: 0 }).messages.length, 1);
+  assert.equal(messages.getDelta({ botKey: "b", limit: -50 }).messages.length, 1);
+  assert.equal(messages.getDelta({ botKey: "b", limit: "nope" }).messages.length, 4);
+
+  // limit upper bound: 500, even when 505 rows exist.
+  for (let i = 5; i <= 505; i++) {
+    messages.appendMessage({ botKey: "big", messageId: `big-${i}`, content: `c${i}` });
+  }
+  assert.equal(messages.getDelta({ botKey: "big", limit: 10_000 }).messages.length, 500);
+  assert.equal(messages.getDelta({ botKey: "big", limit: 500 }).messages.length, 500);
+  store.close();
+});
+
+test("getDelta hits 304 with default updatedSinceMs=0 and reports nextAfterSeq/hasMore (P2-3)", () => {
+  const store = makeStore();
+  let clock = 1000;
+  const messages = createIncrementalMessageStore({ store, now: () => clock });
+  for (let i = 1; i <= 3; i++) {
+    messages.appendMessage({ botKey: "b", messageId: `m${i}`, content: `c${i}` });
+  }
+
+  // Fresh full snapshot reports the cursor and that nothing else is pending.
+  const full = messages.getDelta({ botKey: "b", afterSeq: 0 });
+  assert.deepEqual(full.messages.map((m) => m.seq), [1, 2, 3]);
+  assert.equal(full.nextAfterSeq, 3);
+  assert.equal(full.hasMore, false);
+  assert.deepEqual(full.updatedMessages, [], "default updatedSinceMs=0 must not rescan historical rows");
+
+  // Re-reading from nextAfterSeq with the same ETag and no updatedSinceMs hits 304.
+  const unchanged = messages.getDelta({ botKey: "b", afterSeq: full.nextAfterSeq, ifNoneMatch: full.etag });
+  assert.equal(unchanged.notModified, true, "default updatedSinceMs=0 must allow If-None-Match to hit 304");
+  assert.equal(unchanged.etag, full.etag);
+  assert.equal(unchanged.nextAfterSeq, 3);
+  assert.equal(unchanged.hasMore, false);
+  assert.deepEqual(unchanged.messages, []);
+  assert.deepEqual(unchanged.updatedMessages, []);
+
+  // Explicit zero and negative values behave the same as omitted.
+  const explicitZero = messages.getDelta({ botKey: "b", afterSeq: 3, updatedSinceMs: 0, ifNoneMatch: full.etag });
+  assert.equal(explicitZero.notModified, true);
+  const negative = messages.getDelta({ botKey: "b", afterSeq: 3, updatedSinceMs: -50, ifNoneMatch: full.etag });
+  assert.equal(negative.notModified, true);
+
+  // limit truncation returns the last delivered seq and hasMore=true.
+  const page1 = messages.getDelta({ botKey: "b", afterSeq: 0, limit: 2 });
+  assert.deepEqual(page1.messages.map((m) => m.seq), [1, 2]);
+  assert.equal(page1.nextAfterSeq, 2);
+  assert.equal(page1.hasMore, true);
+  const page2 = messages.getDelta({ botKey: "b", afterSeq: page1.nextAfterSeq, limit: 2 });
+  assert.deepEqual(page2.messages.map((m) => m.seq), [3]);
+  assert.equal(page2.nextAfterSeq, 3);
+  assert.equal(page2.hasMore, false);
+
+  // A revised row changes the ETag and reappears only when updatedSinceMs > 0.
+  clock = 2000;
+  messages.patchMessage({ botKey: "b", messageId: "m1", content: "c1x" });
+  const afterPatchDefault = messages.getDelta({ botKey: "b", afterSeq: 3, ifNoneMatch: full.etag });
+  assert.equal(afterPatchDefault.notModified, false, "ETag must change after a revision");
+  assert.deepEqual(afterPatchDefault.updatedMessages, []);
+  const afterPatch = messages.getDelta({ botKey: "b", afterSeq: 3, updatedSinceMs: 1500 });
+  assert.deepEqual(afterPatch.updatedMessages.map((m) => [m.seq, m.content]), [[1, "c1x"]]);
+
+  // Empty bot still reports a stable cursor.
+  const empty = messages.getDelta({ botKey: "nobody" });
+  assert.equal(empty.nextAfterSeq, 0);
+  assert.equal(empty.hasMore, false);
+  store.close();
+});
+
+test("clearBotMessages removes only that bot's rows and resets getDelta to latestSeq 0", () => {
+  const store = makeStore();
+  const messages = createIncrementalMessageStore({ store });
+  messages.appendMessage({ botKey: "bot-clear", messageId: "c1", role: "assistant", content: "one" });
+  messages.appendMessage({ botKey: "bot-clear", messageId: "c2", role: "user", content: "two" });
+  messages.appendMessage({ botKey: "bot-keep", messageId: "k1", role: "assistant", content: "keep" });
+  const before = messages.getDelta({ botKey: "bot-clear" });
+  assert.equal(before.latestSeq, 2);
+  assert.equal(before.messages.length, 2);
+
+  const deleted = messages.clearBotMessages("bot-clear");
+  assert.equal(deleted, 2);
+
+  const after = messages.getDelta({ botKey: "bot-clear" });
+  assert.equal(after.latestSeq, 0);
+  assert.deepEqual(after.messages, []);
+  assert.deepEqual(after.updatedMessages, []);
+  assert.equal(after.trimmedBeforeSeq, null);
+  assert.equal(after.gapDetected, false);
+
+  // Other bots are untouched; clearing an empty/unknown bot is a no-op returning 0.
+  const kept = messages.getDelta({ botKey: "bot-keep" });
+  assert.equal(kept.latestSeq, 1);
+  assert.deepEqual(kept.messages.map((m) => m.messageId), ["k1"]);
+  assert.equal(messages.clearBotMessages("bot-clear"), 0);
+  assert.equal(messages.clearBotMessages("bot-never-existed"), 0);
+
+  // Sequence numbering restarts cleanly after a clear.
+  const fresh = messages.appendMessage({ botKey: "bot-clear", messageId: "c3", role: "assistant", content: "three" });
+  assert.equal(fresh.seq, 1);
+  assert.equal(messages.getDelta({ botKey: "bot-clear" }).latestSeq, 1);
+  assert.throws(() => messages.clearBotMessages(null), TypeError);
   store.close();
 });

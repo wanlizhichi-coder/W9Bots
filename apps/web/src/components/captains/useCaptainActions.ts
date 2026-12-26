@@ -80,7 +80,7 @@ export function useCaptainActions() {
           title,
           description:
             thrownErrorMessage(squashAtomCommandFailure(result), m) ??
-            "Check the connection to that machine and try again.",
+            "请检查该机器的连接后重试。",
         }),
       );
     }
@@ -97,7 +97,7 @@ export function useCaptainActions() {
   const regroup = async (
     changes: ReadonlyArray<{ readonly thread: Thread; readonly group: ThreadGroup | null }>,
   ): Promise<boolean> => {
-    const failed = "Could not update the sidebar";
+    const failed = "无法更新侧边栏";
     const settle = changes.map(({ thread, group }) => showMove(thread, { group }));
     for (const environmentId of new Set(changes.map(({ thread }) => thread.environmentId)))
       if (!(await enableGroups(environmentId, failed))) {
@@ -133,7 +133,7 @@ export function useCaptainActions() {
       input: { threadId: thread.id },
     });
     settle(result._tag === "Success");
-    return landed("Could not move the captain", result);
+    return landed("无法移动 Bot", result);
   };
 
   const addRoutine = async (
@@ -144,7 +144,7 @@ export function useCaptainActions() {
     draft: RoutineDraft,
   ) =>
     landed(
-      "Could not save the routine",
+      "无法保存定时任务",
       await upsertTask({
         environmentId: thread.environmentId,
         input: {
@@ -166,7 +166,7 @@ export function useCaptainActions() {
 
   const create = async (input: NewCaptain): Promise<ThreadId | null> => {
     const { environmentId, modelSelection, runtimeMode } = input;
-    const failed = "Could not create the captain";
+    const failed = "无法新建 Bot";
     // The server puts each thread an agent launches in the agent's own group, while groups are on.
     if (!(await enableGroups(environmentId, failed))) return null;
     let projectId = input.project?.id;
@@ -217,9 +217,9 @@ export function useCaptainActions() {
     if (!landed(failed, started)) return null;
     // The thread exists from here on, so open it even when a later step fails and says so.
     if (input.tile)
-      landed("Could not make a big tile", await pin({ environmentId, input: { threadId } }));
+      landed("无法将 Bot 置为大卡片", await pin({ environmentId, input: { threadId } }));
     landed(
-      "The captain may settle when idle",
+      "Bot 空闲后可能自动结束",
       await setAutoSettle({ environmentId, input: { threadId, enabled: false } }),
     );
     if (input.routine)
@@ -244,7 +244,7 @@ export function useCaptainActions() {
         environmentId: thread.environmentId,
         input: { threadId: thread.id, title: next.name },
       });
-      if (!landed("Could not rename the captain", renamed)) return false;
+      if (!landed("无法重命名 Bot", renamed)) return false;
     }
     // Together, so a captain that moves between the top and a section does not stop halfway.
     const [grouped, pinned] = await Promise.all([
@@ -262,7 +262,7 @@ export function useCaptainActions() {
   ): Promise<boolean> => {
     if (!(await edit({ ...traits, key: "", thread, workers: [] }, traits))) return false;
     landed(
-      "The captain may settle when idle",
+      "Bot 空闲后可能自动结束",
       await setAutoSettle({
         environmentId: thread.environmentId,
         input: { threadId: thread.id, enabled: false },
@@ -270,7 +270,7 @@ export function useCaptainActions() {
     );
     if (brief.job.length === 0) return true;
     return landed(
-      "Could not send the job",
+      "无法发送工作目标",
       await startTurn({
         environmentId: thread.environmentId,
         input: {
@@ -363,7 +363,7 @@ export function useCaptainActions() {
   ) => {
     return async ({ environmentId, task }: Routine) =>
       landed(
-        "Could not update the routine",
+        "无法更新定时任务",
         await command({ environmentId, input: { id: task.id } }),
       );
   };
@@ -383,7 +383,7 @@ export function useCaptainActions() {
     deleteRoutine: onTask(deleteTask),
     toggleRoutine: async ({ environmentId, task }: Routine) =>
       landed(
-        "Could not update the routine",
+        "无法更新定时任务",
         await setTaskEnabled({ environmentId, input: { id: task.id, enabled: !task.enabled } }),
       ),
   };

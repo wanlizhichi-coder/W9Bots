@@ -107,6 +107,8 @@ export function createChunkedStreamManager({
   maxBlockBytes = 256 * 1024,
   retentionMaxBlocks = 64,
   heartbeatMs = 30_000,
+  maxSseConnections = 64,
+  maxSseBufferedBytes = 1024 * 1024,
   now = () => Date.now(),
 } = {}) {
   if (!store || !store.db || typeof store.withWriteTx !== "function") {
@@ -115,6 +117,11 @@ export function createChunkedStreamManager({
   const blockLimit = Math.max(64, toInt(maxBlockBytes, 256 * 1024));
   const retentionLimit = Math.max(1, toInt(retentionMaxBlocks, 64));
   const defaultHeartbeatMs = Math.max(0, toInt(heartbeatMs, 30_000));
+  // v3 SSE hardening: bounded concurrent connections + slow-client backpressure.
+  const sseConnectionLimit = Math.max(1, toInt(maxSseConnections, 64));
+  const sseBufferedByteLimit = Math.max(1024, toInt(maxSseBufferedBytes, 1024 * 1024));
+  /** @type {Set<object>} live SSE responses attached through this manager */
+  const activeSse = new Set();
 
   /** @type {Map<string, Set<object>>} streamId -> live/replaying subscribers */
   const subscribers = new Map();
@@ -678,6 +685,13 @@ export function createChunkedStreamManager({
       afterSeq = Number.isFinite(n) && n >= 0 ? n : 0;
     }
 
+    // Connection cap: refuse with 503 instead of silently piling up sockets.
+    if (activeSse.size >= sseConnectionLimit) {
+      res.writeHead(503, { "Content-Type": "application/json; charset=utf-8", "Retry-After": "5" });
+      res.end(JSON.stringify({ error: "sse_capacity_exceeded", limit: sseConnectionLimit }));
+      return null;
+    }
+
     if (!getStreamRow(store.db, streamId)) {
       res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ error: "stream_not_found", streamId }));
@@ -695,10 +709,16 @@ export function createChunkedStreamManager({
     let ended = false;
     let sub = null;
     let timer = null;
+    const sseSlot = { res };
+    activeSse.add(sseSlot);
+    const releaseSlot = () => {
+      activeSse.delete(sseSlot);
+    };
     const intervalMs = opts.heartbeatMs === undefined ? defaultHeartbeatMs : Math.max(0, toInt(opts.heartbeatMs, 0));
 
     const cleanup = () => {
       ended = true;
+      releaseSlot();
       if (timer) {
         clearInterval(timer);
         timer = null;
@@ -709,10 +729,24 @@ export function createChunkedStreamManager({
         s.unsubscribe();
       }
     };
+    const destroySlowClient = () => {
+      cleanup();
+      try {
+        if (typeof res.destroy === "function" && !res.destroyed) res.destroy();
+      } catch {
+        // ignore
+      }
+    };
     const write = (chunk) => {
       if (ended || res.writableEnded || res.destroyed) return false;
       try {
         res.write(chunk);
+        // Slow-client backpressure: buffered bytes over the limit → drop the
+        // client (and its subscription) rather than growing memory unbounded.
+        if (Number(res.writableLength) > sseBufferedByteLimit) {
+          destroySlowClient();
+          return false;
+        }
         return true;
       } catch {
         cleanup();
@@ -722,6 +756,7 @@ export function createChunkedStreamManager({
     const end = () => {
       if (ended) return;
       ended = true;
+      releaseSlot();
       if (timer) {
         clearInterval(timer);
         timer = null;
@@ -771,6 +806,21 @@ export function createChunkedStreamManager({
       end();
       return null;
     }
+    if (ended) {
+      // The connection was torn down during synchronous replay (slow-client
+      // backpressure or socket error) before `sub` was assigned — unsubscribe
+      // the freshly created subscription so it never lingers in the registry.
+      if (sub) {
+        const s = sub;
+        sub = null;
+        try {
+          s.unsubscribe();
+        } catch {
+          // ignore
+        }
+      }
+      return null;
+    }
     if (sub && sub.closed) {
       // Already terminated synchronously (resync or pre-closed stream): nothing to hold.
       if (sub) {
@@ -796,7 +846,16 @@ export function createChunkedStreamManager({
       const set = subscribers.get(streamId);
       return set ? set.size : 0;
     },
-    options: { maxBlockBytes: blockLimit, retentionMaxBlocks: retentionLimit, heartbeatMs: defaultHeartbeatMs },
+    sseConnectionCount() {
+      return activeSse.size;
+    },
+    options: {
+      maxBlockBytes: blockLimit,
+      retentionMaxBlocks: retentionLimit,
+      heartbeatMs: defaultHeartbeatMs,
+      maxSseConnections: sseConnectionLimit,
+      maxSseBufferedBytes: sseBufferedByteLimit,
+    },
   };
 }
 

@@ -1,8 +1,38 @@
-import { GROUP_NO_REPLY_MARKER, randomId, sha256Hex } from "./contracts.mjs";
+import { GROUP_NO_REPLY_MARKER, randomId, sha256Hex, W9Error } from "./contracts.mjs";
 
 const MAX_MEMORY_BYTES = 64 * 1024;
 const DEFAULT_SINGLE_MSG_BYTES = 4 * 1024;
 const DEFAULT_CONTEXT_BYTES = 16 * 1024;
+// [P2-6] Input bounds for room payloads.
+const MAX_ROOM_ID_LENGTH = 256;
+const MAX_ROOM_LABEL_LENGTH = 256;
+const MAX_ROOM_HOP_COUNT = 64;
+
+function roomNotFound(roomId) {
+  return new W9Error("ROOM_NOT_FOUND", "ROOM_NOT_FOUND", 404, { roomId: roomId ?? null });
+}
+
+function invalidInput(message) {
+  return new W9Error("INVALID_INPUT", message, 400);
+}
+
+function isPlainRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function requireNonEmptyString(value, field, { required = true, maxLength = MAX_ROOM_ID_LENGTH } = {}) {
+  if (value === undefined || value === null) {
+    if (!required) return undefined;
+    throw invalidInput(`${field} must be a non-empty string`);
+  }
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw invalidInput(`${field} must be a non-empty string`);
+  }
+  if (value.length > maxLength) {
+    throw invalidInput(`${field} exceeds maximum length ${maxLength}`);
+  }
+  return value;
+}
 
 function dbOf(store) {
   if (!store || !store.db || typeof store.db.prepare !== "function") {
@@ -44,6 +74,7 @@ function roomView(row) {
     roomId: row.room_id,
     allowAgentMentions: Boolean(row.allow_agent_mentions),
     relayPaused: Boolean(row.relay_paused),
+    relayPauseReason: row.relay_pause_reason ?? null,
     leaderMemberId: row.leader_member_id,
     unmentionedPolicy: row.unmentioned_policy,
     maxAgentHops: row.max_agent_hops,
@@ -146,12 +177,10 @@ export function parseRoomMentions(text, members, options = {}) {
   const mentioned = new Set();
   const steered = new Set();
   let mentionAll = false;
-  const allRe = /(^|[^A-Za-z0-9_@./+\-])@(!)?(all|所有人)(?=$|[^A-Za-z0-9_./+\-])/giu;
+  // @all / @全体 / @全体成员 / @所有人 (longest alternatives first).
+  const allRe = /(^|[^A-Za-z0-9_@./+\-])@(!)?(全体成员|所有人|全体|all)(?=$|[^A-Za-z0-9_./+\-])/giu;
   for (const match of masked.matchAll(allRe)) {
-    if (isHuman) {
-      mentionAll = true;
-      if (match[2]) mentionAll = true;
-    }
+    if (match[3]) mentionAll = true;
   }
   const aliasLookup = new Map();
   for (const item of aliases) aliasLookup.set(item.alias.toLocaleLowerCase(), item.memberId);
@@ -167,14 +196,14 @@ export function parseRoomMentions(text, members, options = {}) {
     ? aliases.map((item) => escapeRegExp(item.alias).replace(/ /g, "\\s+")).join("|")
     : "(?!)";
   const leadingRe = new RegExp(`^\\s*@!?(${leadingAliasPattern})(?=$|[^A-Za-z0-9_./+\\-])\\s*[,，。:：\\-!?！？;；\\)]?\\s*`, "iu");
-  const leadingAllRe = /^\s*@(?:all|所有人)(?=$|[^A-Za-z0-9_./+\-])\s*[,，。:：\-!?！？;；\)]?\s*/iu;
+  const leadingAllRe = /^\s*@!?(?:全体成员|所有人|全体|all)(?=$|[^A-Za-z0-9_./+\-])\s*[,，。:：\-!?！？;；\)]?\s*/iu;
   while (true) {
     const match = strippedLeadingMention.match(leadingRe);
     if (match) {
       strippedLeadingMention = strippedLeadingMention.slice(match[0].length);
       continue;
     }
-    if (isHuman) {
+    {
       const allMatch = strippedLeadingMention.match(leadingAllRe);
       if (allMatch) {
         strippedLeadingMention = strippedLeadingMention.slice(allMatch[0].length);
@@ -203,6 +232,42 @@ function defaultAlive(pid) {
   } catch {
     return false;
   }
+}
+
+const LOW_INFO_RE =
+  /^(?:ok|okay|done|yes|no|sure|thanks|thank\s+you|got\s+it|收到|好的|好|嗯|行|可以|明白|了解|知道了|没问题|谢谢|感谢|赞|👌|👍)[.!。！!，,\s]*$/iu;
+const ENTITY_STOPWORDS = new Set([
+  "ok", "okay", "done", "yes", "no", "sure", "thanks", "thank", "you", "got", "it", "the", "a", "an",
+  "is", "are", "was", "were", "to", "of", "and", "or", "in", "on", "at", "for", "with", "this", "that",
+  "please", "pls", "hi", "hello", "hey", "just", "now", "again", "still", "very", "so", "then",
+  "收到", "好的", "好", "嗯", "行", "可以", "明白", "了解", "知道了", "没问题", "谢谢", "感谢", "请", "的", "了",
+]);
+
+/**
+ * Extract informational entities from a bot message for repetition detection.
+ * Mentions are stripped (they carry routing, not content) and stopwords are
+ * dropped so that "ok @b" / "好的 @a" style acks produce an empty token set.
+ */
+function extractMessageEntities(body) {
+  const stripped = String(body ?? "")
+    .replace(/@!?[^\s@]+/gu, " ")
+    .replace(/```[\s\S]*?```|`[^`]*`/g, (block) => ` ${block.replace(/[`]/g, " ")} `)
+    .trim();
+  const tokens = (stripped.toLocaleLowerCase().match(/[a-z0-9_]+|[\u3400-\u9fff]+/gu) ?? [])
+    .flatMap((token) => {
+      // Split long CJK runs into bigrams so "状态更新" vs "状态更新一下" still share entities.
+      if (/^[\u3400-\u9fff]+$/u.test(token) && token.length > 2) {
+        const grams = [];
+        for (let i = 0; i < token.length - 1; i++) grams.push(token.slice(i, i + 2));
+        return grams;
+      }
+      return [token];
+    })
+    .filter((token) => token.length >= 2 || /^[\u3400-\u9fff]+$/u.test(token))
+    .filter((token) => !ENTITY_STOPWORDS.has(token));
+  const unique = [...new Set(tokens)].slice(0, 24);
+  const lowInfo = unique.length === 0 || LOW_INFO_RE.test(stripped);
+  return { tokens: unique, lowInfo };
 }
 
 export function createBotLoopGuard({
@@ -251,18 +316,33 @@ export function createBotLoopGuard({
       const bodyHash = sha256Hex(normalizedBody(body));
       const duplicate = events.some((event) => event.senderId === senderId && event.recipientId === recipientId && event.bodyHash === bodyHash);
       if (duplicate) return { allowed: false, reason: "duplicate" };
+      const { tokens: entities, lowInfo } = extractMessageEntities(body);
+      // Anti-parroting: reject when two consecutive turns in the same chain add
+      // no new entities (or are low-information acks), which stops infinite
+      // "ack → ack" / paraphrased-echo relays that exact-hash dedupe cannot see.
+      const chainEvents = Array.isArray(chains[chainId]) ? chains[chainId] : [];
+      const priorEntities = new Set();
+      for (const event of chainEvents) {
+        if (Array.isArray(event?.entities)) for (const token of event.entities) priorEntities.add(token);
+      }
+      const hasNewEntities = entities.some((token) => !priorEntities.has(token));
+      const noNewEntities = !hasNewEntities;
+      const previous = chainEvents.length ? chainEvents[chainEvents.length - 1] : null;
+      const previousUninformative = Boolean(previous && (previous.lowInfo === true || previous.noNewEntities === true));
+      if ((lowInfo || noNewEntities) && previousUninformative) {
+        return { allowed: false, reason: "repetitive_loop" };
+      }
       if (isReplyToBot && !expectReply) {
-        const event = { at: timestamp, chainId, senderId, recipientId, bodyHash, notifyOnly: true };
+        const event = { at: timestamp, chainId, senderId, recipientId, bodyHash, notifyOnly: true, lowInfo, noNewEntities, entities };
         events.push(event);
-        chains[chainId] = [...(Array.isArray(chains[chainId]) ? chains[chainId] : []), event].slice(-maxEvents);
+        chains[chainId] = [...chainEvents, event].slice(-maxEvents);
         save(scopeKey, events, 0, chains);
         return { allowed: true, notifyOnly: true, reason: "reply_to_reply_downgraded" };
       }
-      const lowInfo = /^(?:ok|done|收到|好的|谢谢|got\s+it)[.!。！!，,\s]*$/iu.test(String(body).replace(/@[^\s]+/gu, "").trim());
       if (lowInfo && /@/u.test(String(body))) return { allowed: false, reason: "low_info_ping_pong" };
-      const event = { at: timestamp, chainId, senderId, recipientId, bodyHash, notifyOnly: false };
+      const event = { at: timestamp, chainId, senderId, recipientId, bodyHash, notifyOnly: false, lowInfo, noNewEntities, entities };
       events.push(event);
-      chains[chainId] = [...(Array.isArray(chains[chainId]) ? chains[chainId] : []), event].slice(-maxEvents);
+      chains[chainId] = [...chainEvents, event].slice(-maxEvents);
       save(scopeKey, events, 0, chains);
       return { allowed: true, notifyOnly: false, reason: "allowed" };
     });
@@ -312,22 +392,42 @@ export function createGroupRoomManager({
     return roomView(getRawRoom(roomId));
   });
   const addMember = (roomId, input = {}) => writeTx(store, () => {
-    if (!getRawRoom(roomId)) throw new Error("ROOM_NOT_FOUND");
-    const memberId = String(input.memberId ?? "");
-    if (!memberId || !input.threadId || !input.botId) throw new TypeError("memberId, threadId and botId are required");
+    if (!getRawRoom(roomId)) throw roomNotFound(roomId);
+    if (!isPlainRecord(input)) throw invalidInput("member payload must be an object");
+    const memberId = requireNonEmptyString(input.memberId, "memberId");
+    const threadId = requireNonEmptyString(input.threadId, "threadId");
+    const botId = requireNonEmptyString(input.botId, "botId");
+    const displayName = requireNonEmptyString(input.displayName, "displayName", {
+      required: false,
+      maxLength: MAX_ROOM_LABEL_LENGTH,
+    });
+    const handle = requireNonEmptyString(input.handle, "handle", {
+      required: false,
+      maxLength: MAX_ROOM_LABEL_LENGTH,
+    });
+    const hostId = requireNonEmptyString(input.hostId, "hostId", { required: false });
+    const roleSnapshot = requireNonEmptyString(input.roleSnapshot, "roleSnapshot", {
+      required: false,
+      maxLength: MAX_ROOM_LABEL_LENGTH,
+    });
+    if (input.powerLevel !== undefined && input.powerLevel !== null && !Number.isFinite(Number(input.powerLevel))) {
+      throw invalidInput("powerLevel must be a finite number");
+    }
+    const effectiveDisplayName = displayName ?? memberId;
+    const effectiveHandle = (handle ?? memberId).replace(/^@/, "");
     const timestamp = now();
     const existing = getRawMember(roomId, memberId);
     if (existing) {
       db.prepare(`UPDATE group_room_members SET host_id=?, thread_id=?, bot_id=?, display_name=?, handle=?, role_snapshot=?,
         power_level=?, status='active', updated_at_ms=? WHERE room_id=? AND member_id=?`).run(
-        input.hostId ?? "local", input.threadId, input.botId, input.displayName ?? memberId, String(input.handle ?? memberId).replace(/^@/, ""),
-        input.roleSnapshot ?? "", Number(input.powerLevel ?? 0), timestamp, roomId, memberId,
+        hostId ?? "local", threadId, botId, effectiveDisplayName, effectiveHandle,
+        roleSnapshot ?? "", Number(input.powerLevel ?? 0), timestamp, roomId, memberId,
       );
     } else {
       db.prepare(`INSERT INTO group_room_members(room_id, member_id, host_id, thread_id, bot_id, display_name, handle,
         role_snapshot, power_level, joined_at_seq, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-        roomId, memberId, input.hostId ?? "local", input.threadId, input.botId, input.displayName ?? memberId,
-        String(input.handle ?? memberId).replace(/^@/, ""), input.roleSnapshot ?? "", Number(input.powerLevel ?? 0),
+        roomId, memberId, hostId ?? "local", threadId, botId, effectiveDisplayName, effectiveHandle,
+        roleSnapshot ?? "", Number(input.powerLevel ?? 0),
         Number(getRawRoom(roomId).last_seq) + 1, timestamp, timestamp,
       );
     }
@@ -343,7 +443,7 @@ export function createGroupRoomManager({
   });
   const updateRoomMemory = (roomId, input = {}) => writeTx(store, () => {
     const room = getRawRoom(roomId);
-    if (!room) throw new Error("ROOM_NOT_FOUND");
+    if (!room) throw roomNotFound(roomId);
     if (Number(input.expectedVersion) !== Number(room.memory_version)) {
       const error = new Error("MEMORY_VERSION_CONFLICT");
       error.code = "MEMORY_VERSION_CONFLICT";
@@ -357,9 +457,41 @@ export function createGroupRoomManager({
   });
   const postMessage = (roomId, input = {}) => writeTx(store, () => {
     let room = getRawRoom(roomId);
-    if (!room) throw new Error("ROOM_NOT_FOUND");
+    if (!room) throw roomNotFound(roomId);
+    if (!isPlainRecord(input)) throw invalidInput("message payload must be an object");
     const senderType = input.senderType;
-    if (!['human', 'agent', 'system'].includes(senderType)) throw new TypeError("invalid senderType");
+    if (!["human", "agent", "system"].includes(senderType)) throw invalidInput("invalid senderType");
+    if (input.content !== undefined && input.content !== null && typeof input.content !== "string") {
+      throw invalidInput("content must be a string");
+    }
+    if (input.senderName !== undefined && input.senderName !== null && typeof input.senderName !== "string") {
+      throw invalidInput("senderName must be a string");
+    }
+    if (input.senderMemberId !== undefined && input.senderMemberId !== null) {
+      requireNonEmptyString(input.senderMemberId, "senderMemberId");
+    }
+    if (input.replyToSeq !== undefined && input.replyToSeq !== null) {
+      if (!Number.isInteger(input.replyToSeq) || input.replyToSeq < 0) {
+        throw invalidInput("replyToSeq must be a non-negative integer");
+      }
+    }
+    const hopCountInput = input.hopCount === undefined || input.hopCount === null ? 0 : input.hopCount;
+    if (!Number.isInteger(hopCountInput) || hopCountInput < 0 || hopCountInput > MAX_ROOM_HOP_COUNT) {
+      throw invalidInput(`hopCount must be an integer between 0 and ${MAX_ROOM_HOP_COUNT}`);
+    }
+    if (input.humanEpoch !== undefined && input.humanEpoch !== null) {
+      if (!Number.isInteger(input.humanEpoch) || input.humanEpoch < 0) {
+        throw invalidInput("humanEpoch must be a non-negative integer");
+      }
+    }
+    if (input.visibleToMemberIds !== undefined && input.visibleToMemberIds !== null) {
+      if (!Array.isArray(input.visibleToMemberIds) || input.visibleToMemberIds.some((id) => typeof id !== "string" || !id)) {
+        throw invalidInput("visibleToMemberIds must be an array of non-empty strings");
+      }
+    }
+    if (input.metadata !== undefined && input.metadata !== null && !isPlainRecord(input.metadata)) {
+      throw invalidInput("metadata must be an object");
+    }
     if (senderType === "agent" && input.humanEpoch != null && Number(input.humanEpoch) < Number(room.human_epoch)) {
       return { rejected: true, reason: "stale_human_epoch", wakeTargets: [] };
     }
@@ -397,13 +529,13 @@ export function createGroupRoomManager({
       const firstTarget = [...targetIds][0];
       guardResult = loopGuard.admitMessage({
         scopeKey: String(input.scopeKey ?? roomId), chainId: String(input.chainId ?? roomId), senderId: input.senderMemberId ?? input.senderName,
-        isHuman: false, recipientId: firstTarget, body: input.content, hops: Number(input.hopCount ?? 0),
+        isHuman: false, recipientId: firstTarget, body: input.content, hops: hopCountInput,
         isReplyToBot: Boolean(input.isReplyToBot ?? input.metadata?.isReplyToBot),
         expectReply: Boolean(input.expectReply ?? input.metadata?.expectReply),
       });
       if (!guardResult.allowed || guardResult.notifyOnly) targetIds.clear();
     }
-    let hopCount = Number(input.hopCount ?? 0);
+    let hopCount = hopCountInput;
     const message = insertMessage(roomId, {
       senderType, senderMemberId: input.senderMemberId ?? null, senderName: input.senderName ?? "",
       content: String(input.content ?? ""), mentionedMemberIds: parsed.mentionedMemberIds,
@@ -430,10 +562,41 @@ export function createGroupRoomManager({
       WHERE room_id=? AND member_id=?`).run(Number(input.seq ?? member.last_delivered_seq), Number(input.rosterVersion ?? member.last_roster_version), Number(input.memoryVersion ?? member.last_memory_version), now(), roomId, memberId);
     return memberView(getRawMember(roomId, memberId));
   });
+  const buildRoster = (roomId) => {
+    const room = getRawRoom(roomId);
+    if (!room) return null;
+    const leaderMemberId = room.leader_member_id ?? null;
+    const members = activeMembers(roomId).map((row) => {
+      const view = memberView(row);
+      return {
+        memberId: view.memberId,
+        botId: view.botId,
+        displayName: view.displayName,
+        handle: view.handle,
+        roleSnapshot: view.roleSnapshot ?? "",
+        isLeader: leaderMemberId != null && view.memberId === leaderMemberId,
+      };
+    });
+    const leader = leaderMemberId ? members.find((m) => m.memberId === leaderMemberId) ?? null : null;
+    return { roomId, leaderMemberId, leader, members };
+  };
+  const formatRoster = (roster) => {
+    if (!roster) return "";
+    const leaderLabel = roster.leader
+      ? `@${roster.leader.handle || roster.leader.memberId}`
+      : roster.leaderMemberId
+        ? `[${roster.leaderMemberId}]`
+        : "none";
+    const lines = roster.members.map((item) => {
+      const role = item.roleSnapshot ? String(item.roleSnapshot).replace(/\s+/gu, " ").slice(0, 80) : "-";
+      return `- ${item.displayName} (@${item.handle}) [${item.memberId}] role=${role}${item.isLeader ? " [leader]" : ""}`;
+    });
+    return [`ROSTER (leader: ${leaderLabel})`, ...lines].join("\n");
+  };
   const packIncrementalContext = (roomId, memberId) => writeTx(store, () => {
     const room = getRawRoom(roomId);
     const member = getRawMember(roomId, memberId);
-    if (!room) throw new Error("ROOM_NOT_FOUND");
+    if (!room) throw roomNotFound(roomId);
     if (!member) throw new Error("MEMBER_NOT_FOUND");
     const rows = db.prepare("SELECT * FROM group_room_messages WHERE room_id=? AND seq>? ORDER BY seq").all(roomId, member.last_delivered_seq);
     const visible = rows.filter((row) => row.sender_member_id !== memberId && (row.visible_to_member_ids_json == null || jsonParse(row.visible_to_member_ids_json, []).includes(memberId)));
@@ -443,42 +606,146 @@ export function createGroupRoomManager({
       item.content = truncateUtf8(item.content, maxSingleMsgBytes, suffix);
       return item;
     });
-    const rosterIncluded = Number(member.last_roster_version) < Number(room.roster_version);
+    // ROSTER is injected on EVERY wakeup (compact: displayName, @handle, role, leader).
+    const rosterIncluded = true;
     const memoryIncluded = Number(member.last_memory_version) < Number(room.memory_version);
-    const roster = rosterIncluded ? activeMembers(roomId).map(memberView) : null;
+    const rosterData = buildRoster(roomId);
+    const roster = rosterData.members;
+    const rosterText = formatRoster(rosterData);
     const memory = memoryIncluded ? room.memory_md : null;
     const formatMessage = (item) => `[${item.seq}] ${item.senderName}: ${item.content}`;
-    let selected = [...messages];
-    const omitted = [];
+    let selected = [];
+    let omitted = [];
     const compose = () => {
       const sections = [];
-      if (rosterIncluded) sections.push(`ROSTER\n${roster.map((item) => `- ${item.displayName} (@${item.handle}) [${item.memberId}]`).join("\n")}`);
+      sections.push(rosterText);
       if (memoryIncluded) sections.push(`ROOM_MEMORY\n${memory}`);
       sections.push(...selected.map(formatMessage));
-      if (omitted.length) sections.push(`[omitted seq ${omitted[0]}-${omitted[1]} due context budget]`);
+      if (omitted.length) sections.push(`[omitted seq ${omitted[0]}-${omitted[omitted.length - 1]} due context budget; delivered next wakeup]`);
       return sections.join("\n");
     };
-    while (utf8Bytes(compose()) > maxContextBudgetBytes && selected.length > 0) {
-      const removed = selected.shift();
-      omitted.push(removed.seq);
+    // Deliver the OLDEST contiguous prefix that fits the budget. Never drop
+    // older messages while advancing the cursor past them: trimmed newer
+    // messages stay behind the cursor and are delivered on the next wakeup.
+    for (let i = 0; i < messages.length; i++) {
+      selected = messages.slice(0, i + 1);
+      omitted = messages.slice(i + 1).map((item) => item.seq);
+      if (utf8Bytes(compose()) <= maxContextBudgetBytes) continue;
+      if (i === 0) {
+        // Even the first message exceeds the budget: deliver it truncated and
+        // advance the cursor to it so the room can never deadlock.
+        omitted = messages.slice(1).map((item) => item.seq);
+        break;
+      }
+      selected = messages.slice(0, i);
+      omitted = messages.slice(i).map((item) => item.seq);
+      break;
     }
     let context = compose();
     if (utf8Bytes(context) > maxContextBudgetBytes) context = truncateUtf8(context, maxContextBudgetBytes, "\n[truncated context]");
-    commitMemberCursor(roomId, memberId, { seq: room.last_seq, rosterVersion: room.roster_version, memoryVersion: room.memory_version });
+    const deliveredMaxSeq = selected.length ? Number(selected[selected.length - 1].seq) : null;
+    const trimmed = omitted.length > 0;
+    // Advance only to what was actually delivered contiguously. When nothing
+    // was trimmed, trailing rows are own/invisible messages and the cursor may
+    // safely jump to room.last_seq (legacy behaviour).
+    const cursorSeq = trimmed
+      ? deliveredMaxSeq != null
+        ? deliveredMaxSeq
+        : Number(member.last_delivered_seq)
+      : Number(room.last_seq);
+    commitMemberCursor(roomId, memberId, { seq: cursorSeq, rosterVersion: room.roster_version, memoryVersion: room.memory_version });
     return {
-      roomId, memberId, messages: selected, roster, memory, rosterIncluded, memoryIncluded,
+      roomId, memberId, messages: selected, roster, rosterIncluded, memory, memoryIncluded,
+      leaderMemberId: rosterData.leaderMemberId, leader: rosterData.leader,
       omittedSeqRange: omitted.length ? [omitted[0], omitted[omitted.length - 1]] : null,
-      context, nextSeq: room.last_seq, rosterVersion: room.roster_version, memoryVersion: room.memory_version,
+      context, nextSeq: cursorSeq, cursorSeq, roomLastSeq: Number(room.last_seq),
+      rosterVersion: room.roster_version, memoryVersion: room.memory_version,
     };
   });
+  const updateRoom = (roomId, input = {}) => writeTx(store, () => {
+    const room = getRawRoom(roomId);
+    if (!room) throw roomNotFound(roomId);
+    if (!isPlainRecord(input)) throw invalidInput("room update payload must be an object");
+    const fields = {};
+    if (input.title !== undefined) {
+      fields.title = requireNonEmptyString(input.title, "title", { maxLength: MAX_ROOM_LABEL_LENGTH });
+    }
+    if (input.maxAgentHops !== undefined) {
+      const hops = input.maxAgentHops;
+      if (!Number.isInteger(hops) || hops < 0 || hops > MAX_ROOM_HOP_COUNT) {
+        throw invalidInput(`maxAgentHops must be an integer between 0 and ${MAX_ROOM_HOP_COUNT}`);
+      }
+      fields.max_agent_hops = hops;
+    }
+    if (input.leaderMemberId !== undefined) {
+      if (input.leaderMemberId !== null) requireNonEmptyString(input.leaderMemberId, "leaderMemberId");
+      fields.leader_member_id = input.leaderMemberId ?? null;
+    }
+    if (input.allowAgentMentions !== undefined) {
+      fields.allow_agent_mentions = input.allowAgentMentions ? 1 : 0;
+    }
+    // replyPolicy: either the unmentioned-policy string, or an object with
+    // unmentionedPolicy / allowAgentMentions / maxAgentHops.
+    const policyRaw = input.replyPolicy ?? input.unmentionedPolicy;
+    let policy = null;
+    if (isPlainRecord(policyRaw)) {
+      const nestedPolicy = policyRaw.unmentionedPolicy ?? policyRaw.unmentioned_policy;
+      if (nestedPolicy !== undefined) policy = nestedPolicy;
+      const nestedMentions = policyRaw.allowAgentMentions ?? policyRaw.allow_agent_mentions;
+      if (nestedMentions !== undefined) fields.allow_agent_mentions = nestedMentions ? 1 : 0;
+      const nestedHops = policyRaw.maxAgentHops ?? policyRaw.max_agent_hops;
+      if (nestedHops !== undefined) {
+        const hops = nestedHops;
+        if (!Number.isInteger(hops) || hops < 0 || hops > MAX_ROOM_HOP_COUNT) {
+          throw invalidInput(`maxAgentHops must be an integer between 0 and ${MAX_ROOM_HOP_COUNT}`);
+        }
+        fields.max_agent_hops = hops;
+      }
+    } else if (policyRaw !== undefined) {
+      policy = policyRaw;
+    }
+    if (policy !== null) {
+      if (!["none", "last_speaker", "all", "leader"].includes(policy)) {
+        throw invalidInput("replyPolicy/unmentionedPolicy must be one of none, last_speaker, all, leader");
+      }
+      fields.unmentioned_policy = policy;
+    }
+    const keys = Object.keys(fields);
+    const timestamp = now();
+    if (keys.length > 0) {
+      const setClause = keys.map((key) => `${key} = ?`).join(", ");
+      db.prepare(`UPDATE group_rooms SET ${setClause}, updated_at_ms = ? WHERE room_id = ?`).run(
+        ...keys.map((key) => fields[key]), timestamp, roomId,
+      );
+    } else {
+      db.prepare("UPDATE group_rooms SET updated_at_ms = ? WHERE room_id = ?").run(timestamp, roomId);
+    }
+    return roomView(getRawRoom(roomId));
+  });
+  const archiveRoom = (roomId, input = {}) => writeTx(store, () => {
+    if (!getRawRoom(roomId)) throw roomNotFound(roomId);
+    const reason = typeof input.reason === "string" && input.reason.trim() ? input.reason.trim().slice(0, 200) : "archived";
+    db.prepare(
+      "UPDATE group_rooms SET relay_paused=1, relay_pause_reason=?, relay_generation=relay_generation+1, updated_at_ms=? WHERE room_id=?",
+    ).run(reason, now(), roomId);
+    return roomView(getRawRoom(roomId));
+  });
+  const deleteRoom = (roomId) => writeTx(store, () => {
+    if (!getRawRoom(roomId)) return false;
+    db.prepare("DELETE FROM group_room_messages WHERE room_id = ?").run(roomId);
+    db.prepare("DELETE FROM group_room_members WHERE room_id = ?").run(roomId);
+    db.prepare("DELETE FROM group_rooms WHERE room_id = ?").run(roomId);
+    return true;
+  });
   const stopRoomRelay = (roomId) => writeTx(store, () => {
-    if (!getRawRoom(roomId)) throw new Error("ROOM_NOT_FOUND");
+    if (!getRawRoom(roomId)) throw roomNotFound(roomId);
     db.prepare("UPDATE group_rooms SET relay_generation=relay_generation+1, relay_paused=1, relay_pause_reason=?, updated_at_ms=? WHERE room_id=?").run("stopped", now(), roomId);
     return roomView(getRawRoom(roomId));
   });
   return {
     createRoom, getRoom: (roomId) => roomView(getRawRoom(roomId)), listRooms: () => db.prepare("SELECT * FROM group_rooms ORDER BY created_at_ms, room_id").all().map(roomView),
     addMember, removeMember, updateRoomMemory, postMessage, packIncrementalContext, commitMemberCursor, stopRoomRelay,
+    updateRoom, archiveRoom, deleteRoom, getRoster: (roomId) => buildRoster(roomId), formatRoster,
   };
 }
 

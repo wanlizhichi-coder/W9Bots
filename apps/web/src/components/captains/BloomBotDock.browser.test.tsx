@@ -91,7 +91,7 @@ const SAMPLE_BOTS: ReadonlyArray<EnvironmentThreadShell> = [
     id: "bot-tibo",
     environmentId: "env-client",
     title: "Tibo",
-    role: "PM-KCAPP",
+    role: "PM-DemoApp",
     icon: "compass",
     color: "teal",
     createdAt: "2026-12-23T08:04:00.000Z",

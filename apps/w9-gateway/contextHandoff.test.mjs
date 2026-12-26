@@ -10,6 +10,10 @@ import {
   MAX_WORKER_DIGEST_TOTAL_CHARS,
   safeSliceUtf16,
   historyExcerpt,
+  headTailExcerpt,
+  extractPinnedState,
+  formatPinnedState,
+  extractPinnedConversationState,
   appendWorkerDigest,
   formatWorkerDigestsForPrompt,
   buildBudgetedChatWindow,
@@ -322,8 +326,8 @@ test("appendWorkerDigest normalizes summary (single line, trimmed, capped at 600
   assert.equal(digest.summary.includes("\r"), false);
   assert.equal(digest.summary.includes("第一行\n"), false);
   assert.ok(digest.summary.length <= MAX_WORKER_DIGEST_ENTRY_CHARS);
-  assert.ok(digest.summary.includes("已省略中间内容"));
-  assert.ok(digest.summary.includes('按消息 ID "修复" 检索全文') === false); // no stray msgId hint
+  assert.match(digest.summary, /…\[省略 \d+ 字符\]…/);
+  assert.equal(digest.summary.includes('按消息 ID "修复" 检索全文'), false); // no stray msgId hint
 
   const short = appendWorkerDigest([], { workerTitle: "T", eventKind: "completed", summary: "  简短摘要  " });
   assert.equal(short[0].summary, "简短摘要");
@@ -334,9 +338,9 @@ test("appendWorkerDigest normalizes summary (single line, trimmed, capped at 600
   assert.equal(rendered.split("\n").length, 1);
   assert.ok(rendered.startsWith("- ["));
   assert.ok(rendered.includes("修复 登录：第一行 第二行 内容"));
-  assert.ok(rendered.includes("已省略中间内容"));
-  assert.ok(rendered.includes("[... 已省略中间内容 ...]"), "flattened omission marker stays on the bullet line");
-  assert.ok(rendered.endsWith("…") || /\[\.\.\. 已省略中间内容 \.\.\.\] \S+$/.test(rendered));
+  assert.match(rendered, /…\[省略 \d+ 字符\]…/, "flattened head/tail omission marker stays on the bullet line");
+  // The tail of the summary survives (head + tail truncation, not a head-only cut).
+  assert.ok(rendered.endsWith("内容"), "summary tail must survive on the bullet line");
 
   // Entries with neither title nor summary are rejected
   const rejected = appendWorkerDigest([], { reportId: "r9", eventKind: "completed", summary: "   " });
@@ -1182,4 +1186,291 @@ test("searchBotHistory does not mutate stored messages and tolerates non-string 
   const win = buildBudgetedChatWindow(history, { chosenModel: "gpt-6.2-sol" });
   assert.equal(win.stats.totalMessages, 2);
   assert.equal(win.selectedMessages[1].content, "");
+});
+
+// ---------------------------------------------------------------------------
+// 7. headTailExcerpt — head/tail truncation with an explicit omission count
+// ---------------------------------------------------------------------------
+
+test("headTailExcerpt returns short text unchanged and handles invalid limits", () => {
+  assert.equal(headTailExcerpt("", 100), "");
+  assert.equal(headTailExcerpt(null, 100), "");
+  assert.equal(headTailExcerpt(undefined, 100), "");
+  const short = "短文本";
+  assert.equal(headTailExcerpt(short, 100), short);
+  assert.equal(headTailExcerpt("abcdef", 1), "…");
+  assert.equal(headTailExcerpt("abcdef", 0), "");
+  assert.equal(headTailExcerpt("abcdef", -5), "");
+  // Non-numeric limit falls back to the default single-message budget.
+  assert.equal(headTailExcerpt("abcdef", "not-a-number"), "abcdef");
+  // Null options object is tolerated.
+  assert.equal(headTailExcerpt("abcdef", 3, null), "a…f");
+});
+
+test("headTailExcerpt keeps ~60-65% head and ~35-40% tail and reports the exact omitted count", () => {
+  const text = `HEAD-${"中".repeat(4000)}-TAIL-ERROR-STACK-LINE-END`;
+  for (const limit of [200, 500, 1000, 2000, 3000]) {
+    const out = headTailExcerpt(text, limit);
+    assert.ok(out.length <= limit, `limit ${limit}: got ${out.length}`);
+    assert.ok(out.startsWith("HEAD-"), "head must survive");
+    assert.ok(out.endsWith("TAIL-ERROR-STACK-LINE-END"), "tail error stack must survive");
+    const m = out.match(/\n…\[省略 (\d+) 字符\]…\n/);
+    assert.ok(m, `missing omission marker at limit ${limit}`);
+    const [head, tail] = out.split(/\n…\[省略 \d+ 字符\]…\n/);
+    const omitted = Number(m[1]);
+    assert.equal(head.length + tail.length + omitted, text.length, "omitted count must be exact");
+    const visible = head.length + tail.length;
+    const headRatio = head.length / visible;
+    const tailRatio = tail.length / visible;
+    assert.ok(headRatio >= 0.6 && headRatio <= 0.66, `head ratio ${headRatio} out of 60-65% window (limit ${limit})`);
+    assert.ok(tailRatio >= 0.34 && tailRatio <= 0.41, `tail ratio ${tailRatio} out of 35-40% window (limit ${limit})`);
+  }
+});
+
+test("headTailExcerpt is surrogate-safe across widths and keeps emoji boundaries", () => {
+  const emojiText = `开始${EMOJI.repeat(600)}结束`;
+  for (const limit of [30, 48, 60, 97, 200, 500, 1000]) {
+    const out = headTailExcerpt(emojiText, limit);
+    assert.ok(out.length <= limit, `limit ${limit}: got ${out.length}`);
+    assert.equal(hasLoneSurrogate(out), false, `lone surrogate at limit ${limit}`);
+    assert.ok(out.length > 0);
+  }
+  const withId = headTailExcerpt(emojiText, 500, { msgId: "msg_42" });
+  assert.ok(withId.length <= 500);
+  assert.equal(hasLoneSurrogate(withId), false);
+  assert.ok(withId.startsWith("开始"));
+  assert.ok(withId.endsWith("结束"));
+  assert.ok(withId.includes('按消息 ID "msg_42" 检索全文'));
+  assert.match(withId, /省略 \d+ 字符/);
+  // Quotes in the msgId are neutralised inside the marker.
+  const quoted = headTailExcerpt(emojiText, 500, { msgId: 'bad"id' });
+  assert.equal(quoted.includes('"bad"id"'), false);
+});
+
+test("headTailExcerpt degrades gracefully when the omission marker cannot fit", () => {
+  const text = "A".repeat(10) + "B".repeat(400);
+  for (const limit of [2, 5, 10, 15, 20]) {
+    const out = headTailExcerpt(text, limit);
+    assert.ok(out.length <= limit, `limit ${limit}: ${out.length}`);
+    assert.ok(out.length > 0);
+    assert.equal(hasLoneSurrogate(out), false);
+  }
+  const tiny = headTailExcerpt(text, 20);
+  assert.ok(tiny.startsWith("A"));
+  assert.ok(tiny.endsWith("B"));
+  assert.ok(tiny.includes("…"));
+  assert.match(tiny, /…\[省略 \d+ 字符\]…/, "a 20-char budget still fits the counted marker");
+  // Below ~16 chars the marker cannot fit: plain head + ellipsis + tail, no partial marker.
+  const tooSmall = headTailExcerpt(text, 12);
+  assert.ok(tooSmall.length <= 12);
+  assert.ok(tooSmall.startsWith("A"));
+  assert.ok(tooSmall.endsWith("B"));
+  assert.equal(tooSmall.includes("省略"), false, "no partial marker when it cannot fit");
+  assert.equal(tooSmall.includes("["), false, "no partial bracket when the marker cannot fit");
+});
+
+test("buildBudgetedChatWindow truncates oversized messages head+tail so the tail conclusion survives", () => {
+  const stack = "TypeError: boom at foo.mjs:1:1\n    at bar.mjs:2:2";
+  const content = `开头说明-${"中间日志".repeat(600)}\n${stack}`;
+  const messages = [
+    { id: "log-1", role: "assistant", content, createdAt: new Date().toISOString(), model: "gpt-6.2-sol" },
+    { id: "cur", role: "user", content: "继续", createdAt: new Date().toISOString() },
+  ];
+  const res = buildBudgetedChatWindow(messages, {
+    currentUserMsgId: "cur",
+    recentBudgetChars: 2000,
+    maxSingleMessageChars: 400,
+  });
+  const truncated = res.selectedMessages[0];
+  assert.ok(truncated.content.length <= 400);
+  assert.ok(truncated.content.startsWith("开头说明-"));
+  assert.ok(truncated.content.endsWith(stack), "error stack tail must be preserved");
+  assert.match(truncated.content, /…\[省略 \d+ 字符，可用 search_history 按消息 ID "log-1" 检索全文\]…/);
+  assert.equal(hasLoneSurrogate(truncated.content), false);
+  assert.equal(messages[0].content, content, "input must not be mutated");
+
+  // The current user message above the hard cap is also head+tail truncated (tail kept).
+  const curText = `问题开始-${"细".repeat(3000)}-问题结尾结论`;
+  const res2 = buildBudgetedChatWindow(
+    [{ id: "cur-2", role: "user", content: curText, createdAt: new Date().toISOString() }],
+    { currentUserMsgId: "cur-2", recentBudgetChars: 600, maxSingleMessageChars: 300 },
+  );
+  const cur = res2.selectedMessages[0].content;
+  assert.ok(cur.length <= 600);
+  assert.ok(cur.startsWith("问题开始-"));
+  assert.ok(cur.endsWith("-问题结尾结论"));
+  assert.ok(cur.includes('按消息 ID "cur-2" 检索全文'));
+});
+
+test("buildBudgetedChatWindow older block excerpts keep the tail and stay within budget", () => {
+  const messages = [
+    { id: "m0", role: "assistant", content: `早期结论-${"过".repeat(3000)}-最终结论OK`, createdAt: new Date().toISOString() },
+    { id: "m1", role: "user", content: "q".repeat(50), createdAt: new Date().toISOString() },
+  ];
+  const res = buildBudgetedChatWindow(messages, {
+    currentUserMsgId: "m1",
+    recentBudgetChars: 200,
+    olderBudgetChars: 400,
+  });
+  assert.ok(res.olderContextBlock.length <= 400);
+  assert.ok(res.olderContextBlock.includes("id=m0"));
+  assert.ok(res.olderContextBlock.includes("最终结论OK"), "older excerpt tail must survive");
+  assert.match(res.olderContextBlock, /…\[省略 \d+ 字符/);
+  assert.equal(res.stats.olderChars, res.olderContextBlock.length);
+});
+
+// ---------------------------------------------------------------------------
+// 8. Pinned State — durable constraints / open work / decisions / paths & IDs
+// ---------------------------------------------------------------------------
+
+test("extractPinnedState extracts constraints, open work, decisions, paths/IDs and conclusions", () => {
+  const messages = [
+    { id: "u1", role: "user", content: "记住：必须保持所有既有导出向后兼容，不要修改 server.mjs", createdAt: "2026-12-24T01:00:00.000Z" },
+    {
+      id: "a1",
+      role: "assistant",
+      content: "决定采用 headTailExcerpt 作为统一截断策略，文件在 /workspace/w9bots/gateway/contextHandoff.mjs",
+      createdAt: "2026-12-24T01:01:00.000Z",
+      model: "gpt-6.2-sol",
+    },
+    { id: "w1", role: "event", status: "dispatched", content: "后台任务：迁移 sharedData.mjs 文件锁 (threadId=t-1234)", createdAt: "2026-12-24T01:02:00.000Z" },
+    { id: "t1", role: "tool", content: "测试通过 91 项，日志见 /tmp/w9-run.log", createdAt: "2026-12-24T01:03:00.000Z" },
+    { id: "u2", role: "user", content: "你好", createdAt: "2026-12-24T01:04:00.000Z" },
+  ];
+  const state = extractPinnedState(messages);
+  assert.ok(state.constraints.some((x) => x.id === "u1" && x.summary.includes("必须保持所有既有导出向后兼容")));
+  assert.ok(state.keyDecisions.some((x) => x.id === "a1" && x.summary.includes("决定采用 headTailExcerpt")));
+  assert.ok(state.pendingActions.some((x) => x.id === "w1" && x.status === "dispatched"));
+  assert.ok(state.recentConclusions.some((x) => x.id === "t1"));
+  assert.ok(state.paths.includes("/workspace/w9bots/gateway/contextHandoff.mjs"));
+  assert.ok(state.paths.includes("/tmp/w9-run.log"));
+  assert.ok(state.paths.includes("sharedData.mjs"));
+  assert.ok(state.paths.includes("server.mjs"));
+  assert.ok(state.ids.includes("threadId=t-1234"));
+  assert.ok(state.text.startsWith("【Pinned State / 固定约束】"));
+  assert.ok(state.text.includes("约束："));
+  assert.ok(state.text.includes("待处理/未闭环："));
+  assert.ok(state.text.includes("关键决策："));
+  assert.ok(state.text.includes("文件路径/ID："));
+  assert.ok(state.text.includes("最近结论："));
+  assert.equal(state.text.includes("你好"), false, "small talk must not be pinned");
+});
+
+test("extractPinnedState recognizes TODO-style open work and deduplicates references", () => {
+  const messages = [
+    { id: "a1", role: "assistant", content: "TODO: 还需要补充 reportOutbox.test.mjs 的锁测试，环境 environmentId=env-demo-client" },
+    { id: "a2", role: "assistant", content: "再次提到 reportOutbox.test.mjs 与 environmentId=env-demo-client" },
+  ];
+  const state = extractPinnedState(messages);
+  assert.ok(state.pendingActions.some((x) => x.id === "a1"));
+  assert.equal(state.paths.filter((p) => p === "reportOutbox.test.mjs").length, 1);
+  assert.equal(state.ids.filter((id) => id.includes("env-demo-client")).length, 1);
+});
+
+test("formatPinnedState enforces the character budget and handles empty state", () => {
+  assert.equal(formatPinnedState(null), "");
+  assert.equal(formatPinnedState({}), "");
+  assert.equal(extractPinnedState([]).text, "");
+  assert.equal(formatPinnedState({ constraints: [{ summary: "x" }] }, { maxChars: 5 }), "");
+
+  const big = {
+    constraints: Array.from({ length: 8 }, (_, i) => ({ summary: `约束${i}-` + "甲".repeat(400) })),
+    pendingActions: Array.from({ length: 8 }, (_, i) => ({ status: "attention", summary: `待办${i}-` + "乙".repeat(400) })),
+    keyDecisions: Array.from({ length: 8 }, (_, i) => ({ summary: `决策${i}-` + "丙".repeat(400) })),
+    recentConclusions: [{ summary: "结论尾标" }],
+    paths: ["/tmp/a.mjs"],
+    ids: ["threadId=t-9"],
+  };
+  for (const maxChars of [120, 300, 800, 1200]) {
+    const text = formatPinnedState(big, { maxChars });
+    assert.ok(text.length <= maxChars, `maxChars ${maxChars}: got ${text.length}`);
+    assert.ok(text.startsWith("【Pinned State / 固定约束】"));
+    assert.equal(hasLoneSurrogate(text), false);
+  }
+  const full = formatPinnedState(big, { maxChars: 1200 });
+  assert.ok(full.includes("结论尾标"), "tail conclusion survives the budget squeeze");
+  assert.ok(full.includes("约束0-"));
+  assert.ok(full.includes("threadId=t-9"));
+});
+
+test("extractPinnedState keeps the tail of very long constraints and conclusions", () => {
+  const longContent = "必须保留尾部结论 " + "甲".repeat(5000) + " 末尾标记";
+  const state = extractPinnedState([{ id: "u1", role: "user", content: longContent, createdAt: "2026-12-24T01:00:00.000Z" }]);
+  assert.equal(state.constraints.length, 1);
+  assert.ok(state.constraints[0].summary.length <= 360);
+  assert.ok(state.constraints[0].summary.startsWith("必须保留尾部结论"));
+  assert.ok(state.constraints[0].summary.includes("末尾标记"), "tail of a long constraint must survive");
+  assert.match(state.constraints[0].summary, /…\[省略 \d+ 字符\]…/);
+  const tight = extractPinnedState([{ id: "u1", role: "user", content: longContent }], { maxChars: 300 });
+  assert.ok(tight.text.length <= 300);
+  assert.ok(tight.text.includes("末尾标记"), "tail survives the pinned block budget squeeze");
+});
+
+test("extractPinnedConversationState remains a backwards-compatible alias", () => {
+  const messages = [{ id: "u1", role: "user", content: "必须保持兼容", createdAt: "2026-12-24T01:00:00.000Z" }];
+  const alias = extractPinnedConversationState(messages);
+  const direct = extractPinnedState(messages);
+  assert.deepEqual(alias, direct);
+  assert.ok(alias.text.includes("必须保持兼容"));
+  // Explicit options object with maxChars is still honored.
+  const tight = extractPinnedConversationState(messages, { maxChars: 120 });
+  assert.ok(tight.text.length <= 120);
+});
+
+test("buildBudgetedChatWindow pins durable constraints, paths and IDs inside olderContextBlock within budget", () => {
+  const base = new Date("2026-12-24T01:00:00.000Z").getTime();
+  const messages = [
+    {
+      id: "u1",
+      role: "user",
+      content: "规则：禁止修改 server.mjs，必须保留所有导出。关键文件 /workspace/w9bots/gateway/sharedData.mjs",
+      createdAt: new Date(base).toISOString(),
+    },
+    ...Array.from({ length: 6 }, (_, i) => ({
+      id: `m${i}`,
+      role: i % 2 ? "assistant" : "user",
+      content: "填充内容".repeat(120),
+      createdAt: new Date(base + (i + 1) * 1000).toISOString(),
+    })),
+    { id: "cur", role: "user", content: "继续", createdAt: new Date(base + 99999).toISOString() },
+  ];
+  const res = buildBudgetedChatWindow(messages, {
+    currentUserMsgId: "cur",
+    recentBudgetChars: 300,
+    olderBudgetChars: 1200,
+    maxRecentMessages: 3,
+  });
+  assert.equal(res.selectedMessages.at(-1).id, "cur");
+  assert.ok(res.stats.olderCount >= 7);
+  assert.ok(res.olderContextBlock.length <= 1200, `older block ${res.olderContextBlock.length} > 1200`);
+  assert.ok(res.olderContextBlock.includes("【Pinned State / 固定约束】"));
+  assert.ok(res.olderContextBlock.includes("禁止修改 server.mjs"));
+  assert.ok(res.olderContextBlock.includes("sharedData.mjs"));
+  assert.ok(res.olderContextBlock.includes("约束："));
+  assert.equal(res.stats.olderChars, res.olderContextBlock.length);
+  // Older turn lines are still present after the pinned block.
+  assert.ok(res.olderContextBlock.includes("id=m5"));
+  // Re-compressing the same older history pins the exact same constraint again.
+  const again = buildBudgetedChatWindow(messages, {
+    currentUserMsgId: "cur",
+    recentBudgetChars: 300,
+    olderBudgetChars: 1200,
+    maxRecentMessages: 3,
+  });
+  assert.ok(again.olderContextBlock.includes("禁止修改 server.mjs"));
+  assert.ok(again.olderContextBlock.includes("【Pinned State / 固定约束】"));
+});
+
+test("buildBudgetedChatWindow never emits a pinned block when the older budget is too small", () => {
+  const messages = [
+    { id: "u0", role: "user", content: "必须保留这个约束", createdAt: new Date().toISOString() },
+    { id: "m1", role: "assistant", content: "a".repeat(500), createdAt: new Date().toISOString() },
+    { id: "cur", role: "user", content: "继续", createdAt: new Date().toISOString() },
+  ];
+  const zero = buildBudgetedChatWindow(messages, { currentUserMsgId: "cur", recentBudgetChars: 100, olderBudgetChars: 0 });
+  assert.equal(zero.olderContextBlock, "");
+  const tiny = buildBudgetedChatWindow(messages, { currentUserMsgId: "cur", recentBudgetChars: 100, olderBudgetChars: 200 });
+  assert.ok(tiny.olderContextBlock.length <= 200);
+  assert.equal(tiny.olderContextBlock.includes("【Pinned State / 固定约束】"), false);
+  assert.ok(tiny.olderContextBlock.includes("id=u0") || tiny.olderContextBlock.includes("id=m1"));
 });

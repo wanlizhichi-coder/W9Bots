@@ -394,3 +394,144 @@ test("file reservation manager detects exclusive conflicts and allows shared rea
   assert.ok(!active.some((r) => r.reservationId === a.reservationId));
   assert.ok(active.some((r) => r.reservationId === shared.reservationId));
 });
+
+// ---------------------------------------------------------------------------
+// 10. Wave 2 / Slice M2 — board CRUD, initial assignee, lease setter, orphan reclaim
+// ---------------------------------------------------------------------------
+test("createTask accepts an initial assignee and description mapped to spec", () => {
+  const { engine } = makeEngine();
+  const task = engine.createTask({
+    taskId: "t-assign",
+    title: "Assigned on create",
+    description: "Detailed description",
+    assignee: "bot:builder",
+    priority: 10,
+  });
+  assert.equal(task.assignee, "bot:builder");
+  assert.equal(task.spec, "Detailed description");
+  assert.equal(task.status, "planned");
+  assert.equal(task.priority, 10);
+  // assigneeBotId alias works too; blank assignee normalises to null.
+  const viaAlias = engine.createTask({ taskId: "t-alias", title: "Alias", assigneeBotId: "bot:alias" });
+  assert.equal(viaAlias.assignee, "bot:alias");
+  const blank = engine.createTask({ taskId: "t-blank", title: "Blank", assignee: "   " });
+  assert.equal(blank.assignee, null);
+  // Ready tasks can be filtered by the initial assignee.
+  const ready = engine.getReadyTasks({ assignee: "bot:builder" });
+  assert.deepEqual(ready.map((t) => t.task_id), ["t-assign"]);
+});
+
+test("updateTask edits title/spec/priority/assignee with history and rejects terminal tasks", () => {
+  const { engine } = makeEngine();
+  engine.createTask({ taskId: "t1", title: "Original", spec: "old", priority: 50, assignee: "bot:a" });
+
+  const updated = engine.updateTask("t1", { title: "Renamed", description: "new description", priority: 5, assignee: "bot:b", actor: "op", actorRole: "operator-ui" });
+  assert.equal(updated.title, "Renamed");
+  assert.equal(updated.spec, "new description");
+  assert.equal(updated.priority, 5);
+  assert.equal(updated.assignee, "bot:b");
+  assert.equal(updated.row_version, 2);
+  const hist = JSON.parse(updated.history_json);
+  assert.equal(hist.length, 1);
+  assert.equal(hist[0].patch.title, "Renamed");
+  assert.equal(hist[0].actor, "op");
+
+  // Clearing the assignee with null.
+  const cleared = engine.updateTask("t1", { assignee: null });
+  assert.equal(cleared.assignee, null);
+  assert.equal(cleared.title, "Renamed", "unspecified fields stay untouched");
+  assert.equal(cleared.row_version, 3);
+
+  assert.throws(() => engine.updateTask("missing", { title: "x" }), isError("NOT_FOUND", 404));
+  assert.throws(() => engine.updateTask("t1", { title: "   " }), isError("TITLE_REQUIRED", 400));
+  assert.throws(() => engine.updateTask("t1", { priority: "abc" }), isError("INVALID_PRIORITY", 400));
+  assert.throws(() => engine.updateTask("t1", { assignee: 42 }), isError("INVALID_ASSIGNEE", 400));
+
+  // Terminal tasks are immutable.
+  engine.transitionTask("t1", "cancelled", { actor: "op" });
+  assert.throws(() => engine.updateTask("t1", { title: "nope" }), isError("TASK_TERMINAL", 409));
+});
+
+test("deleteTask archives non-terminal tasks as cancelled and is idempotent on terminal tasks", () => {
+  const { engine } = makeEngine();
+  engine.createTask({ taskId: "t1", title: "Active" });
+  engine.claimTask("t1", { workerId: "w1", leaseMs: 1000 });
+  const first = engine.deleteTask("t1", { actor: "op", reason: "cleanup" });
+  assert.equal(first.deleted, true);
+  assert.equal(first.archived, true);
+  assert.equal(first.alreadyTerminal, false);
+  assert.equal(first.task.status, "cancelled");
+  assert.equal(first.task.lease_expires_at_ms, null);
+  assert.equal(first.task.heartbeat_at_ms, null);
+  assert.equal(first.task.claim_epoch, 2);
+  const hist = JSON.parse(first.task.history_json);
+  assert.equal(hist[hist.length - 1].to, "cancelled");
+  assert.equal(hist[hist.length - 1].note, "cleanup");
+
+  // Idempotent on an already-terminal task (no version bump, no extra history).
+  const second = engine.deleteTask("t1");
+  assert.equal(second.deleted, false);
+  assert.equal(second.alreadyTerminal, true);
+  assert.equal(second.task.row_version, first.task.row_version);
+  assert.equal(JSON.parse(second.task.history_json).length, hist.length);
+
+  // Completed tasks are terminal too.
+  engine.createTask({ taskId: "t2", title: "Done" });
+  engine.transitionTask("t2", "prepared", {});
+  engine.transitionTask("t2", "assigned", {});
+  engine.transitionTask("t2", "in_progress", {});
+  engine.transitionTask("t2", "submitted", {});
+  engine.transitionTask("t2", "completed", {});
+  const doneDelete = engine.deleteTask("t2");
+  assert.equal(doneDelete.deleted, false);
+  assert.equal(doneDelete.task.status, "completed");
+
+  assert.throws(() => engine.deleteTask("missing"), isError("NOT_FOUND", 404));
+});
+
+test("setTaskLease sets/clears lease_expires_at_ms and reclaimExpiredLeases reaps stale no-lease orphans to blocked", () => {
+  const { engine, clock } = makeEngine(10_000_000);
+  engine.createTask({ taskId: "t-lease", title: "Lease" });
+  engine.claimTask("t-lease", { workerId: "w1", leaseMs: 1000 });
+  const cleared = engine.setTaskLease("t-lease", null);
+  assert.equal(cleared.lease_expires_at_ms, null);
+  const setAgain = engine.setTaskLease("t-lease", clock.ms + 5000);
+  assert.equal(setAgain.lease_expires_at_ms, clock.ms + 5000);
+  assert.throws(() => engine.setTaskLease("missing", 1), isError("NOT_FOUND", 404));
+  assert.throws(() => engine.setTaskLease("t-lease", "soon"), isError("INVALID_LEASE", 400));
+  engine.unclaimTaskIfAssignee("t-lease", { workerId: "w1" });
+  assert.equal(engine.getTask("t-lease").status, "prepared");
+
+  // Simulate an orphaned in_progress task with NO lease (restart / missed terminal event).
+  engine.createTask({ taskId: "t-orphan", title: "Orphan" });
+  engine.transitionTask("t-orphan", "assigned", { patch: { assignee: "w2" } });
+  engine.transitionTask("t-orphan", "in_progress", {});
+  assert.equal(engine.getTask("t-orphan").lease_expires_at_ms, null);
+
+  // Not stale yet (default 6h): reclaim leaves it alone.
+  clock.ms += 60 * 60 * 1000;
+  assert.deepEqual(engine.reclaimExpiredLeases(), []);
+  assert.equal(engine.getTask("t-orphan").status, "in_progress");
+
+  // After 6h+ the orphan is reclaimed to terminal blocked (archived column, never stuck building).
+  clock.ms += 6 * 60 * 60 * 1000;
+  const reclaimed = engine.reclaimExpiredLeases();
+  assert.deepEqual(reclaimed, ["t-orphan"]);
+  const orphan = engine.getTask("t-orphan");
+  assert.equal(orphan.status, "blocked");
+  assert.equal(orphan.assignee, null);
+  assert.equal(orphan.claim_epoch, 1);
+  const hist = JSON.parse(orphan.history_json);
+  assert.equal(hist[hist.length - 1].note, "orphan_in_progress_no_lease");
+  assert.equal(deriveKanbanColumn(orphan), "archive");
+  // dryRun reports but does not mutate.
+  engine.createTask({ taskId: "t-dry", title: "Dry" });
+  engine.transitionTask("t-dry", "assigned", {});
+  engine.transitionTask("t-dry", "in_progress", {});
+  clock.ms += 7 * 60 * 60 * 1000;
+  assert.deepEqual(engine.reclaimExpiredLeases({ dryRun: true }), ["t-dry"]);
+  assert.equal(engine.getTask("t-dry").status, "in_progress");
+  // A custom staleNoLeaseMs threshold is honoured.
+  assert.deepEqual(engine.reclaimExpiredLeases({ staleNoLeaseMs: 1000 }), ["t-dry"]);
+  assert.equal(engine.getTask("t-dry").status, "blocked");
+});

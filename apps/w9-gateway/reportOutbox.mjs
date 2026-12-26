@@ -8,6 +8,15 @@
 import crypto from "node:crypto";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import {
+  acquireNonceFileLock,
+  DEFAULT_LOCK_STALE_MS,
+  DEFAULT_LOCK_TIMEOUT_MS,
+  isStructuredSilentReport,
+  shouldSuppressSilentReport,
+} from "./backgroundRuntime.mjs";
+
+export { isStructuredSilentReport, shouldSuppressSilentReport };
 
 const OUTBOX_FILENAME = "report-outbox.json";
 const OUTBOX_SCHEMA_VERSION = 1;
@@ -23,6 +32,10 @@ const MAX_ERROR_LENGTH = 500;
 const RUNNING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const ATTENTION_MAX_AGE_MS = 72 * 60 * 60 * 1000;
 const RECENT_FAILED_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+
+// Dispatched workers silent longer than this are explicitly flagged as likely-lost in the prompt.
+export const STALE_WARN_AGE_MS = 2 * 60 * 60 * 1000;
+export const STALE_WARN_LABEL = "【疑似失联/超2小时未回传】";
 
 function normalizePositiveNumber(value, fallback, allowZero = false) {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
@@ -64,7 +77,36 @@ function extractDeliverFailureReason(result) {
 }
 
 function cloneItem(item) {
-  return { ...item };
+  return {
+    ...item,
+    worker: item.worker && typeof item.worker === "object" ? { ...item.worker } : {},
+    botContext: item.botContext && typeof item.botContext === "object" ? { ...item.botContext } : {},
+    stage: item.stage && typeof item.stage === "object" ? { ...item.stage } : {},
+  };
+}
+
+function redactDeep(value, redact, seen = new Set()) {
+  if (typeof value === "string") return redact(value);
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return "[CIRCULAR]";
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => redactDeep(item, redact, seen));
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = redactDeep(v, redact, seen);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function normalizeObjectField(value, redact) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return redactDeep(value, redact);
 }
 
 /**
@@ -86,6 +128,7 @@ export function createReportOutbox(options = {}) {
   }
 
   const logger = options.logger ?? console;
+  const redact = typeof options.redact === "function" ? options.redact : (s) => s;
   const firstRetryMs = normalizePositiveNumber(options.firstRetryMs, DEFAULT_FIRST_RETRY_MS, true);
   const maxRetryMs = Math.max(
     firstRetryMs,
@@ -99,13 +142,67 @@ export function createReportOutbox(options = {}) {
   const nowFn = typeof options.nowFn === "function" ? options.nowFn : () => Date.now();
 
   const outboxPath = path.join(dataDir, OUTBOX_FILENAME);
+  const lockPath = path.join(dataDir, `${OUTBOX_FILENAME}.lock`);
+  const lockOptions = {
+    staleMs: normalizePositiveNumber(options.lockStaleMs, DEFAULT_LOCK_STALE_MS),
+    timeoutMs: normalizePositiveNumber(options.lockTimeoutMs, DEFAULT_LOCK_TIMEOUT_MS),
+    pollMinMs: normalizePositiveNumber(options.lockPollMinMs, undefined),
+    pollMaxMs: normalizePositiveNumber(options.lockPollMaxMs, undefined),
+  };
   const items = new Map();
   const inFlight = new Set();
+  const deferredUntil = new Map();
 
   let retryTimer = null;
   let disposed = false;
   let tempSeq = 0;
   let lockTail = Promise.resolve();
+  const knownDiskIds = new Set();
+  const removedIds = new Set();
+
+  async function acquireFileLock() {
+    await fsp.mkdir(dataDir, { recursive: true });
+    try {
+      return await acquireNonceFileLock(lockPath, lockOptions);
+    } catch (error) {
+      if (error?.code === "ELOCKTIMEOUT") {
+        throw new Error(`Timed out acquiring report outbox lock at ${lockPath}`, { cause: error });
+      }
+      throw error;
+    }
+  }
+
+  async function mergeDiskEntries() {
+    let rawText;
+    try { rawText = await fsp.readFile(outboxPath, "utf8"); } catch (error) { if (error?.code === "ENOENT") return; throw error; }
+    let parsed;
+    try { parsed = JSON.parse(rawText); } catch { return; }
+    const rawEntries = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.entries) ? parsed.entries : [];
+    for (const raw of rawEntries) {
+      if (!raw || typeof raw !== "object") continue;
+      const id = typeof raw.reportId === "string" ? raw.reportId.trim() : "";
+      if (!id) continue;
+      if (!knownDiskIds.has(id) && !removedIds.has(id) && !items.has(id)) {
+        const now = nowFn();
+        items.set(id, { reportId: id, botKey: typeof raw.botKey === "string" ? raw.botKey.trim() : "", eventKind: typeof raw.eventKind === "string" ? raw.eventKind.trim() : "", worker: normalizeObjectField(raw.worker, redact), botContext: normalizeObjectField(raw.botContext, redact), stage: normalizeObjectField(raw.stage, redact), createdAt: normalizeIsoTimestamp(raw.createdAt, now), updatedAt: normalizeIsoTimestamp(raw.updatedAt, now), attempts: Number.isInteger(raw.attempts) && raw.attempts >= 0 ? raw.attempts : 0, nextAttemptAt: typeof raw.nextAttemptAt === "number" && Number.isFinite(raw.nextAttemptAt) ? raw.nextAttemptAt : now, lastError: typeof raw.lastError === "string" ? redact(raw.lastError).slice(0, MAX_ERROR_LENGTH) : null });
+      }
+      knownDiskIds.add(id);
+    }
+  }
+
+  function effectiveNextAttemptAt(item, fallbackNow = 0) {
+    const base =
+      typeof item.nextAttemptAt === "number" && Number.isFinite(item.nextAttemptAt)
+        ? item.nextAttemptAt
+        : fallbackNow;
+    const deferred = deferredUntil.get(item.reportId) ?? 0;
+    return Math.max(base, deferred);
+  }
+
+  function computeDeferMs() {
+    const base = firstRetryMs > 0 ? firstRetryMs : 250;
+    return Math.max(250, Math.min(base, 2000));
+  }
 
   function withLock(fn) {
     const run = lockTail.then(fn, fn);
@@ -114,7 +211,10 @@ export function createReportOutbox(options = {}) {
   }
 
   async function persistUnlocked() {
-    await fsp.mkdir(dataDir, { recursive: true });
+    const release = await acquireFileLock();
+    try {
+      await mergeDiskEntries();
+      await fsp.mkdir(dataDir, { recursive: true });
     tempSeq += 1;
     const rand = `${crypto.randomBytes(6).toString("hex")}-${tempSeq}`;
     const tmpPath = path.join(
@@ -129,11 +229,15 @@ export function createReportOutbox(options = {}) {
     const serialized = `${JSON.stringify(payload, null, 2)}\n`;
 
     try {
-      await fsp.writeFile(tmpPath, serialized, "utf8");
+      await fsp.writeFile(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
       await fsp.rename(tmpPath, outboxPath);
-    } catch (err) {
-      await fsp.unlink(tmpPath).catch(() => {});
-      throw err;
+      } catch (err) {
+        await fsp.unlink(tmpPath).catch(() => {});
+        throw err;
+      }
+    } finally {
+      for (const id of items.keys()) knownDiskIds.add(id);
+      await release();
     }
   }
 
@@ -149,12 +253,10 @@ export function createReportOutbox(options = {}) {
     if (disposed) return;
 
     let earliestNextAttemptAt = Infinity;
+    const now = nowFn();
     for (const item of items.values()) {
       if (inFlight.has(item.reportId)) continue;
-      const nextAt =
-        typeof item.nextAttemptAt === "number" && Number.isFinite(item.nextAttemptAt)
-          ? item.nextAttemptAt
-          : nowFn();
+      const nextAt = effectiveNextAttemptAt(item, now);
       if (nextAt < earliestNextAttemptAt) {
         earliestNextAttemptAt = nextAt;
       }
@@ -162,7 +264,7 @@ export function createReportOutbox(options = {}) {
 
     if (!Number.isFinite(earliestNextAttemptAt)) return;
 
-    const rawDelay = Math.max(0, earliestNextAttemptAt - nowFn());
+    const rawDelay = Math.max(0, earliestNextAttemptAt - now);
     const delayMs = Math.min(rawDelay, MAX_TIMEOUT_MS);
 
     retryTimer = setTimeout(() => {
@@ -195,18 +297,40 @@ export function createReportOutbox(options = {}) {
       const existing = items.get(reportId);
 
       if (existing) {
+        const prevSnapshot = {
+          botKey: existing.botKey,
+          eventKind: existing.eventKind,
+          worker: existing.worker,
+          botContext: existing.botContext,
+          updatedAt: existing.updatedAt,
+        };
         if (!existing.botKey && botKey) existing.botKey = botKey;
         if (!existing.eventKind && typeof entry.eventKind === "string" && entry.eventKind.trim()) {
           existing.eventKind = entry.eventKind.trim();
         }
-        if (existing.worker == null && entry.worker != null) {
-          existing.worker = entry.worker;
+        if (
+          (!existing.worker || Object.keys(existing.worker).length === 0) &&
+          entry.worker &&
+          typeof entry.worker === "object" &&
+          !Array.isArray(entry.worker)
+        ) {
+          existing.worker = normalizeObjectField(entry.worker, redact);
         }
-        if (existing.botContext == null && entry.botContext != null) {
-          existing.botContext = entry.botContext;
+        if (
+          (!existing.botContext || Object.keys(existing.botContext).length === 0) &&
+          entry.botContext &&
+          typeof entry.botContext === "object" &&
+          !Array.isArray(entry.botContext)
+        ) {
+          existing.botContext = normalizeObjectField(entry.botContext, redact);
         }
         existing.updatedAt = nowIso;
-        await persistUnlocked();
+        try {
+          await persistUnlocked();
+        } catch (err) {
+          Object.assign(existing, prevSnapshot);
+          throw err;
+        }
         return cloneItem(existing);
       }
 
@@ -214,8 +338,9 @@ export function createReportOutbox(options = {}) {
         reportId,
         botKey,
         eventKind: typeof entry.eventKind === "string" ? entry.eventKind.trim() : "",
-        worker: entry.worker ?? null,
-        botContext: entry.botContext ?? null,
+        worker: normalizeObjectField(entry.worker, redact),
+        botContext: normalizeObjectField(entry.botContext, redact),
+        stage: normalizeObjectField(entry.stage, redact),
         createdAt: normalizeIsoTimestamp(entry.createdAt, now),
         updatedAt: nowIso,
         attempts: 0,
@@ -224,8 +349,36 @@ export function createReportOutbox(options = {}) {
       };
 
       items.set(reportId, stored);
-      await persistUnlocked();
+      try {
+        await persistUnlocked();
+      } catch (err) {
+        items.delete(reportId);
+        throw err;
+      }
       return cloneItem(stored);
+    });
+  }
+
+  async function updateStage(reportId, patch = {}) {
+    const id = typeof reportId === "string" ? reportId.trim() : "";
+    if (!id || !patch || typeof patch !== "object" || Array.isArray(patch)) return false;
+
+    return withLock(async () => {
+      const item = items.get(id);
+      if (!item) return false;
+      const previousStage = item.stage;
+      const previousUpdatedAt = item.updatedAt;
+      const safePatch = normalizeObjectField(patch, redact);
+      item.stage = { ...(item.stage && typeof item.stage === "object" ? item.stage : {}), ...safePatch };
+      item.updatedAt = new Date(nowFn()).toISOString();
+      try {
+        await persistUnlocked();
+      } catch (err) {
+        item.stage = previousStage;
+        item.updatedAt = previousUpdatedAt;
+        throw err;
+      }
+      return true;
     });
   }
 
@@ -234,9 +387,17 @@ export function createReportOutbox(options = {}) {
     if (!id) return false;
 
     return withLock(async () => {
-      if (!items.has(id)) return false;
+      const prev = items.get(id);
+      if (!prev) return false;
       items.delete(id);
-      await persistUnlocked();
+      removedIds.add(id);
+      try {
+        await persistUnlocked();
+      } catch (err) {
+        items.set(id, prev);
+        throw err;
+      }
+      deferredUntil.delete(id);
       scheduleTimer();
       return true;
     });
@@ -254,9 +415,15 @@ export function createReportOutbox(options = {}) {
         return { dropped: false, missing: true };
       }
 
+      const prevSnapshot = {
+        attempts: item.attempts,
+        lastError: item.lastError,
+        updatedAt: item.updatedAt,
+        nextAttemptAt: item.nextAttemptAt,
+      };
       const now = nowFn();
       item.attempts += 1;
-      item.lastError = String(errorMessage || "unknown error").slice(0, MAX_ERROR_LENGTH);
+      item.lastError = redact(String(errorMessage || "unknown error")).slice(0, MAX_ERROR_LENGTH);
       item.updatedAt = new Date(now).toISOString();
 
       const createdMs = Date.parse(item.createdAt);
@@ -265,10 +432,17 @@ export function createReportOutbox(options = {}) {
       if (item.attempts >= maxAttempts || ageMs >= maxAgeMs) {
         const reason = item.attempts >= maxAttempts ? "max_attempts" : "max_age";
         items.delete(id);
+        removedIds.add(id);
+        try {
+          await persistUnlocked();
+        } catch (err) {
+          Object.assign(item, prevSnapshot);
+          items.set(id, item);
+          throw err;
+        }
         logger?.warn?.(
           `[reportOutbox] dropping report ${id} (botKey=${item.botKey}, reason=${reason}, attempts=${item.attempts}, ageMs=${ageMs}, lastError=${item.lastError})`,
         );
-        await persistUnlocked();
         scheduleTimer();
         return { dropped: true, reason };
       }
@@ -278,7 +452,12 @@ export function createReportOutbox(options = {}) {
         firstRetryMs * 2 ** Math.max(0, item.attempts - 1),
       );
       item.nextAttemptAt = now + delayMs;
-      await persistUnlocked();
+      try {
+        await persistUnlocked();
+      } catch (err) {
+        Object.assign(item, prevSnapshot);
+        throw err;
+      }
       scheduleTimer();
 
       return {
@@ -296,17 +475,14 @@ export function createReportOutbox(options = {}) {
 
     for (const item of items.values()) {
       if (inFlight.has(item.reportId)) continue;
-      const nextAt =
-        typeof item.nextAttemptAt === "number" && Number.isFinite(item.nextAttemptAt)
-          ? item.nextAttemptAt
-          : 0;
+      const nextAt = effectiveNextAttemptAt(item, 0);
       if (nextAt <= startNow) {
         candidates.push(item);
       }
     }
 
     candidates.sort((a, b) => {
-      const diff = (a.nextAttemptAt ?? 0) - (b.nextAttemptAt ?? 0);
+      const diff = effectiveNextAttemptAt(a, 0) - effectiveNextAttemptAt(b, 0);
       if (diff !== 0) return diff;
       return String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
     });
@@ -316,57 +492,77 @@ export function createReportOutbox(options = {}) {
     let failed = 0;
     let dropped = 0;
 
-    for (const candidate of candidates) {
-      const current = items.get(candidate.reportId);
-      if (!current || inFlight.has(current.reportId)) continue;
-      const nextAt =
-        typeof current.nextAttemptAt === "number" && Number.isFinite(current.nextAttemptAt)
-          ? current.nextAttemptAt
-          : 0;
-      if (nextAt > nowFn()) continue;
+    try {
+      for (const candidate of candidates) {
+        const current = items.get(candidate.reportId);
+        if (!current || inFlight.has(current.reportId)) continue;
+        const nextAt = effectiveNextAttemptAt(current, 0);
+        if (nextAt > nowFn()) continue;
 
-      inFlight.add(current.reportId);
-      attempted += 1;
-
-      try {
-        let ok = false;
-        let errMsg = "";
+        inFlight.add(current.reportId);
+        attempted += 1;
 
         try {
-          const result = await deliver(cloneItem(current));
-          if (result && typeof result === "object" && result.ok === false) {
-            ok = false;
-            errMsg = extractDeliverFailureReason(result);
-          } else {
-            ok = true;
-          }
-        } catch (err) {
-          ok = false;
-          errMsg = err?.message ? String(err.message) : String(err || "unknown error");
-        }
+          let outcome = "ok";
+          let errMsg = "";
 
-        if (ok) {
-          await markDelivered(current.reportId);
-          delivered += 1;
-        } else {
-          const failRes = await markFailed(current.reportId, errMsg);
-          failed += 1;
-          if (failRes?.dropped) {
-            dropped += 1;
+          try {
+            const result = await deliver(cloneItem(current));
+            if (result && typeof result === "object" && result.skipped === true) {
+              outcome = "skipped";
+            } else if (result && typeof result === "object" && result.ok === false) {
+              outcome = "failed";
+              errMsg = extractDeliverFailureReason(result);
+            } else {
+              outcome = "ok";
+            }
+          } catch (err) {
+            outcome = "failed";
+            errMsg = err?.message ? String(err.message) : String(err || "unknown error");
           }
+
+          if (outcome === "skipped") {
+            // Entry is actively owned by an in-flight primary caller; defer in-memory only so timer never hot-spins.
+            deferredUntil.set(current.reportId, nowFn() + computeDeferMs());
+            continue;
+          }
+          try {
+            if (outcome === "ok") {
+              await markDelivered(current.reportId);
+              delivered += 1;
+            } else {
+              const failRes = await markFailed(current.reportId, errMsg);
+              failed += 1;
+              if (failRes?.dropped) {
+                deferredUntil.delete(current.reportId);
+                dropped += 1;
+              }
+            }
+          } catch (persistErr) {
+            // Persistence rolled back; defer in-memory with bounded floor so finally scheduleTimer() never hot-spins.
+            deferredUntil.set(current.reportId, nowFn() + computeDeferMs());
+            logger?.warn?.(
+              `[reportOutbox] outbox state persistence failed for ${current.reportId}:`,
+              persistErr?.message || persistErr,
+            );
+          }
+        } finally {
+          inFlight.delete(current.reportId);
         }
-      } finally {
-        inFlight.delete(current.reportId);
       }
+    } finally {
+      scheduleTimer();
     }
 
-    scheduleTimer();
     return { attempted, delivered, failed, dropped };
   }
 
   async function restore({ autoProcess = false } = {}) {
     const summary = await withLock(async () => {
       items.clear();
+      deferredUntil.clear();
+      knownDiskIds.clear();
+      removedIds.clear();
       let rawText;
       try {
         rawText = await fsp.readFile(outboxPath, "utf8");
@@ -435,6 +631,7 @@ export function createReportOutbox(options = {}) {
             `[reportOutbox] dropping expired entry ${reportId} during restore (reason=${reason}, attempts=${attempts}, ageMs=${ageMs})`,
           );
           droppedCount += 1;
+          removedIds.add(reportId);
           dirty = true;
           continue;
         }
@@ -449,18 +646,27 @@ export function createReportOutbox(options = {}) {
           reportId,
           botKey,
           eventKind: typeof raw.eventKind === "string" ? raw.eventKind.trim() : "",
-          worker: raw.worker ?? null,
-          botContext: raw.botContext ?? null,
+          worker: normalizeObjectField(raw.worker, redact),
+          botContext: normalizeObjectField(raw.botContext, redact),
+          stage: normalizeObjectField(raw.stage, redact),
           createdAt,
           updatedAt: normalizeIsoTimestamp(raw.updatedAt, now),
           attempts,
           nextAttemptAt,
           lastError:
             typeof raw.lastError === "string" && raw.lastError
-              ? raw.lastError.slice(0, MAX_ERROR_LENGTH)
+              ? redact(raw.lastError).slice(0, MAX_ERROR_LENGTH)
               : null,
         };
 
+        if (
+          JSON.stringify(raw.worker ?? {}) !== JSON.stringify(normalized.worker) ||
+          JSON.stringify(raw.botContext ?? {}) !== JSON.stringify(normalized.botContext) ||
+          JSON.stringify(raw.stage ?? {}) !== JSON.stringify(normalized.stage) ||
+          (raw.lastError ?? null) !== normalized.lastError
+        ) {
+          dirty = true;
+        }
         items.set(reportId, normalized);
       }
 
@@ -505,10 +711,12 @@ export function createReportOutbox(options = {}) {
   function dispose() {
     disposed = true;
     clearRetryTimer();
+    deferredUntil.clear();
   }
 
   return {
     enqueue,
+    updateStage,
     markDelivered,
     markFailed,
     processDue,
@@ -521,15 +729,23 @@ export function createReportOutbox(options = {}) {
 function formatWorkerLine(entry) {
   const title = entry.title || "未命名任务";
   const envSuffix = entry.environmentId ? `, env: ${entry.environmentId}` : "";
-  return `- ${title} (threadId: ${entry.threadId}${envSuffix})`;
+  const staleSuffix =
+    entry.status === "dispatched" && entry.stale === true ? ` ${STALE_WARN_LABEL}` : "";
+  return `- ${title} (threadId: ${entry.threadId}${envSuffix})${staleSuffix}`;
 }
 
 /**
  * Pure helper summarizing active background dispatched workers waiting for completion,
  * user attention/approval, or recently failed.
  */
-export function summarizeOpenWorkerWaits(dispatchedWorkers, nowMs = Date.now()) {
+export function summarizeOpenWorkerWaits(dispatchedWorkers, nowMs = Date.now(), maxRunningAgeMs) {
   const now = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const rawMaxRunningAge =
+    maxRunningAgeMs && typeof maxRunningAgeMs === "object"
+      ? maxRunningAgeMs.maxRunningAgeMs
+      : maxRunningAgeMs;
+  const configuredRunningAge = Number(rawMaxRunningAge ?? process.env.W9_WORKER_POLL_MAX_AGE_MS);
+  const runningMaxAgeMs = Number.isFinite(configuredRunningAge) && configuredRunningAge > 0 ? configuredRunningAge : RUNNING_MAX_AGE_MS;
   const running = [];
   const attention = [];
   const recentFailed = [];
@@ -553,6 +769,7 @@ export function summarizeOpenWorkerWaits(dispatchedWorkers, nowMs = Date.now()) 
         title: typeof raw.title === "string" ? raw.title.trim() : "",
         status,
         ageMs: hasValidTs ? ageMs : null,
+        stale: status === "dispatched" && hasValidTs && ageMs > STALE_WARN_AGE_MS,
       };
 
       if (status === "attention") {
@@ -560,7 +777,7 @@ export function summarizeOpenWorkerWaits(dispatchedWorkers, nowMs = Date.now()) 
           attention.push(normalized);
         }
       } else if (status === "dispatched") {
-        if (hasValidTs && ageMs <= RUNNING_MAX_AGE_MS) {
+        if (hasValidTs && ageMs <= runningMaxAgeMs) {
           running.push(normalized);
         }
       } else if (status === "failed") {

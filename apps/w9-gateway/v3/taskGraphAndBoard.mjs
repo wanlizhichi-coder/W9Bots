@@ -55,10 +55,16 @@ const PATCHABLE_COLUMNS = new Set([
   "decision_status",
   "assignee",
   "execution_run_id",
+  // External worker sync may set/clear the lease window through a transition patch.
+  "lease_expires_at_ms",
+  "heartbeat_at_ms",
 ]);
 
 /** Roles considered "human" for `unfreezeWithHumanApproval`. */
 const HUMAN_ROLES = new Set(["human", "operator", "admin", "operator-ui"]);
+
+/** Orphaned in_progress tasks without a lease are reclaimed after 6 hours. */
+const DEFAULT_STALE_NO_LEASE_MS = 6 * 60 * 60 * 1000;
 
 const CLAIMABLE_STATUSES = new Set([
   TASK_STATUS.PLANNED,
@@ -271,8 +277,11 @@ export function createTaskGraphEngine({
       originId = null,
       title,
       spec = "",
+      description = undefined,
       priority = 50,
       pinned = false,
+      assignee = null,
+      assigneeBotId = undefined,
     } = {}) {
       if (!taskId) throw fail("TASK_ID_REQUIRED", "taskId is required", 400);
       if (!title || String(title).trim() === "") {
@@ -281,6 +290,12 @@ export function createTaskGraphEngine({
       if (kind !== "main" && kind !== "execution") {
         throw fail("INVALID_KIND", "kind must be 'main' or 'execution'", 400);
       }
+      const assigneeRaw = assignee ?? assigneeBotId ?? null;
+      if (assigneeRaw !== null && typeof assigneeRaw !== "string") {
+        throw fail("INVALID_ASSIGNEE", "assignee must be a string or null", 400);
+      }
+      const normalizedAssignee = typeof assigneeRaw === "string" && assigneeRaw.trim() ? assigneeRaw.trim() : null;
+      const effectiveSpec = spec === undefined || spec === null || spec === "" ? description ?? "" : spec;
       return store.withWriteTx(() => {
         if (getTask(taskId)) {
           throw fail("TASK_EXISTS", `task ${taskId} already exists`, 409);
@@ -303,11 +318,11 @@ export function createTaskGraphEngine({
           originKind,
           originId,
           title,
-          spec,
+          effectiveSpec ?? "",
           TASK_STATUS.PLANNED,
           "open",
           0,
-          null,
+          normalizedAssignee,
           null,
           0,
           null,
@@ -326,6 +341,129 @@ export function createTaskGraphEngine({
           ts,
           ts,
         );
+        return getTask(taskId);
+      });
+    },
+
+    /**
+     * Edit a task's title / spec (description) / priority / assignee from the
+     * board detail drawer. Terminal tasks are immutable; only supplied fields
+     * change. `assignee: null` clears the assignee.
+     */
+    updateTask(taskId, { title, spec, description, priority, assignee, assigneeBotId, actor = null, actorRole = null, note = "" } = {}) {
+      return store.withWriteTx(() => {
+        const task = getTask(taskId);
+        if (!task) throw fail("NOT_FOUND", `task ${taskId} not found`, 404);
+        if (TASK_TERMINAL_STATUSES.has(task.status)) {
+          throw fail("TASK_TERMINAL", `task ${taskId} is terminal (${task.status}) and cannot be edited`, 409);
+        }
+        const fields = {};
+        const patch = {};
+        if (title !== undefined) {
+          if (typeof title !== "string" || title.trim() === "") {
+            throw fail("TITLE_REQUIRED", "title must be a non-empty string", 400);
+          }
+          fields.title = title;
+          patch.title = title;
+        }
+        const specInput = spec !== undefined ? spec : description;
+        if (specInput !== undefined) {
+          if (specInput !== null && typeof specInput !== "string") {
+            throw fail("INVALID_SPEC", "spec/description must be a string", 400);
+          }
+          fields.spec = specInput ?? "";
+          patch.spec = fields.spec;
+        }
+        if (priority !== undefined) {
+          const n = Number(priority);
+          if (!Number.isFinite(n)) throw fail("INVALID_PRIORITY", "priority must be a finite number", 400);
+          fields.priority = Math.trunc(n);
+          patch.priority = fields.priority;
+        }
+        const assigneeInput = assignee !== undefined ? assignee : assigneeBotId;
+        if (assigneeInput !== undefined) {
+          if (assigneeInput !== null && typeof assigneeInput !== "string") {
+            throw fail("INVALID_ASSIGNEE", "assignee must be a string or null", 400);
+          }
+          fields.assignee = typeof assigneeInput === "string" && assigneeInput.trim() ? assigneeInput.trim() : null;
+          patch.assignee = fields.assignee;
+        }
+        if (Object.keys(fields).length === 0) return task;
+        const ts = now();
+        const entry = {
+          at_ms: ts,
+          from: task.status,
+          to: task.status,
+          actor: actor ?? null,
+          actorRole: actorRole ?? null,
+          note: note ?? "",
+          patch,
+        };
+        applyUpdates(taskId, {
+          ...fields,
+          row_version: task.row_version + 1,
+          updated_at_ms: ts,
+          history_json: pushHistory(task.history_json, entry),
+        });
+        return getTask(taskId);
+      });
+    },
+
+    /**
+     * Archive a task by moving it to the terminal `cancelled` state. Already
+     * terminal tasks are an idempotent no-op (`alreadyTerminal: true`).
+     */
+    deleteTask(taskId, { actor = null, actorRole = null, reason = "" } = {}) {
+      return store.withWriteTx(() => {
+        const task = getTask(taskId);
+        if (!task) throw fail("NOT_FOUND", `task ${taskId} not found`, 404);
+        if (TASK_TERMINAL_STATUSES.has(task.status)) {
+          return { task, deleted: false, archived: false, alreadyTerminal: true };
+        }
+        const ts = now();
+        const entry = {
+          at_ms: ts,
+          from: task.status,
+          to: TASK_STATUS.CANCELLED,
+          actor: actor ?? null,
+          actorRole: actorRole ?? null,
+          note: reason ?? "",
+          patch: { archived: true },
+        };
+        applyUpdates(taskId, {
+          status: TASK_STATUS.CANCELLED,
+          lease_expires_at_ms: null,
+          heartbeat_at_ms: null,
+          claim_epoch: (task.claim_epoch ?? 0) + 1,
+          row_version: task.row_version + 1,
+          updated_at_ms: ts,
+          history_json: pushHistory(task.history_json, entry),
+        });
+        return { task: getTask(taskId), deleted: true, archived: true, alreadyTerminal: false };
+      });
+    },
+
+    /**
+     * Lightweight external lease setter/clearer (`null` clears the lease).
+     * Used by external worker sync so orphaned `in_progress` rows without a
+     * lease can still be reclaimed by `reclaimExpiredLeases`.
+     */
+    setTaskLease(taskId, leaseExpiresAtMs) {
+      return store.withWriteTx(() => {
+        const task = getTask(taskId);
+        if (!task) throw fail("NOT_FOUND", `task ${taskId} not found`, 404);
+        let lease = null;
+        if (leaseExpiresAtMs !== null && leaseExpiresAtMs !== undefined) {
+          const n = Number(leaseExpiresAtMs);
+          if (!Number.isFinite(n)) throw fail("INVALID_LEASE", "leaseExpiresAtMs must be a finite number or null", 400);
+          lease = Math.trunc(n);
+        }
+        const ts = now();
+        applyUpdates(taskId, {
+          lease_expires_at_ms: lease,
+          updated_at_ms: ts,
+          row_version: task.row_version + 1,
+        });
         return getTask(taskId);
       });
     },
@@ -534,10 +672,16 @@ export function createTaskGraphEngine({
      * Reap expired in_progress leases back to `prepared`, minting a fresh
      * `claim_epoch` + `row_version` so a waking zombie worker is fenced out by
      * optimistic locking.
+     *
+     * Orphaned `in_progress` tasks with NO lease (`lease_expires_at_ms IS NULL`)
+     * whose `updated_at_ms` is older than `staleNoLeaseMs` (default 6h) are
+     * reclaimed to the terminal `blocked` state instead, so a restart or a
+     * missed terminal event can never leave them stuck in the `building` column.
      */
-    reclaimExpiredLeases({ graceMs = 0, dryRun = false } = {}) {
+    reclaimExpiredLeases({ graceMs = 0, dryRun = false, staleNoLeaseMs = DEFAULT_STALE_NO_LEASE_MS } = {}) {
       const ts = now();
       const cutoff = ts - graceMs;
+      const noLeaseCutoff = ts - Math.max(0, Number(staleNoLeaseMs) || 0);
       const expiredIds = () =>
         db
           .prepare(
@@ -545,8 +689,16 @@ export function createTaskGraphEngine({
           )
           .all(cutoff)
           .map((r) => r.task_id);
+      const orphanIds = () =>
+        db
+          .prepare(
+            "SELECT task_id FROM v3_tasks WHERE status = 'in_progress' AND lease_expires_at_ms IS NULL AND updated_at_ms < ? ORDER BY updated_at_ms ASC, task_id ASC",
+          )
+          .all(noLeaseCutoff)
+          .map((r) => r.task_id);
       const ids = expiredIds();
-      if (dryRun) return ids;
+      const orphans = orphanIds();
+      if (dryRun) return [...ids, ...orphans];
       store.withWriteTx(() => {
         for (const id of expiredIds()) {
           const task = getTask(id);
@@ -562,8 +714,32 @@ export function createTaskGraphEngine({
             updated_at_ms: ts,
           });
         }
+        for (const id of orphanIds()) {
+          const task = getTask(id);
+          if (!task || task.status !== TASK_STATUS.IN_PROGRESS) continue;
+          if (task.lease_expires_at_ms != null || Number(task.updated_at_ms) >= noLeaseCutoff) continue;
+          const entry = {
+            at_ms: ts,
+            from: task.status,
+            to: TASK_STATUS.BLOCKED,
+            actor: null,
+            actorRole: "system",
+            note: "orphan_in_progress_no_lease",
+            patch: { reason: "stale_no_lease" },
+          };
+          applyUpdates(id, {
+            status: TASK_STATUS.BLOCKED,
+            assignee: null,
+            lease_expires_at_ms: null,
+            heartbeat_at_ms: null,
+            claim_epoch: (task.claim_epoch ?? 0) + 1,
+            row_version: task.row_version + 1,
+            updated_at_ms: ts,
+            history_json: pushHistory(task.history_json, entry),
+          });
+        }
       });
-      return ids;
+      return [...ids, ...orphans];
     },
 
     /** Chief-of-staff submission with idempotent submissionId + result digest. */

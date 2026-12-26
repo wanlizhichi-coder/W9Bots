@@ -20,30 +20,116 @@ import { useEnvironments } from "../../state/environments";
 import { threadEnvironment } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import type { ChatAttachment, ChatMessage, Thread } from "../../types";
+import { toastManager } from "../ui/toast";
 import {
   appendBotChatEvent,
+  cancelBotChatStream,
+  persistBotActionPatchWithRetry,
   type BotChatAction,
+  type BotChatActionPatchEvent,
   type BotChatContextPayload,
   type BotChatImage,
   type BotChatMessage,
   type BotChatOutgoingImage,
+  type BotSubagentRecord,
   clearBotChatHistory,
+  claimBotPendingAction,
   DEFAULT_FAST_BOT_MODELS,
   type FastBotModelOption,
   fetchBotChatState,
+  fetchBotSubagents,
   resolveGatewayMediaUrl,
+  spawnBotSubagent,
   streamBotChat,
   updateBotChatSettings,
 } from "./botChatClient";
 import {
+  acquireGatewayEventsSubscription,
+  buildAvailableProjectsPayload,
+  EXECUTABLE_BOT_ACTION_NAMES,
+  extractBotLatestPreview,
+  extractBotMessagePreview,
+  formatBotMessageMarkdown,
+  mergeActionPatchMonotonic,
+  mergeBotActionPatches,
+  mergeBotMessageActionsOnDone,
+  mergeSubagentRecords,
+  pickCompensatablePendingActions,
   prefetchWorkersDigest,
+  reportBotChatReadIfNeeded,
   readWorkerContextSnippet,
   useBotOrchestratorStore,
 } from "./botOrchestrator";
-import { readLiveOpenBrowserContext } from "./botPreviewContext";
+import {
+  getCachedLiveBrowserContext,
+  type LiveOpenBrowserContextResult,
+  readLiveOpenBrowserContext,
+  warmLiveBrowserContextCache,
+} from "./botPreviewContext";
 import { lookOf, parseCaptainGroupName, previewText, threadKeyOf } from "./captains.logic";
 import { isDisallowedBotModel } from "./defaultModel";
 import { LOOK_COLORS } from "./sprites";
+
+const DEFAULT_BOT_MODEL = "gpt-6.2-sol";
+const BOT_STATE_SWR_CACHE_LIMIT = 24;
+const PREFLIGHT_CONTEXT_BUDGET_MS = 80;
+
+interface BotStateSwrEntry {
+  readonly messages: ReadonlyArray<BotChatMessage>;
+  readonly memory: ReadonlyArray<string>;
+  readonly models: ReadonlyArray<FastBotModelOption>;
+  readonly selectedModel: string;
+  readonly subagents: ReadonlyArray<BotSubagentRecord>;
+  readonly updatedAt: number;
+}
+
+/** Module-level LRU SWR cache (up to 24 Bots) for 0ms instant Bot switching without blank flash. */
+const botStateSwrCache = new Map<string, BotStateSwrEntry>();
+
+function peekBotStateSwrCache(botKey: string | null): BotStateSwrEntry | null {
+  if (!botKey) return null;
+  return botStateSwrCache.get(botKey) ?? null;
+}
+
+function touchBotStateSwrCache(botKey: string | null): boolean {
+  if (!botKey) return false;
+  const hit = botStateSwrCache.get(botKey);
+  if (!hit) return false;
+  botStateSwrCache.delete(botKey);
+  botStateSwrCache.set(botKey, hit);
+  return true;
+}
+
+function writeBotStateSwrCache(
+  botKey: string,
+  patch: Partial<Omit<BotStateSwrEntry, "updatedAt">>,
+): void {
+  if (!botKey) return;
+  const prev = botStateSwrCache.get(botKey);
+  const next: BotStateSwrEntry = {
+    messages: patch.messages ?? prev?.messages ?? [],
+    memory: patch.memory ?? prev?.memory ?? [],
+    models: patch.models ?? prev?.models ?? DEFAULT_FAST_BOT_MODELS,
+    selectedModel: patch.selectedModel ?? prev?.selectedModel ?? DEFAULT_BOT_MODEL,
+    subagents: patch.subagents ?? prev?.subagents ?? [],
+    updatedAt: Date.now(),
+  };
+  if (botStateSwrCache.has(botKey)) {
+    botStateSwrCache.delete(botKey);
+  } else if (botStateSwrCache.size >= BOT_STATE_SWR_CACHE_LIMIT) {
+    const oldestKey = botStateSwrCache.keys().next().value;
+    if (oldestKey !== undefined) botStateSwrCache.delete(oldestKey);
+  }
+  botStateSwrCache.set(botKey, next);
+}
+
+interface FailedBotChatInput {
+  readonly text: string;
+  readonly images: ReadonlyArray<ComposerImageAttachment>;
+  readonly model?: string;
+  readonly modelSelection?: ModelSelection;
+  readonly reasoningEffort?: string;
+}
 
 export interface BotWorkerInfo {
   readonly thread: Thread;
@@ -65,12 +151,16 @@ export interface BotDirectChatController {
   readonly addMemoryFact: (fact: string) => Promise<void>;
   readonly removeMemoryFact: (index: number) => Promise<void>;
   readonly clearHistory: () => Promise<void>;
-  readonly reload: () => Promise<void>;
+  readonly reload: (options?: { readonly silent?: boolean }) => Promise<void>;
   readonly workers: ReadonlyArray<BotWorkerInfo>;
   readonly runningWorkerCount: number;
+  readonly subagents: ReadonlyArray<BotSubagentRecord>;
+  readonly runningSubagentCount: number;
   readonly isStreaming: boolean;
   readonly awaitingFirstToken: boolean;
   readonly dispatchingToolName: string | null;
+  readonly canRetryLastFailed: boolean;
+  readonly retryLastFailed: () => Promise<void>;
   readonly timelineEntries: ReadonlyArray<TimelineEntry>;
   readonly sendFromNativeComposer: (input: {
     readonly text: string;
@@ -102,7 +192,7 @@ function safeHeavyModel(thread: Thread): ModelSelection {
   if (!isDisallowedBotModel(thread.modelSelection.model)) {
     return thread.modelSelection;
   }
-  return { instanceId: thread.modelSelection.instanceId, model: "gpt-6.3-astra" };
+  return { instanceId: thread.modelSelection.instanceId, model: DEFAULT_BOT_MODEL };
 }
 
 function cleanWorkerTitle(raw: string, fallback: string): string {
@@ -126,9 +216,25 @@ function appendReturnRequirement(text: string): string {
   return `${trimmed}${WORKER_RETURN_FOOTER}`;
 }
 
-function buildNativeThreadLink(envId: string | undefined, threadId: string | undefined): string | null {
-  if (!envId || !threadId) return null;
-  return `t3-thread://v2/${encodeURIComponent(envId)}/${encodeURIComponent(threadId)}`;
+function mergeActionPatchesIntoMessages(
+  messages: ReadonlyArray<BotChatMessage>,
+  patches: ReadonlyArray<BotChatActionPatchEvent> | undefined,
+): BotChatMessage[] {
+  if (!patches || patches.length === 0) return messages as BotChatMessage[];
+  let changed = false;
+  const next = messages.map((msg) => {
+    if (!msg.actions || msg.actions.length === 0) return msg;
+    const relevant = patches.filter((patch) => patch.messageId === msg.id);
+    if (relevant.length === 0) return msg;
+    const mergedActions = mergeBotActionPatches(msg.actions, relevant);
+    const same =
+      mergedActions.length === msg.actions.length &&
+      mergedActions.every((action, idx) => action === msg.actions![idx]);
+    if (same) return msg;
+    changed = true;
+    return { ...msg, actions: mergedActions };
+  });
+  return changed ? next : (messages as BotChatMessage[]);
 }
 
 function mergeIncomingBotMessages(
@@ -158,6 +264,26 @@ function mergeIncomingBotMessages(
   if (!changed) return [...current];
   merged.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   return merged;
+}
+
+function hydrateSwrMessages(
+  botKey: string,
+  cachedMessages: ReadonlyArray<BotChatMessage>,
+): BotChatMessage[] {
+  const storeState = useBotOrchestratorStore.getState();
+  const queued = storeState.incomingByBotKey[botKey] ?? [];
+  const patches = storeState.actionPatchesByBotKey[botKey];
+  const merged = mergeIncomingBotMessages(cachedMessages, queued);
+  return mergeActionPatchesIntoMessages(merged, patches);
+}
+
+function hydrateSwrSubagents(
+  botKey: string,
+  cachedSubagents: ReadonlyArray<BotSubagentRecord>,
+): ReadonlyArray<BotSubagentRecord> {
+  const storeSubs = useBotOrchestratorStore.getState().subagentsByBotKey[botKey];
+  if (!storeSubs || storeSubs.length === 0) return [...cachedSubagents];
+  return mergeSubagentRecords(cachedSubagents, storeSubs);
 }
 
 /** Downscales oversized screenshots to max 1600px so paste & vision stay sub-2s. */
@@ -220,64 +346,6 @@ async function readComposerImageOptimized(
   };
 }
 
-const HIDDEN_ACTION_NAMES = new Set([
-  "remember",
-  "search_history",
-  "query_shared_data",
-  "write_shared_data",
-]);
-
-function formatBotMessageMarkdown(msg: BotChatMessage): string {
-  if (msg.role === "event") {
-    const status = typeof msg.meta?.status === "string" ? msg.meta.status : "";
-    const prefix = status === "failed" ? "⚠️ " : "✅ ";
-    const href = buildNativeThreadLink(
-      typeof msg.meta?.environmentId === "string" ? msg.meta.environmentId : undefined,
-      typeof msg.meta?.threadId === "string" ? msg.meta.threadId : undefined,
-    );
-    return href ? `> ${prefix}[${msg.content} →](${href})` : `> ${prefix}${msg.content}`;
-  }
-
-  let text = msg.content;
-  const visibleActions = (msg.actions ?? []).filter((a) => !HIDDEN_ACTION_NAMES.has(a.name));
-  if (visibleActions.length > 0) {
-    const lines = visibleActions.map((action) => {
-      const rawTitle =
-        action.linkedTitle ||
-        (typeof action.args.title === "string" && action.args.title.trim()) ||
-        "后台任务";
-      const safeTitle = rawTitle.replace(/[[\]()]/g, "");
-      if (action.name === "reply_to_worker") {
-        if (action.status === "dispatched") {
-          const href = buildNativeThreadLink(action.linkedEnvironmentId, action.linkedThreadId);
-          if (href) {
-            return `> 💬 已转达回复给后台任务：[${safeTitle} →](${href})（继续执行中）`;
-          }
-          return `> 💬 已转达回复给后台任务：**${safeTitle}**（继续执行中）`;
-        }
-        if (action.status === "error") {
-          return `> ⚠️ 转达回复失败：${action.note || safeTitle}`;
-        }
-        return `> ⏳ 正在转达回复给后台任务：**${safeTitle}**…`;
-      }
-      if (action.status === "dispatched") {
-        const href = buildNativeThreadLink(action.linkedEnvironmentId, action.linkedThreadId);
-        if (href) {
-          return `> ⚡ 后台执行中：[${safeTitle} →](${href})（完成后会自动回传结果）`;
-        }
-        return `> ⚡ 后台执行中：**${safeTitle}**（完成后会自动回传结果）`;
-      }
-      if (action.status === "error") {
-        return `> ⚠️ 后台任务派发失败：${action.note || safeTitle}`;
-      }
-      return `> ⏳ 正在派发后台任务：**${safeTitle}**…`;
-    });
-    const suffix = lines.join("\n");
-    text = text.trim() ? `${text}\n\n${suffix}` : suffix;
-  }
-  return text;
-}
-
 function toTimelineAttachments(images: ReadonlyArray<BotChatImage> | undefined): ChatAttachment[] {
   if (!images || images.length === 0) return [];
   return images.map((img, idx) => ({
@@ -296,7 +364,7 @@ function toTimelineAttachments(images: ReadonlyArray<BotChatImage> | undefined):
  *
  * Keeps 100% of native ChatView (ChatHeader, MessagesTimeline, ChatComposer,
  * right panels, Cmd+F, image zoom, citations, copy) while routing messages
- * directly through the W9Bots Fast Chat Gateway (:8319 -> CLIProxyAPI :8317) for
+ * directly through Mac mini Server Gateway (:8319 -> CLIProxyAPI :8317) for
  * ~1.2s TTFT replies, multimodal vision, live SSE proactive worker reporting,
  * and non-blocking continuous chat.
  */
@@ -327,6 +395,15 @@ export function useBotDirectChat(params: {
   const startTurn = useOrchestrationCommand(threadEnvironment.startTurn, { reportFailure: false });
   const incomingMessages = useBotOrchestratorStore((s) =>
     botKey ? s.incomingByBotKey[botKey] : undefined,
+  );
+  const storeActionPatches = useBotOrchestratorStore((s) =>
+    botKey ? s.actionPatchesByBotKey[botKey] : undefined,
+  );
+  const storeSubagents = useBotOrchestratorStore((s) =>
+    botKey ? s.subagentsByBotKey[botKey] : undefined,
+  );
+  const botRevision = useBotOrchestratorStore((state) =>
+    botKey ? (state.revisionByBotKey[botKey] ?? 0) : 0,
   );
 
   const machineLabel = useMemo(() => {
@@ -387,67 +464,353 @@ export function useBotDirectChat(params: {
     };
   }, [active, homeTurnItems]);
 
-  const [messages, setMessages] = useState<BotChatMessage[]>([]);
-  const [memory, setMemory] = useState<string[]>([]);
-  const [models, setModels] = useState<ReadonlyArray<FastBotModelOption>>(DEFAULT_FAST_BOT_MODELS);
-  const [selectedModel, setSelectedModelState] = useState<string>("gpt-6.2-sol");
-  const [gatewayState, setGatewayState] = useState<"loading" | "online" | "offline">("loading");
+  const initialSwr = peekBotStateSwrCache(botKey);
+  const [renderedBotKey, setRenderedBotKey] = useState<string | null>(botKey);
+  const [messages, setMessages] = useState<BotChatMessage[]>(() =>
+    botKey && initialSwr ? hydrateSwrMessages(botKey, initialSwr.messages) : [],
+  );
+  const [subagents, setSubagentsState] = useState<ReadonlyArray<BotSubagentRecord>>(() =>
+    botKey && initialSwr ? hydrateSwrSubagents(botKey, initialSwr.subagents) : [],
+  );
+  const [memory, setMemory] = useState<string[]>(() =>
+    initialSwr ? [...initialSwr.memory] : [],
+  );
+  const [models, setModels] = useState<ReadonlyArray<FastBotModelOption>>(() =>
+    initialSwr ? initialSwr.models : DEFAULT_FAST_BOT_MODELS,
+  );
+  const [selectedModel, setSelectedModelState] = useState<string>(() =>
+    initialSwr ? initialSwr.selectedModel : DEFAULT_BOT_MODEL,
+  );
+  const [gatewayState, setGatewayState] = useState<"loading" | "online" | "offline">(() =>
+    !botKey || initialSwr ? "online" : "loading",
+  );
   const [gatewayError, setGatewayError] = useState<string | null>(null);
   const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null);
   const [dispatchingToolName, setDispatchingToolName] = useState<string | null>(null);
+  const [lastFailedInput, setLastFailedInput] = useState<FailedBotChatInput | null>(null);
 
-  const abortRef = useRef<AbortController | null>(null);
-  const activeBotKeyRef = useRef<string | null>(botKey);
-  const lastPickedModelSelectionRef = useRef<ModelSelection | null>(null);
-  activeBotKeyRef.current = botKey;
-
-  const reload = useCallback(async () => {
-    if (!botKey) return;
-    setGatewayState("loading");
-    setGatewayError(null);
-    try {
-      const { bot, models: serverModels } = await fetchBotChatState(botKey);
-      if (activeBotKeyRef.current !== botKey) return;
-      const queued = useBotOrchestratorStore.getState().incomingByBotKey[botKey] ?? [];
-      setMessages(mergeIncomingBotMessages(bot.messages, queued));
-      setMemory([...bot.memory]);
-      setModels(serverModels);
-      setSelectedModelState(
-        bot.model && !isDisallowedBotModel(bot.model) ? bot.model : "gpt-6.2-sol",
-      );
-      setGatewayState("online");
-    } catch (err) {
-      if (activeBotKeyRef.current !== botKey) return;
-      setGatewayState("offline");
-      setGatewayError(err instanceof Error ? err.message : "CLIProxyAPI 网关未响应");
-    }
-  }, [botKey]);
-
-  useEffect(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
+  // Synchronous SWR hydration on Bot switch so returning to a previously visited Bot renders
+  // in 0ms with zero blank-screen flicker while background silent reload refreshes state.
+  if (renderedBotKey !== botKey) {
+    setRenderedBotKey(botKey);
     setStreamingMsgId(null);
     setDispatchingToolName(null);
+    setLastFailedInput(null);
+    setGatewayError(null);
     if (!botKey) {
       setMessages([]);
+      setSubagentsState([]);
+      setMemory([]);
+      setGatewayState("online");
+    } else {
+      const swrHit = peekBotStateSwrCache(botKey);
+      if (swrHit) {
+        setMessages(hydrateSwrMessages(botKey, swrHit.messages));
+        setSubagentsState(hydrateSwrSubagents(botKey, swrHit.subagents));
+        setMemory([...swrHit.memory]);
+        setModels(swrHit.models);
+        setSelectedModelState(swrHit.selectedModel);
+        setGatewayState("online");
+      } else {
+        setMessages([]);
+        setSubagentsState([]);
+        setMemory([]);
+        setModels(DEFAULT_FAST_BOT_MODELS);
+        setSelectedModelState(DEFAULT_BOT_MODEL);
+        setGatewayState("loading");
+      }
+    }
+  }
+
+  const abortRef = useRef<AbortController | null>(null);
+  const sendGenRef = useRef(0);
+  const modelUpdateGenRef = useRef(0);
+  const selectedModelRef = useRef<string>(selectedModel);
+  selectedModelRef.current = selectedModel;
+  const memoryRef = useRef<string[]>(memory);
+  memoryRef.current = memory;
+  const pendingPreflightRef = useRef<{
+    readonly sendGen: number;
+    readonly userMsgId: string;
+    readonly assistantMsgId: string;
+  } | null>(null);
+  const activeStreamRef = useRef<{
+    readonly tempId: string;
+    currentId: string;
+  } | null>(null);
+  const pendingDeltaRef = useRef<{
+    readonly botKey: string;
+    readonly sendGen: number;
+    readonly tempAstId: string;
+    targetId: string;
+    buffer: string;
+    rafId: number | null;
+  } | null>(null);
+  const lastFailedInputRef = useRef<FailedBotChatInput | null>(null);
+  lastFailedInputRef.current = lastFailedInput;
+  const executedActionIdsRef = useRef<Set<string>>(new Set());
+  const activeBotKeyRef = useRef<string | null>(botKey);
+  const lastPickedModelSelectionRef = useRef<ModelSelection | null>(null);
+  const scheduleExecutableActionRef = useRef<
+    ((messageId: string, action: BotChatAction) => void) | null
+  >(null);
+  const reloadRef = useRef<
+    ((options?: { readonly silent?: boolean }) => Promise<void>) | null
+  >(null);
+  const pendingReloadRef = useRef(false);
+  const lastRevisionRef = useRef<{ readonly botKey: string | null; readonly revision: number }>({
+    botKey,
+    revision: botRevision,
+  });
+  activeBotKeyRef.current = botKey;
+
+  const cancelPendingDeltaRaf = useCallback(() => {
+    const pending = pendingDeltaRef.current;
+    if (pending && pending.rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(pending.rafId);
+    }
+    pendingDeltaRef.current = null;
+  }, []);
+
+  const flushPendingDelta = useCallback(() => {
+    const pending = pendingDeltaRef.current;
+    if (!pending) return;
+    if (pending.rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(pending.rafId);
+      pending.rafId = null;
+    }
+    const chunk = pending.buffer;
+    pending.buffer = "";
+    if (!chunk) return;
+    if (
+      pending.sendGen !== sendGenRef.current ||
+      activeBotKeyRef.current !== pending.botKey
+    ) {
+      return;
+    }
+    const { botKey: targetBotKey, tempAstId: flushTempId, targetId } = pending;
+    setMessages((curr) => {
+      const next = curr.map((m) =>
+        m.id === targetId || m.id === flushTempId
+          ? { ...m, id: targetId, content: m.content + chunk }
+          : m,
+      );
+      writeBotStateSwrCache(targetBotKey, { messages: next });
+      return next;
+    });
+  }, []);
+
+  const reload = useCallback(
+    async (options?: { readonly silent?: boolean }) => {
+      if (!botKey) return;
+      const silent = options?.silent === true;
+      const reloadSendGen = sendGenRef.current;
+      if (!silent) {
+        setGatewayState("loading");
+        setGatewayError(null);
+      }
+      try {
+        const [{ bot, models: serverModels }, subagentRes] = await Promise.all([
+          fetchBotChatState(botKey),
+          fetchBotSubagents(botKey).catch(() => ({
+            subagents: [] as ReadonlyArray<BotSubagentRecord>,
+            activeCount: 0,
+          })),
+        ]);
+        if (activeBotKeyRef.current !== botKey) return;
+        // Never overwrite an active stream or newly initiated send with an earlier silent reload.
+        if (silent && (abortRef.current !== null || sendGenRef.current !== reloadSendGen)) {
+          pendingReloadRef.current = true;
+          return;
+        }
+        const store = useBotOrchestratorStore.getState();
+        const queued = store.incomingByBotKey[botKey] ?? [];
+        const patches = store.actionPatchesByBotKey[botKey];
+        const mergedMessages = mergeActionPatchesIntoMessages(
+          mergeIncomingBotMessages(bot.messages, queued),
+          patches,
+        );
+        setMessages(mergedMessages);
+        for (const message of bot.messages) {
+          for (const action of message.actions ?? []) {
+            if (action.status && action.status !== "pending") executedActionIdsRef.current.add(action.id);
+          }
+        }
+        const fetchedSubagents = mergeSubagentRecords(
+          mergeSubagentRecords([], bot.subagents ?? []),
+          subagentRes.subagents,
+        );
+        store.setSubagents(botKey, fetchedSubagents);
+        const nextSubagents =
+          useBotOrchestratorStore.getState().subagentsByBotKey[botKey] ?? fetchedSubagents;
+        setSubagentsState(nextSubagents);
+        const nextMemory = [...bot.memory];
+        setMemory(nextMemory);
+        setModels(serverModels);
+        const nextModel =
+          bot.model && !isDisallowedBotModel(bot.model) ? bot.model : DEFAULT_BOT_MODEL;
+        selectedModelRef.current = nextModel;
+        setSelectedModelState(nextModel);
+        setGatewayState("online");
+        setGatewayError(null);
+        writeBotStateSwrCache(botKey, {
+          messages: mergedMessages,
+          memory: nextMemory,
+          models: serverModels,
+          selectedModel: nextModel,
+          subagents: nextSubagents,
+        });
+        store.setBotLatestPreview(botKey, extractBotLatestPreview(mergedMessages));
+        void reportBotChatReadIfNeeded(botKey, mergedMessages.at(-1)?.id);
+
+        // Compensate ONLY recent pending executable actions (<= 5 minutes old) that were
+        // never attempted in this session. Stale `pending` history from earlier days must
+        // never be re-dispatched just because the page reloaded or SSE reconnected.
+        const compensatable = pickCompensatablePendingActions(
+          bot.messages,
+          executedActionIdsRef.current,
+          Date.now(),
+        );
+        const schedule = scheduleExecutableActionRef.current;
+        if (schedule) {
+          for (const entry of compensatable) {
+            schedule(entry.messageId, entry.action);
+          }
+        }
+      } catch (err) {
+        if (activeBotKeyRef.current !== botKey) return;
+        // Silent background refreshes keep the last known online state instead of flickering offline.
+        if (silent) return;
+        setGatewayState("offline");
+        setGatewayError(
+          err instanceof Error && err.message.trim() ? err.message.trim() : "对话服务已离线",
+        );
+      }
+    },
+    [botKey],
+  );
+  reloadRef.current = reload;
+
+  useEffect(() => {
+    ++sendGenRef.current;
+    cancelPendingDeltaRaf();
+    pendingPreflightRef.current = null;
+    activeStreamRef.current = null;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    pendingReloadRef.current = false;
+    setStreamingMsgId(null);
+    setDispatchingToolName(null);
+    setLastFailedInput(null);
+    // Keep the revision baseline in sync on Bot switch so the revision effect below does not
+    // fire a redundant reload on top of the initial load in this effect.
+    lastRevisionRef.current = {
+      botKey,
+      revision: botKey ? (useBotOrchestratorStore.getState().revisionByBotKey[botKey] ?? 0) : 0,
+    };
+    if (!botKey) {
+      setMessages([]);
+      setSubagentsState([]);
       setMemory([]);
       setGatewayState("online");
       setGatewayError(null);
       return;
     }
-    setMessages([]);
-    void reload();
+    const hasSwrHit = touchBotStateSwrCache(botKey);
+    if (hasSwrHit) {
+      void reload({ silent: true });
+    } else {
+      setMessages([]);
+      setSubagentsState([]);
+      void reload();
+    }
     return () => {
+      ++sendGenRef.current;
+      cancelPendingDeltaRaf();
+      pendingPreflightRef.current = null;
+      activeStreamRef.current = null;
       abortRef.current?.abort();
       abortRef.current = null;
     };
-  }, [botKey, reload]);
+  }, [botKey, cancelPendingDeltaRaf, reload]);
+
+  // Share the singleton Gateway SSE stream while a Bot view is active so live subagent
+  // updates, action patches and cross-Mac messages land in the orchestrator store.
+  useEffect(() => {
+    if (!active || !botKey) return;
+    return acquireGatewayEventsSubscription();
+  }, [active, botKey]);
+
+  // Silently warm the live preview browser context cache when opening/focusing a Bot
+  // so sending a message hits cache in 0ms instead of blocking on DOM/screenshot IPC.
+  useEffect(() => {
+    if (!active || !homeRef) return;
+    const warm = () => {
+      void warmLiveBrowserContextCache(homeRef).catch(() => {});
+    };
+    warm();
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        warm();
+      }
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", warm);
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
+    return () => {
+      if (typeof window !== "undefined") {
+        window.removeEventListener("focus", warm);
+      }
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+    };
+  }, [active, homeRef]);
 
   // Live zero-flicker merge of proactive worker reports & cross-Mac messages pushed via SSE
   useEffect(() => {
     if (!botKey || !incomingMessages || incomingMessages.length === 0) return;
-    setMessages((curr) => mergeIncomingBotMessages(curr, incomingMessages));
+    setMessages((curr) => {
+      const next = mergeIncomingBotMessages(curr, incomingMessages);
+      if (next !== curr) {
+        writeBotStateSwrCache(botKey, { messages: next });
+      }
+      return next;
+    });
+    const latestId = incomingMessages.at(-1)?.id;
+    if (
+      latestId &&
+      activeBotKeyRef.current === botKey &&
+      (typeof document === "undefined" || document.visibilityState !== "hidden")
+    ) {
+      void reportBotChatReadIfNeeded(botKey, latestId);
+    }
   }, [botKey, incomingMessages]);
+
+  // Live monotonic merge of SSE action patches into already-loaded assistant messages
+  useEffect(() => {
+    if (!botKey || !storeActionPatches || storeActionPatches.length === 0) return;
+    setMessages((curr) => {
+      const next = mergeActionPatchesIntoMessages(curr, storeActionPatches);
+      if (next !== curr) {
+        writeBotStateSwrCache(botKey, { messages: next });
+      }
+      return next;
+    });
+  }, [botKey, storeActionPatches]);
+
+  // Live monotonic merge of SSE / reload subagent records
+  useEffect(() => {
+    if (!botKey || !storeSubagents || storeSubagents.length === 0) return;
+    setSubagentsState((curr) => {
+      const next = mergeSubagentRecords(curr, storeSubagents);
+      writeBotStateSwrCache(botKey, { subagents: next });
+      return next;
+    });
+  }, [botKey, storeSubagents]);
 
   // Proactively warm recent worker digests in the background when viewing a Bot so
   // status inquiries ("它现在如何？") hit cache in 0ms without blocking send.
@@ -462,8 +825,33 @@ export function useBotDirectChat(params: {
   const setSelectedModel = useCallback(
     (modelId: string) => {
       if (!botKey || !modelId || isDisallowedBotModel(modelId)) return;
+      const targetBotKey = botKey;
+      const prevModel = selectedModelRef.current;
+      if (modelId === prevModel) return;
+      const updateGen = ++modelUpdateGenRef.current;
+      selectedModelRef.current = modelId;
       setSelectedModelState(modelId);
-      void updateBotChatSettings(botKey, { model: modelId }).catch(() => {});
+      writeBotStateSwrCache(targetBotKey, { selectedModel: modelId });
+      void updateBotChatSettings(targetBotKey, { model: modelId }).catch((err) => {
+        const detail =
+          err instanceof Error && err.message.trim() ? err.message.trim() : "对话服务已离线";
+        if (
+          activeBotKeyRef.current === targetBotKey &&
+          modelUpdateGenRef.current === updateGen
+        ) {
+          selectedModelRef.current = prevModel;
+          setSelectedModelState(prevModel);
+        }
+        const cached = peekBotStateSwrCache(targetBotKey);
+        if (!cached || cached.selectedModel === modelId) {
+          writeBotStateSwrCache(targetBotKey, { selectedModel: prevModel });
+        }
+        toastManager.add({
+          type: "error",
+          title: "切换模型失败，已恢复原模型",
+          description: detail,
+        });
+      });
     },
     [botKey],
   );
@@ -472,9 +860,12 @@ export function useBotDirectChat(params: {
     async (fact: string) => {
       const cleaned = fact.trim();
       if (!botKey || !cleaned) return;
-      const updated = await updateBotChatSettings(botKey, { addMemory: cleaned });
-      if (activeBotKeyRef.current === botKey) {
-        setMemory([...updated.memory]);
+      const targetBotKey = botKey;
+      const updated = await updateBotChatSettings(targetBotKey, { addMemory: cleaned });
+      const nextMemory = [...updated.memory];
+      writeBotStateSwrCache(targetBotKey, { memory: nextMemory });
+      if (activeBotKeyRef.current === targetBotKey) {
+        setMemory(nextMemory);
       }
     },
     [botKey],
@@ -483,59 +874,148 @@ export function useBotDirectChat(params: {
   const removeMemoryFact = useCallback(
     async (index: number) => {
       if (!botKey) return;
-      const next = memory.filter((_, i) => i !== index);
+      const targetBotKey = botKey;
+      const prevMemory = memoryRef.current;
+      const next = prevMemory.filter((_, i) => i !== index);
       setMemory(next);
-      await updateBotChatSettings(botKey, { memory: next }).catch(() => {});
+      writeBotStateSwrCache(targetBotKey, { memory: next });
+      try {
+        await updateBotChatSettings(targetBotKey, { memory: next });
+      } catch (err) {
+        if (activeBotKeyRef.current === targetBotKey) {
+          setMemory(prevMemory);
+        }
+        writeBotStateSwrCache(targetBotKey, { memory: prevMemory });
+        toastManager.add({
+          type: "error",
+          title: "删除记忆失败，已恢复",
+          description:
+            err instanceof Error && err.message.trim() ? err.message.trim() : "对话服务已离线",
+        });
+      }
     },
-    [botKey, memory],
+    [botKey],
   );
 
   const clearHistory = useCallback(async () => {
     if (!botKey) return;
+    const targetBotKey = botKey;
+    ++sendGenRef.current;
+    cancelPendingDeltaRaf();
+    pendingPreflightRef.current = null;
+    activeStreamRef.current = null;
     abortRef.current?.abort();
     abortRef.current = null;
     setStreamingMsgId(null);
     setDispatchingToolName(null);
-    await clearBotChatHistory(botKey);
-    if (activeBotKeyRef.current === botKey) {
+    setLastFailedInput(null);
+    await clearBotChatHistory(targetBotKey);
+    const store = useBotOrchestratorStore.getState();
+    store.clearIncomingMessages(targetBotKey);
+    store.clearActionPatches(targetBotKey);
+    store.setBotLatestPreview(targetBotKey, null);
+    writeBotStateSwrCache(targetBotKey, { messages: [] });
+    if (activeBotKeyRef.current === targetBotKey) {
       setMessages([]);
     }
-  }, [botKey]);
+  }, [botKey, cancelPendingDeltaRaf]);
 
   const interrupt = useCallback(() => {
+    const preflight = pendingPreflightRef.current;
+    const activeStream = activeStreamRef.current;
+    if (!preflight) {
+      flushPendingDelta();
+    }
+    ++sendGenRef.current;
+    cancelPendingDeltaRaf();
+    pendingPreflightRef.current = null;
+    activeStreamRef.current = null;
     abortRef.current?.abort();
     abortRef.current = null;
+    if (preflight) {
+      setMessages((curr) => {
+        const next = curr.filter(
+          (m) => m.id !== preflight.userMsgId && m.id !== preflight.assistantMsgId,
+        );
+        if (botKey) writeBotStateSwrCache(botKey, { messages: next });
+        return next;
+      });
+    } else if (activeStream) {
+      setMessages((curr) => {
+        const next = curr.filter(
+          (m) =>
+            !(
+              (m.id === activeStream.tempId || m.id === activeStream.currentId) &&
+              m.role === "assistant" &&
+              !m.content.trim() &&
+              !(m.actions?.length)
+            ),
+        );
+        if (botKey) writeBotStateSwrCache(botKey, { messages: next });
+        return next;
+      });
+    }
     setStreamingMsgId(null);
     setDispatchingToolName(null);
-  }, []);
+    if (botKey && !preflight) {
+      void cancelBotChatStream(botKey);
+    }
+    if (pendingReloadRef.current) {
+      pendingReloadRef.current = false;
+      void reloadRef.current?.({ silent: true });
+    }
+  }, [botKey, cancelPendingDeltaRaf, flushPendingDelta]);
 
   // Execute T3 background worker dispatch actions returned by the direct CLIProxyAPI brain
   const executeBotAction = useCallback(
     async (assistantMsgId: string, action: BotChatAction) => {
       if (!botKey || !thread) return;
+      const targetBotKey = botKey;
+      const isCurrentBot = () => activeBotKeyRef.current === targetBotKey;
       const patchAction = (patch: Partial<BotChatAction>) => {
-        setMessages((curr) =>
-          curr.map((m) =>
-            m.id !== assistantMsgId
-              ? m
-              : {
-                  ...m,
-                  actions: (m.actions ?? []).map((a) =>
-                    a.id === action.id ? { ...a, ...patch } : a,
-                  ),
-                },
-          ),
-        );
-        void appendBotChatEvent(botKey, {
+        const patchEvent: BotChatActionPatchEvent = {
+          messageId: assistantMsgId,
+          actionId: action.id,
+          patch,
+        };
+        useBotOrchestratorStore.getState().applyActionPatch(targetBotKey, patchEvent);
+        if (isCurrentBot()) {
+          setMessages((curr) => {
+            const next = curr.map((m) =>
+              m.id !== assistantMsgId
+                ? m
+                : {
+                    ...m,
+                    actions: (m.actions ?? []).map((a) =>
+                      a.id === action.id ? mergeActionPatchMonotonic(a, patch) : a,
+                    ),
+                  },
+            );
+            writeBotStateSwrCache(targetBotKey, { messages: next });
+            return next;
+          });
+        }
+        void persistBotActionPatchWithRetry(targetBotKey, {
           messageId: assistantMsgId,
           actionUpdate: { id: action.id, ...patch },
-        });
+        }).then((ok) => { if (!ok) console.warn("[W9Bots] action patch persistence failed", action.id); });
       };
 
       if (action.name === "remember") {
         const fact = typeof action.args.fact === "string" ? action.args.fact.trim() : "";
         if (fact) {
-          setMemory((curr) => (curr.includes(fact) ? curr : [...curr, fact]));
+          if (isCurrentBot()) {
+            setMemory((curr) => {
+              const next = curr.includes(fact) ? curr : [...curr, fact];
+              writeBotStateSwrCache(targetBotKey, { memory: next });
+              return next;
+            });
+          } else {
+            const cachedMem = peekBotStateSwrCache(targetBotKey)?.memory ?? [];
+            if (!cachedMem.includes(fact)) {
+              writeBotStateSwrCache(targetBotKey, { memory: [...cachedMem, fact] });
+            }
+          }
           patchAction({ status: "done", note: fact });
         }
         return;
@@ -547,6 +1027,92 @@ export function useBotDirectChat(params: {
         action.name === "query_shared_data" ||
         action.name === "write_shared_data"
       ) {
+        return;
+      }
+
+      if (action.name === "spawn_subagent") {
+        // Gateway-managed subagent: the server already spawned it and streams SSE updates.
+        // Never create a T3 thread or spawn a second subagent here.
+        if (
+          action.subagentId ||
+          (action.status !== undefined && action.status !== "pending")
+        ) {
+          return;
+        }
+        const title =
+          (typeof action.args.title === "string" && action.args.title.trim()) ||
+          (typeof action.args.task === "string" && action.args.task.trim()) ||
+          "后台子任务";
+        const brief =
+          (typeof action.args.brief === "string" && action.args.brief.trim()) ||
+          (typeof action.args.task === "string" && action.args.task.trim()) ||
+          title;
+        const storeSubagentList =
+          useBotOrchestratorStore.getState().subagentsByBotKey[targetBotKey] ?? [];
+        const spawnContext: BotChatContextPayload = {
+          name: thread.title,
+          role: role || "个人助手",
+          machine: machineLabel,
+          projectTitle: project?.isScratch ? "独立工作区" : (project?.title ?? "独立工作区"),
+          environmentId: thread.environmentId,
+          ...(project?.workspaceRoot ? { projectPath: project.workspaceRoot } : {}),
+          availableProjects: buildAvailableProjectsPayload(projects, environments),
+          ...(storeSubagentList.length > 0 ? { subagents: storeSubagentList.slice(0, 40) } : {}),
+          workers: [],
+        };
+        const res = await spawnBotSubagent(targetBotKey, {
+          title,
+          brief,
+          ...(typeof action.args.projectName === "string" && action.args.projectName.trim()
+            ? { projectName: action.args.projectName.trim() }
+            : {}),
+          ...(typeof action.args.targetMachine === "string" && action.args.targetMachine.trim()
+            ? { targetMachine: action.args.targetMachine.trim() }
+            : {}),
+          ...(typeof action.args.agent === "string" && action.args.agent.trim()
+            ? { agent: action.args.agent.trim() }
+            : {}),
+          ...(typeof action.args.model === "string" && action.args.model.trim()
+            ? { model: action.args.model.trim() }
+            : {}),
+          ...(action.args.readOnly === true ? { readOnly: true } : {}),
+          ...(typeof action.args.timeoutSec === "number" && Number.isFinite(action.args.timeoutSec)
+            ? { timeoutSec: action.args.timeoutSec }
+            : {}),
+          ...(typeof action.args.cwd === "string" && action.args.cwd.trim()
+            ? { cwd: action.args.cwd.trim() }
+            : {}),
+          sourceMessageId: assistantMsgId,
+          sourceActionId: action.id,
+          botContext: spawnContext,
+        });
+        if (res.ok) {
+          const subagent = res.subagent;
+          if (subagent) {
+            useBotOrchestratorStore.getState().mergeSubagent(targetBotKey, subagent);
+            const mergedSubs =
+              useBotOrchestratorStore.getState().subagentsByBotKey[targetBotKey] ?? [subagent];
+            writeBotStateSwrCache(targetBotKey, { subagents: mergedSubs });
+            if (isCurrentBot()) {
+              setSubagentsState((curr) => mergeSubagentRecords(curr, subagent));
+            }
+          }
+          patchAction({
+            status: "dispatched",
+            ...(subagent
+              ? {
+                  subagentId: subagent.subagentId,
+                  agent: subagent.agent,
+                  model: subagent.model,
+                  targetMachine: subagent.targetMachine,
+                  projectName: subagent.projectName,
+                  cwd: subagent.cwd,
+                }
+              : {}),
+          });
+        } else {
+          patchAction({ status: "error", note: res.error || "后台子代理启动失败" });
+        }
         return;
       }
 
@@ -667,8 +1233,8 @@ export function useBotDirectChat(params: {
       if (action.name === "reply_to_worker") {
         const targetId = String(action.args.threadId || "").trim();
         const rawReply = String(action.args.reply || action.args.message || "").trim();
-        let worker = workers.find((w) => w.thread.id === targetId)?.thread;
-        if (!targetId) {
+        let worker = targetId ? workers.find((w) => w.thread.id === targetId)?.thread : undefined;
+        if (!worker) {
           const attentionWorkers = workers.filter((w) => w.status === "attention");
           if (attentionWorkers.length === 1) worker = attentionWorkers[0]!.thread;
         }
@@ -707,8 +1273,6 @@ export function useBotDirectChat(params: {
         const rawInstruction = String(action.args.instruction || "").trim();
         if (!rawInstruction) return;
         const instruction = appendReturnRequirement(rawInstruction);
-        const workerThreadId = newThreadId();
-        const title = cleanWorkerTitle(rawInstruction, `${thread.title} 后台任务`);
         const pickedSel = lastPickedModelSelectionRef.current;
         const heavyModel =
           pickedSel && !isDisallowedBotModel(pickedSel.model)
@@ -717,40 +1281,83 @@ export function useBotDirectChat(params: {
         const res = await startTurn({
           environmentId: thread.environmentId,
           input: {
-            threadId: workerThreadId,
+            threadId: thread.id,
             message: { messageId: newMessageId(), role: "user", text: instruction, attachments: [] },
             modelSelection: heavyModel,
             runtimeMode: thread.runtimeMode,
             interactionMode: "default",
-            bootstrap: {
-              createThread: {
-                projectId: thread.projectId,
-                title,
-                modelSelection: heavyModel,
-                runtimeMode: thread.runtimeMode,
-                interactionMode: "default",
-                branch: null,
-                worktreePath: null,
-                createdAt: new Date().toISOString(),
-                ...(thread.group ? { group: thread.group } : {}),
-              },
-            },
           },
         });
         if (res._tag === "Success") {
           patchAction({
             status: "dispatched",
-            linkedThreadId: workerThreadId,
+            linkedThreadId: thread.id,
             linkedEnvironmentId: thread.environmentId,
-            linkedTitle: title,
+            linkedTitle: thread.title,
           });
         } else {
           patchAction({ status: "error", note: "启动后台线程失败" });
         }
       }
     },
-    [botKey, environments, project?.title, projects, startTurn, thread, workers],
+    [botKey, environments, machineLabel, project?.isScratch, project?.title, project?.workspaceRoot, projects, role, startTurn, thread, workers],
   );
+
+  const scheduleExecutableAction = useCallback(
+    (messageId: string, action: BotChatAction) => {
+      if (
+        !EXECUTABLE_BOT_ACTION_NAMES.includes(action.name) ||
+        action.status !== "pending" ||
+        executedActionIdsRef.current.has(action.id)
+      ) {
+        return;
+      }
+      const targetBotKey = botKey;
+      executedActionIdsRef.current.add(action.id);
+      void (async () => {
+        if (!targetBotKey || !(await claimBotPendingAction(targetBotKey, action.id))) {
+          void reloadRef.current?.({ silent: true });
+          return;
+        }
+        await executeBotAction(messageId, action);
+      })().catch((error) => {
+        console.warn("[W9Bots] executable action failed", action.id, error);
+      });
+    },
+    [executeBotAction],
+  );
+  scheduleExecutableActionRef.current = scheduleExecutableAction;
+
+  // Revision bumps come from Gateway SSE (proactive messages, quiet events, reconnects).
+  // Reload silently, and never clobber an in-flight stream: defer the catch-up reload until
+  // the stream settles. `reload()` never bumps revisions itself, so this cannot loop.
+  useEffect(() => {
+    if (!active || !botKey) return;
+    const prev = lastRevisionRef.current;
+    if (prev.botKey === botKey && prev.revision === botRevision) return;
+    lastRevisionRef.current = { botKey, revision: botRevision };
+    // Bot switches are already loaded by the botKey effect above.
+    if (prev.botKey !== botKey) return;
+    if (abortRef.current) {
+      pendingReloadRef.current = true;
+      return;
+    }
+    void reload({ silent: true });
+  }, [active, botKey, botRevision, reload]);
+
+  // Execute pending executable actions carried by fresh SSE messages. The 5-minute window
+  // matches reload() compensation so stale queued history is never re-dispatched.
+  useEffect(() => {
+    if (!botKey || !incomingMessages) return;
+    const compensatable = pickCompensatablePendingActions(
+      incomingMessages,
+      executedActionIdsRef.current,
+      Date.now(),
+    );
+    for (const entry of compensatable) {
+      scheduleExecutableAction(entry.messageId, entry.action);
+    }
+  }, [botKey, incomingMessages, scheduleExecutableAction]);
 
   const sendFromNativeComposer = useCallback(
     async (input: {
@@ -761,39 +1368,90 @@ export function useBotDirectChat(params: {
       readonly reasoningEffort?: string;
     }) => {
       if (!botKey || !thread) return;
+      const sendBotKey = botKey;
+      cancelPendingDeltaRaf();
+      const sendGen = ++sendGenRef.current;
+      const prevPreflight = pendingPreflightRef.current;
+      pendingPreflightRef.current = null;
+      const prevStream = activeStreamRef.current;
+      activeStreamRef.current = null;
+      abortRef.current?.abort();
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+      const staleEmptyAssistantIds = new Set<string>();
+      if (prevPreflight) staleEmptyAssistantIds.add(prevPreflight.assistantMsgId);
+      if (prevStream) {
+        staleEmptyAssistantIds.add(prevStream.tempId);
+        staleEmptyAssistantIds.add(prevStream.currentId);
+      }
+      if (staleEmptyAssistantIds.size > 0) {
+        setMessages((curr) => {
+          const next = curr.filter(
+            (m) =>
+              !(
+                staleEmptyAssistantIds.has(m.id) &&
+                m.role === "assistant" &&
+                !m.content.trim() &&
+                !(m.actions?.length)
+              ),
+          );
+          writeBotStateSwrCache(sendBotKey, { messages: next });
+          return next;
+        });
+      }
+      const isCurrentSend = () =>
+        sendGen === sendGenRef.current && activeBotKeyRef.current === sendBotKey;
       const text = input.text.trim();
-      const outgoingImages = (
-        await Promise.all(input.images.slice(0, 6).map(readComposerImageOptimized))
-      ).filter((x): x is BotChatOutgoingImage => x !== null);
-      if (!text && outgoingImages.length === 0) return;
+      const outgoingImages: BotChatOutgoingImage[] =
+        input.images.length > 0
+          ? (
+              await Promise.all(input.images.slice(0, 6).map(readComposerImageOptimized))
+            ).filter((x): x is BotChatOutgoingImage => x !== null)
+          : [];
+      if (!isCurrentSend()) return;
+      if (!text && outgoingImages.length === 0) {
+        if (abortRef.current === ctrl) abortRef.current = null;
+        return;
+      }
 
       const pickedModel = input.model?.trim() || input.modelSelection?.model?.trim() || "";
       const effectiveModel = pickedModel || selectedModel;
       if (isDisallowedBotModel(effectiveModel)) {
+        if (!isCurrentSend()) return;
         const nowIso = new Date().toISOString();
-        setMessages((curr) => [
-          ...curr,
-          {
-            id: `evt_blocked_${Date.now()}`,
-            role: "assistant",
-            content: "⚠️ 模型 `fable 5.2` 已被全局规则禁用，请在输入框底部改选其他模型后再发送。",
-            createdAt: nowIso,
-          },
-        ]);
+        setMessages((curr) => {
+          const next: BotChatMessage[] = [
+            ...curr,
+            {
+              id: `evt_blocked_${Date.now()}`,
+              role: "assistant",
+              content: "⚠️ 模型 `fable 5.2` 已被全局规则禁用，请在上方模型菜单改选其他模型后再发送。",
+              createdAt: nowIso,
+            },
+          ];
+          writeBotStateSwrCache(sendBotKey, { messages: next });
+          return next;
+        });
+        if (abortRef.current === ctrl) abortRef.current = null;
         return;
       }
       if (pickedModel && pickedModel !== selectedModel) {
+        selectedModelRef.current = pickedModel;
         setSelectedModelState(pickedModel);
+        writeBotStateSwrCache(sendBotKey, { selectedModel: pickedModel });
       }
       if (input.modelSelection) {
         lastPickedModelSelectionRef.current = input.modelSelection;
       }
 
-      // Interrupt any active stream cleanly — never block continuous chatting
-      if (abortRef.current) {
-        abortRef.current.abort();
-        abortRef.current = null;
-      }
+      const retryPayload: FailedBotChatInput = {
+        text: input.text,
+        images: [...input.images],
+        ...(input.model !== undefined ? { model: input.model } : {}),
+        ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
+        ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+      };
+      setLastFailedInput(null);
 
       const userMsgId = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const tempAstId = `ast_pending_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -806,45 +1464,93 @@ export function useBotDirectChat(params: {
         ...(img.name ? { name: img.name } : {}),
       }));
 
-      setMessages((curr) => [
-        ...curr,
-        {
-          id: userMsgId,
-          role: "user",
-          content: text,
-          createdAt: nowIso,
-          ...(optimisticImages.length > 0 ? { images: optimisticImages } : {}),
-        },
-        {
-          id: tempAstId,
-          role: "assistant",
-          content: "",
-          createdAt: nowIso,
-          model: effectiveModel,
-        },
-      ]);
+      pendingPreflightRef.current = { sendGen, userMsgId, assistantMsgId: tempAstId };
+      activeStreamRef.current = { tempId: tempAstId, currentId: tempAstId };
+      setMessages((curr) => {
+        const next: BotChatMessage[] = [
+          ...curr,
+          {
+            id: userMsgId,
+            role: "user",
+            content: text,
+            createdAt: nowIso,
+            ...(optimisticImages.length > 0 ? { images: optimisticImages } : {}),
+          },
+          {
+            id: tempAstId,
+            role: "assistant",
+            content: "",
+            createdAt: nowIso,
+            model: effectiveModel,
+          },
+        ];
+        writeBotStateSwrCache(sendBotKey, { messages: next, selectedModel: effectiveModel });
+        return next;
+      });
       setStreamingMsgId(tempAstId);
       setDispatchingToolName(null);
 
-      const ctrl = new AbortController();
-      abortRef.current = ctrl;
-
       let activeAstId = tempAstId;
-      const [liveBrowser] = await Promise.all([
-        readLiveOpenBrowserContext(scopeThreadRef(thread.environmentId, thread.id), text).catch(
-          () => ({ openBrowser: undefined, contextImages: [] as const }),
-        ),
-        prefetchWorkersDigest(
-          workers.slice(0, 5).map((w) => w.thread),
-          650,
-        ).catch(() => {}),
-      ]);
+      const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+      const workerThreads = workers.slice(0, 5).map((w) => w.thread);
+      const cachedBrowser = getCachedLiveBrowserContext(threadRef, text);
+      let liveBrowser: LiveOpenBrowserContextResult;
+      if (cachedBrowser !== null) {
+        // 0ms synchronous cache hit; refresh uncached worker digests in background for next turn.
+        liveBrowser = cachedBrowser;
+        if (workerThreads.length > 0) {
+          void prefetchWorkersDigest(workerThreads, 650).catch(() => {});
+        }
+      } else {
+        // Cache miss: enforce a strict <= 80ms preflight budget so /chat dispatches immediately;
+        // unfinished prefetches keep running in the background to populate caches for next turn.
+        const browserPromise = readLiveOpenBrowserContext(threadRef, text).catch(
+          (): LiveOpenBrowserContextResult => ({ openBrowser: undefined, contextImages: [] }),
+        );
+        const digestPromise =
+          workerThreads.length > 0
+            ? prefetchWorkersDigest(workerThreads, 650).catch(() => {})
+            : Promise.resolve();
+        const PREFLIGHT_TIMEOUT = Symbol("preflight-timeout");
+        let preflightTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+        const raceResult = await Promise.race([
+          Promise.all([browserPromise, digestPromise]),
+          new Promise<typeof PREFLIGHT_TIMEOUT>((resolve) => {
+            preflightTimer = globalThis.setTimeout(
+              () => resolve(PREFLIGHT_TIMEOUT),
+              PREFLIGHT_CONTEXT_BUDGET_MS,
+            );
+          }),
+        ]);
+        if (preflightTimer !== null) {
+          globalThis.clearTimeout(preflightTimer);
+        }
+        if (raceResult === PREFLIGHT_TIMEOUT) {
+          liveBrowser = getCachedLiveBrowserContext(threadRef, text) ?? {
+            openBrowser: undefined,
+            contextImages: [],
+          };
+        } else {
+          liveBrowser = raceResult[0];
+        }
+      }
+      if (!isCurrentSend()) return;
+      if (pendingPreflightRef.current?.sendGen === sendGen) {
+        pendingPreflightRef.current = null;
+      }
 
+      const contextSubagents =
+        useBotOrchestratorStore.getState().subagentsByBotKey[sendBotKey] ??
+        subagents;
       const botContext: BotChatContextPayload = {
         name: thread.title,
         role: role || "个人助手",
         machine: machineLabel,
         projectTitle: project?.isScratch ? "独立工作区" : (project?.title ?? "独立工作区"),
+        environmentId: thread.environmentId,
+        ...(project?.workspaceRoot ? { projectPath: project.workspaceRoot } : {}),
+        availableProjects: buildAvailableProjectsPayload(projects, environments),
+        ...(contextSubagents.length > 0 ? { subagents: contextSubagents.slice(0, 40) } : {}),
         jobSummary,
         recentHomeDigest,
         ...(liveBrowser.openBrowser ? { openBrowser: liveBrowser.openBrowser } : {}),
@@ -864,8 +1570,9 @@ export function useBotDirectChat(params: {
       try {
         await streamBotChat(
           {
-            botKey,
+            botKey: sendBotKey,
             messageId: userMsgId,
+            assistantMessageId: tempAstId,
             text,
             ...(outgoingImages.length > 0 ? { images: outgoingImages } : {}),
             ...(liveBrowser.contextImages.length > 0
@@ -878,11 +1585,19 @@ export function useBotDirectChat(params: {
           },
           {
             onMeta: (meta) => {
+              if (!isCurrentSend()) return;
+              flushPendingDelta();
               const prevId = activeAstId;
               const nextId = meta.assistantMessageId;
               activeAstId = nextId;
-              setMessages((curr) =>
-                curr.map((m) => {
+              if (activeStreamRef.current?.tempId === tempAstId) {
+                activeStreamRef.current.currentId = nextId;
+              }
+              if (pendingDeltaRef.current?.sendGen === sendGen) {
+                pendingDeltaRef.current.targetId = nextId;
+              }
+              setMessages((curr) => {
+                const next = curr.map((m) => {
                   if (m.id === userMsgId && meta.userImages && meta.userImages.length > 0) {
                     return { ...m, images: meta.userImages };
                   }
@@ -890,128 +1605,229 @@ export function useBotDirectChat(params: {
                     return { ...m, id: nextId, model: meta.model };
                   }
                   return m;
-                }),
-              );
+                });
+                writeBotStateSwrCache(sendBotKey, { messages: next });
+                return next;
+              });
               setStreamingMsgId((curr) => (curr === prevId || curr === tempAstId ? nextId : curr));
             },
             onStatus: (status) => {
+              if (!isCurrentSend()) return;
               if (status.phase === "dispatching") {
-                setDispatchingToolName(status.toolName || "dispatch_task");
+                setDispatchingToolName(status.toolName || "spawn_subagent");
               } else if (status.phase === "thinking_tool") {
                 // Tool is running server-side; keep the typing dots sleek instead of a dispatch label.
                 setDispatchingToolName(null);
               }
             },
             onDelta: (delta) => {
-              const targetId = activeAstId;
-              setDispatchingToolName(null);
-              setMessages((curr) =>
-                curr.map((m) =>
-                  m.id === targetId || m.id === tempAstId
-                    ? { ...m, id: targetId, content: m.content + delta }
-                    : m,
-                ),
-              );
+              if (!isCurrentSend() || !delta) return;
+              setDispatchingToolName((curr) => (curr === null ? curr : null));
+              const existing = pendingDeltaRef.current;
+              if (existing && existing.sendGen === sendGen && existing.botKey === sendBotKey) {
+                existing.targetId = activeAstId;
+                existing.buffer += delta;
+              } else {
+                pendingDeltaRef.current = {
+                  botKey: sendBotKey,
+                  sendGen,
+                  tempAstId,
+                  targetId: activeAstId,
+                  buffer: delta,
+                  rafId: null,
+                };
+              }
+              const entry = pendingDeltaRef.current!;
+              if (typeof requestAnimationFrame !== "function") {
+                flushPendingDelta();
+                return;
+              }
+              if (entry.rafId === null) {
+                entry.rafId = requestAnimationFrame(() => {
+                  if (pendingDeltaRef.current === entry) {
+                    entry.rafId = null;
+                  }
+                  flushPendingDelta();
+                });
+              }
             },
             onAction: (action) => {
+              if (!isCurrentSend()) return;
+              flushPendingDelta();
               const targetId = activeAstId;
+              // Read patches straight from the store (same as `onDone`) so an SSE `actionPatch`
+              // that arrived before `event: action` is folded in even if the stream terminates
+              // before `onDone` ever fires — otherwise the action could stay stuck in `running`.
+              const latestPatches =
+                useBotOrchestratorStore.getState().actionPatchesByBotKey[sendBotKey] ?? [];
+              const mergedAction = mergeBotActionPatches([action], latestPatches)[0] ?? action;
               setDispatchingToolName(null);
-              setMessages((curr) =>
-                curr.map((m) =>
-                  m.id === targetId || m.id === tempAstId
-                    ? { ...m, id: targetId, actions: [...(m.actions ?? []), action] }
-                    : m,
-                ),
-              );
-              void executeBotAction(targetId, action);
+              setMessages((curr) => {
+                const next = curr.map((m) => {
+                  if (m.id !== targetId && m.id !== tempAstId) return m;
+                  const prevActions = m.actions ?? [];
+                  const existing = prevActions.find((a) => a.id === mergedAction.id);
+                  const nextActions = existing
+                    ? prevActions.map((a) =>
+                        a.id === mergedAction.id
+                          ? mergeActionPatchMonotonic(a, mergedAction)
+                          : a,
+                      )
+                    : [...prevActions, mergedAction];
+                  return { ...m, id: targetId, actions: nextActions };
+                });
+                writeBotStateSwrCache(sendBotKey, { messages: next });
+                return next;
+              });
+              scheduleExecutableAction(targetId, mergedAction);
             },
             onDone: (done) => {
+              if (!isCurrentSend()) return;
+              flushPendingDelta();
+              cancelPendingDeltaRaf();
               const targetId = activeAstId;
+              const latestPatches =
+                useBotOrchestratorStore.getState().actionPatchesByBotKey[sendBotKey] ?? [];
               setDispatchingToolName(null);
               setGatewayState("online");
               setGatewayError(null);
+              setLastFailedInput(null);
               if (done.memoryAdded.length > 0) {
                 setMemory((curr) => {
                   const merged = [...curr];
                   for (const fact of done.memoryAdded) {
                     if (!merged.includes(fact)) merged.push(fact);
                   }
+                  writeBotStateSwrCache(sendBotKey, { memory: merged });
                   return merged;
                 });
               }
-              setMessages((curr) =>
-                curr.map((m) =>
-                  m.id === targetId || m.id === tempAstId
-                    ? {
-                        ...m,
-                        id: targetId,
-                        content: done.message.content || m.content,
-                        ttftMs: done.ttftMs,
-                        totalMs: done.totalMs,
-                        interrupted: done.interrupted,
-                      }
-                    : m,
-                ),
-              );
+              setMessages((curr) => {
+                const next = curr.map((m) => {
+                  if (m.id !== targetId && m.id !== tempAstId) return m;
+                  const relevantPatches = latestPatches.filter(
+                    (patch) => patch.messageId === targetId || patch.messageId === done.message.id,
+                  );
+                  const mergedActions = mergeBotMessageActionsOnDone(
+                    m.actions,
+                    done.message.actions,
+                    relevantPatches,
+                  );
+                  return {
+                    ...m,
+                    id: targetId,
+                    content: done.message.content || m.content,
+                    ttftMs: done.ttftMs,
+                    totalMs: done.totalMs,
+                    interrupted: done.interrupted,
+                    ...(mergedActions.length > 0 ? { actions: mergedActions } : {}),
+                  };
+                });
+                writeBotStateSwrCache(sendBotKey, { messages: next });
+                const preview =
+                  extractBotMessagePreview(done.message) ?? extractBotLatestPreview(next);
+                if (preview) {
+                  useBotOrchestratorStore.getState().setBotLatestPreview(sendBotKey, preview);
+                }
+                return next;
+              });
+              for (const action of done.message.actions ?? []) {
+                scheduleExecutableAction(targetId, action);
+              }
             },
             onError: (errMsg) => {
+              if (!isCurrentSend()) return;
+              flushPendingDelta();
+              cancelPendingDeltaRaf();
               const targetId = activeAstId;
               setDispatchingToolName(null);
-              setMessages((curr) =>
-                curr.map((m) =>
+              setLastFailedInput(retryPayload);
+              setMessages((curr) => {
+                const next = curr.map((m) =>
                   m.id === targetId || m.id === tempAstId
                     ? { ...m, id: targetId, content: m.content || `⚠️ ${errMsg}` }
                     : m,
-                ),
-              );
+                );
+                writeBotStateSwrCache(sendBotKey, { messages: next });
+                return next;
+              });
             },
           },
         );
       } catch (err) {
-        if (!ctrl.signal.aborted) {
+        if (isCurrentSend() && !ctrl.signal.aborted) {
+          flushPendingDelta();
+          cancelPendingDeltaRaf();
           const targetId = activeAstId;
-          const msg = err instanceof Error ? err.message : "连接 CLIProxyAPI 网关失败";
+          const rawMsg = err instanceof Error && err.message.trim() ? err.message.trim() : "";
+          const msg = rawMsg || "对话服务已离线";
+          const displayError =
+            msg === "对话服务已离线" ? "⚠️ 对话服务已离线" : `⚠️ 对话服务已离线：${msg}`;
           setGatewayState("offline");
           setGatewayError(msg);
-          setMessages((curr) =>
-            curr.map((m) =>
+          setLastFailedInput(retryPayload);
+          setMessages((curr) => {
+            const next = curr.map((m) =>
               m.id === targetId || m.id === tempAstId
-                ? { ...m, id: targetId, content: m.content || `⚠️ 连接失败：${msg}` }
+                ? { ...m, id: targetId, content: m.content || displayError }
                 : m,
-            ),
-          );
+            );
+            writeBotStateSwrCache(sendBotKey, { messages: next });
+            return next;
+          });
         }
       } finally {
+        if (pendingDeltaRef.current?.sendGen === sendGen) {
+          cancelPendingDeltaRaf();
+        }
+        if (abortRef.current === ctrl) abortRef.current = null;
+        if (pendingPreflightRef.current?.sendGen === sendGen) {
+          pendingPreflightRef.current = null;
+        }
+        if (activeStreamRef.current?.tempId === tempAstId) {
+          activeStreamRef.current = null;
+        }
+        if (!isCurrentSend()) return;
         const finalId = activeAstId;
         if (ctrl.signal.aborted) {
-          setMessages((curr) =>
-            curr.filter(
+          setMessages((curr) => {
+            const next = curr.filter(
               (m) =>
                 !(
                   (m.id === finalId || m.id === tempAstId) &&
                   !m.content.trim() &&
                   !(m.actions?.length)
                 ),
-            ),
-          );
+            );
+            writeBotStateSwrCache(sendBotKey, { messages: next });
+            return next;
+          });
         }
-        if (abortRef.current === ctrl) {
-          abortRef.current = null;
-          setStreamingMsgId(null);
-          setDispatchingToolName(null);
+        setStreamingMsgId(null);
+        setDispatchingToolName(null);
+        if (pendingReloadRef.current) {
+          pendingReloadRef.current = false;
+          void reloadRef.current?.({ silent: true });
         }
       }
     },
     [
       botKey,
+      cancelPendingDeltaRaf,
+      environments,
       executeBotAction,
+      flushPendingDelta,
+      scheduleExecutableAction,
       jobSummary,
       machineLabel,
       project?.isScratch,
       project?.title,
+      project?.workspaceRoot,
+      projects,
       recentHomeDigest,
       role,
       selectedModel,
+      subagents,
       thread,
       workers,
     ],
@@ -1054,6 +1870,19 @@ export function useBotDirectChat(params: {
     return { timelineEntries: entries, awaitingFirstToken: waitingFirst };
   }, [active, messages, streamingMsgId]);
 
+  const retryLastFailed = useCallback(async () => {
+    const failed = lastFailedInputRef.current;
+    if (!failed || !botKey || !thread) return;
+    setLastFailedInput(null);
+    await sendFromNativeComposer(failed);
+  }, [botKey, sendFromNativeComposer, thread]);
+
+  const runningSubagentCount = useMemo(
+    () =>
+      subagents.filter((item) => item.status === "starting" || item.status === "running").length,
+    [subagents],
+  );
+
   return {
     enabled: active,
     botKey,
@@ -1070,9 +1899,13 @@ export function useBotDirectChat(params: {
     reload,
     workers,
     runningWorkerCount,
+    subagents,
+    runningSubagentCount,
     isStreaming: streamingMsgId !== null,
     awaitingFirstToken,
     dispatchingToolName,
+    canRetryLastFailed: lastFailedInput !== null,
+    retryLastFailed,
     timelineEntries,
     sendFromNativeComposer,
     interrupt,

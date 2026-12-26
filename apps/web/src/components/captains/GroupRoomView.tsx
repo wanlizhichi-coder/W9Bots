@@ -1,29 +1,48 @@
 import {
   BookOpenIcon,
+  CheckIcon,
+  ListPlusIcon,
+  LoaderCircleIcon,
   MessageCircleIcon,
+  PencilIcon,
   PlusIcon,
   RefreshCwIcon,
   SendIcon,
   SquareIcon,
+  Trash2Icon,
   UsersIcon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 
 import { cn } from "~/lib/utils";
+import ChatMarkdown from "../ChatMarkdown";
+import { ApprovalBannerTray } from "./ApprovalBannerCard";
 import {
+  addV3RoomMember,
   createV3Room,
+  createV3Task,
+  deleteV3Room,
   getV3Room,
   listV3RoomMessages,
   listV3Rooms,
   postV3RoomMessage,
+  removeV3RoomMember,
   stopV3RoomRelay,
+  updateV3Room,
   updateV3RoomMemory,
   type V3GroupMember,
   type V3GroupMessage,
   type V3GroupRoom,
+  type V3PostRoomMessageResult,
 } from "./v3Client";
-import { ApprovalBannerTray } from "./ApprovalBannerCard";
 
 type RoomWithMembers = V3GroupRoom & { members?: readonly V3GroupMember[] };
 type MessageWithCompatFields = V3GroupMessage & {
@@ -32,6 +51,24 @@ type MessageWithCompatFields = V3GroupMessage & {
   created_at_ms?: number | string;
   createdAt?: number | string;
 };
+
+/** 思考态轮询提速间隔（有成员正在思考时）。 */
+const FAST_POLL_INTERVAL_MS = 1500;
+/** 常规轮询间隔。 */
+const BASE_POLL_INTERVAL_MS = 4000;
+/** 超过该时长仍未等到目标成员回复，自动清除「正在思考」提示。 */
+const THINKING_TIMEOUT_MS = 50_000;
+/** 轻提示自动消失时长。 */
+const HINT_DURATION_MS = 6000;
+/** 点击「回复 #N」后目标消息高亮时长。 */
+const HIGHLIGHT_DURATION_MS = 1800;
+
+interface ThinkingEntry {
+  readonly startedAt: number;
+  readonly afterSeq: number;
+}
+
+type TaskConvertState = "busy" | "done" | "error";
 
 export function filterMentionCandidates(query: string, members: readonly V3GroupMember[]) {
   const normalized = query.trim().replace(/^@/, "").toLocaleLowerCase();
@@ -77,19 +114,101 @@ const messageTime = (message: MessageWithCompatFields) => {
 
 const roomTitle = (room: V3GroupRoom) => room.title || room.roomId;
 
+const messageTaskKey = (message: V3GroupMessage) => message.messageId || String(message.seq);
+
+/** 把未提及策略映射成人话。 */
+export function replyPolicyLabel(policy: V3GroupRoom["unmentionedPolicy"] | undefined): string {
+  switch (policy) {
+    case "last_speaker":
+      return "自动接力上一位";
+    case "all":
+      return "所有成员接力";
+    case "leader":
+      return "组长统筹";
+    case "none":
+    default:
+      return "仅被 @ 时回复";
+  }
+}
+
+/** 从发送回执里收集被唤醒（正在思考）的成员 ID：优先 wakeTargets，其次 wakeupsQueued[].memberId。 */
+export function collectWakeTargets(result: V3PostRoomMessageResult): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: unknown) => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    ids.push(trimmed);
+  };
+  for (const target of result.wakeTargets ?? []) add(target);
+  for (const entry of result.wakeupsQueued ?? []) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    add(rec.memberId ?? rec.member_id);
+  }
+  return ids;
+}
+
+function dedupeAndSortRoomMessages(messages: readonly V3GroupMessage[]): V3GroupMessage[] {
+  const byKey = new Map<string, V3GroupMessage>();
+  for (const message of messages) {
+    if (message.messageId) byKey.delete(`id:${message.messageId}`);
+    byKey.delete(`seq:${message.seq}`);
+    if (message.messageId) byKey.set(`id:${message.messageId}`, message);
+    byKey.set(`seq:${message.seq}`, message);
+  }
+  const uniqueMessages = new Map<string, V3GroupMessage>();
+  for (const message of byKey.values()) {
+    uniqueMessages.set(message.messageId || String(message.seq), message);
+  }
+  return [...uniqueMessages.values()].sort(
+    (a, b) => a.seq - b.seq || a.messageId.localeCompare(b.messageId),
+  );
+}
+
+function hasRoomKeyFieldsChanged(prev: V3GroupRoom, next: V3GroupRoom): boolean {
+  return (
+    prev.lastSeq !== next.lastSeq ||
+    prev.memoryVersion !== next.memoryVersion ||
+    prev.relayPaused !== next.relayPaused ||
+    roomMembers(prev).length !== roomMembers(next).length ||
+    prev.title !== next.title
+  );
+}
+
+function mergeRoomUpdate(prev: V3GroupRoom, next: V3GroupRoom): V3GroupRoom {
+  return {
+    ...prev,
+    ...next,
+    members: next.members.length > 0 ? next.members : prev.members,
+  };
+}
+
 export function GroupRoomView(props: {
   readonly initialRoomId?: string;
   readonly onClose?: () => void;
   readonly onJumpToMemberThread?: (member: V3GroupMember) => void;
   readonly className?: string;
+  readonly availableBots?: ReadonlyArray<{
+    readonly memberId?: string;
+    readonly hostId?: string;
+    readonly roleSnapshot?: string;
+    readonly botId: string;
+    readonly threadId?: string;
+    readonly displayName: string;
+    readonly handle: string;
+  }>;
 }) {
-  const { initialRoomId, onClose, onJumpToMemberThread, className } = props;
+  const { initialRoomId, onClose, onJumpToMemberThread, className, availableBots = [] } = props;
   const [rooms, setRooms] = useState<V3GroupRoom[]>([]);
   const [activeRoom, setActiveRoom] = useState<V3GroupRoom | null>(null);
   const [messages, setMessages] = useState<V3GroupMessage[]>([]);
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [hint, setHint] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [cursorPos, setCursorPos] = useState(0);
   const [mentionOpen, setMentionOpen] = useState(false);
@@ -100,57 +219,315 @@ export function GroupRoomView(props: {
   const [memorySaving, setMemorySaving] = useState(false);
   const [memoryError, setMemoryError] = useState<string | null>(null);
   const [newRoomOpen, setNewRoomOpen] = useState(false);
+  const [addBotOpen, setAddBotOpen] = useState(false);
+  const [addingBotId, setAddingBotId] = useState<string | null>(null);
+  const [addBotError, setAddBotError] = useState<string | null>(null);
   const [newRoomTitle, setNewRoomTitle] = useState("");
   const [newRoomPolicy, setNewRoomPolicy] = useState<"none" | "last_speaker" | "leader">("none");
   const [newRoomHops, setNewRoomHops] = useState(4);
   const [roomCreating, setRoomCreating] = useState(false);
+  const [thinking, setThinking] = useState<Readonly<Record<string, ThinkingEntry>>>({});
+  const [highlightSeq, setHighlightSeq] = useState<number | null>(null);
+  const [taskStateByMessage, setTaskStateByMessage] = useState<Record<string, TaskConvertState>>({});
+  const [removingMemberId, setRemovingMemberId] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [confirmDeleteRoom, setConfirmDeleteRoom] = useState(false);
+  const [roomActionBusy, setRoomActionBusy] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const messageListRef = useRef<HTMLDivElement>(null);
+  const messageElsRef = useRef<Map<number, HTMLElement>>(new Map());
+  const nearBottomRef = useRef(true);
+  const thinkingRef = useRef<Readonly<Record<string, ThinkingEntry>>>({});
+  const hintTimerRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const loadGenRef = useRef(0);
+  const roomsLoadGenRef = useRef(0);
+  const currentRoomIdRef = useRef<string | null>(null);
+  const initialRoomIdRef = useRef<string | undefined>(initialRoomId);
+  const hasAppliedInitialRoomRef = useRef(false);
+  const loadedMaxSeqRef = useRef(0);
+  const requestAbortRef = useRef<AbortController | null>(null);
+  const syncAbortRef = useRef<AbortController | null>(null);
+
+  const uniqueAvailableBots = useMemo(() => {
+    const seen = new Set<string>();
+    return availableBots.map((bot) => {
+      const cleaned = bot.handle.trim().replace(/^@/, "");
+      const shortId = bot.botId.replace(/[^a-z0-9]/gi, "").slice(-8) || "bot";
+      let handle = cleaned || `bot_${shortId}`;
+      if (seen.has(handle)) handle = `${handle}_${shortId}`;
+      while (seen.has(handle)) handle = `${handle}_x`;
+      seen.add(handle);
+      return handle === bot.handle ? bot : { ...bot, handle };
+    });
+  }, [availableBots]);
+
+  const showHint = useCallback((message: string) => {
+    setHint(message);
+    if (hintTimerRef.current !== null) window.clearTimeout(hintTimerRef.current);
+    hintTimerRef.current = window.setTimeout(() => {
+      setHint(null);
+      hintTimerRef.current = null;
+    }, HINT_DURATION_MS);
+  }, []);
+
+  const clearThinking = useCallback(() => {
+    thinkingRef.current = {};
+    setThinking({});
+  }, []);
 
   const loadRoom = useCallback(async (roomId: string) => {
+    const normalizedRoomId = roomId.trim();
+    if (!normalizedRoomId) return;
+    const isSameRoom = currentRoomIdRef.current === normalizedRoomId;
+    if (!isSameRoom) {
+      loadedMaxSeqRef.current = 0;
+      nearBottomRef.current = true;
+      thinkingRef.current = {};
+      setThinking({});
+      setHighlightSeq(null);
+      setTaskStateByMessage({});
+      setReplyToSeq(null);
+      setMentionOpen(false);
+      setRenaming(false);
+      setConfirmDeleteRoom(false);
+    }
+    const gen = ++loadGenRef.current;
+    currentRoomIdRef.current = normalizedRoomId;
+    requestAbortRef.current?.abort();
+    syncAbortRef.current?.abort();
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
     setLoading(true);
     setError(null);
     try {
-      const [room, roomMessages] = await Promise.all([
-        getV3Room(roomId),
-        listV3RoomMessages(roomId),
+      const [room, firstPage] = await Promise.all([
+        getV3Room(normalizedRoomId, { signal: controller.signal }),
+        listV3RoomMessages(normalizedRoomId, undefined, { signal: controller.signal }),
       ]);
+      if (gen !== loadGenRef.current || currentRoomIdRef.current !== normalizedRoomId) return;
+      const allMessages = [...firstPage];
+      const updateLoadedMaxSeq = (batch: readonly V3GroupMessage[]) => {
+        for (const message of batch) {
+          if (Number.isFinite(message.seq)) loadedMaxSeqRef.current = Math.max(loadedMaxSeqRef.current, message.seq);
+        }
+      };
+      updateLoadedMaxSeq(firstPage);
+      let page = firstPage;
+      for (let pageIndex = 1; pageIndex < 10; pageIndex += 1) {
+        if (page.length < 200 || loadedMaxSeqRef.current >= room.lastSeq) break;
+        const afterSeq = loadedMaxSeqRef.current;
+        const nextPage = await listV3RoomMessages(normalizedRoomId, afterSeq, {
+          signal: controller.signal,
+        });
+        if (gen !== loadGenRef.current || currentRoomIdRef.current !== normalizedRoomId) return;
+        if (nextPage.length === 0) break;
+        allMessages.push(...nextPage);
+        updateLoadedMaxSeq(nextPage);
+        if (loadedMaxSeqRef.current <= afterSeq) break;
+        page = nextPage;
+      }
       setActiveRoom(room);
-      setMessages(roomMessages);
-      setMemoryDraft(room.memoryMd ?? "");
+      setMessages((prev) =>
+        isSameRoom
+          ? dedupeAndSortRoomMessages([...prev, ...allMessages])
+          : dedupeAndSortRoomMessages(allMessages),
+      );
     } catch (cause) {
+      if (gen !== loadGenRef.current || currentRoomIdRef.current !== normalizedRoomId || controller.signal.aborted) return;
       setError(cause instanceof Error ? cause.message : "无法加载群聊房间");
     } finally {
-      setLoading(false);
+      if (gen === loadGenRef.current && currentRoomIdRef.current === normalizedRoomId) setLoading(false);
+      if (requestAbortRef.current === controller) requestAbortRef.current = null;
     }
   }, []);
 
   const loadRooms = useCallback(async () => {
+    const gen = ++roomsLoadGenRef.current;
+    ++loadGenRef.current;
+    requestAbortRef.current?.abort();
+    syncAbortRef.current?.abort();
     setLoading(true);
     setError(null);
     try {
       const nextRooms = await listV3Rooms();
+      if (gen !== roomsLoadGenRef.current) return;
       setRooms(nextRooms);
-      const roomId = initialRoomId ?? activeRoom?.roomId ?? nextRooms[0]?.roomId;
+      const currentId = currentRoomIdRef.current;
+      const initialDefaultId = !hasAppliedInitialRoomRef.current
+        ? initialRoomIdRef.current
+        : undefined;
+      hasAppliedInitialRoomRef.current = true;
+      const preferredId = currentId ?? initialDefaultId ?? nextRooms[0]?.roomId;
+      const roomId =
+        preferredId &&
+        (nextRooms.some((item) => item.roomId === preferredId) || preferredId === initialDefaultId)
+          ? preferredId
+          : nextRooms[0]?.roomId;
       if (roomId) await loadRoom(roomId);
       else {
+        requestAbortRef.current?.abort();
+        syncAbortRef.current?.abort();
+        currentRoomIdRef.current = null;
+        loadedMaxSeqRef.current = 0;
         setActiveRoom(null);
+        setMessages([]);
+        clearThinking();
         setLoading(false);
       }
     } catch (cause) {
+      if (gen !== roomsLoadGenRef.current) return;
       setError(cause instanceof Error ? cause.message : "无法加载群聊房间列表");
       setLoading(false);
     }
-  }, [activeRoom?.roomId, initialRoomId, loadRoom]);
+  }, [loadRoom, clearThinking]);
 
   useEffect(() => {
     void loadRooms();
   }, [loadRooms]);
 
+  const thinkingIds = useMemo(() => Object.keys(thinking), [thinking]);
+  const hasThinking = thinkingIds.length > 0;
+
+  useEffect(() => {
+    thinkingRef.current = thinking;
+  }, [thinking]);
+
+  // 目标成员回复到达后自动清除其「正在思考」态。
+  useEffect(() => {
+    setThinking((prev) => {
+      const ids = Object.keys(prev);
+      if (ids.length === 0) return prev;
+      let changed = false;
+      const next: Record<string, ThinkingEntry> = { ...prev };
+      for (const memberId of ids) {
+        const entry = prev[memberId]!;
+        const replied = messages.some(
+          (message) =>
+            message.senderType === "agent" &&
+            message.senderMemberId === memberId &&
+            message.seq > entry.afterSeq,
+        );
+        if (replied) {
+          delete next[memberId];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [messages]);
+
+  // 超过 50s 仍未回复：自动清除思考态并给极简轻提示。
+  useEffect(() => {
+    if (!hasThinking) return;
+    const timer = window.setInterval(() => {
+      const nowMs = Date.now();
+      const current = thinkingRef.current;
+      const expired = Object.keys(current).filter(
+        (memberId) => nowMs - current[memberId]!.startedAt >= THINKING_TIMEOUT_MS,
+      );
+      if (expired.length === 0) return;
+      const next: Record<string, ThinkingEntry> = { ...current };
+      for (const memberId of expired) delete next[memberId];
+      thinkingRef.current = next;
+      setThinking(next);
+      showHint("等待回复超时，成员可能仍在处理，回复到达后会自动显示。");
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [hasThinking, showHint]);
+
+  // 有新消息 / 思考态变化时：若用户位于消息列表底部附近，自动平滑滚底。
+  useEffect(() => {
+    const el = messageListRef.current;
+    if (!el || !nearBottomRef.current) return;
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages, thinkingIds.length]);
+
+  useEffect(() => {
+    const roomId = activeRoom?.roomId;
+    if (!roomId) return;
+    const pollIntervalMs = hasThinking ? FAST_POLL_INTERVAL_MS : BASE_POLL_INTERVAL_MS;
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === "hidden" || loading || sending) return;
+      if (currentRoomIdRef.current !== roomId) return;
+      syncAbortRef.current?.abort();
+      const controller = new AbortController();
+      syncAbortRef.current = controller;
+      const afterSeq = loadedMaxSeqRef.current;
+      void Promise.all([
+        getV3Room(roomId, { signal: controller.signal }),
+        listV3RoomMessages(roomId, afterSeq, { signal: controller.signal }),
+      ]).then(([room, delta]) => {
+        if (controller.signal.aborted || currentRoomIdRef.current !== roomId) return;
+        setActiveRoom((prev) => {
+          if (!prev || prev.roomId !== roomId) return prev;
+          if (!hasRoomKeyFieldsChanged(prev, room)) return prev;
+          return { ...prev, ...room };
+        });
+        setRooms((prev) => {
+          let changed = false;
+          const next = prev.map((item) => {
+            if (item.roomId !== roomId) return item;
+            if (!hasRoomKeyFieldsChanged(item, room)) return item;
+            changed = true;
+            return { ...item, ...room };
+          });
+          return changed ? next : prev;
+        });
+        if (delta.length > 0) {
+          setMessages((prev) => dedupeAndSortRoomMessages([...prev, ...delta]));
+          for (const message of delta) {
+            if (Number.isFinite(message.seq)) loadedMaxSeqRef.current = Math.max(loadedMaxSeqRef.current, message.seq);
+          }
+        }
+      }).catch((cause) => {
+        if (!controller.signal.aborted && currentRoomIdRef.current === roomId) {
+          setError(cause instanceof Error ? cause.message : "群聊同步失败");
+        }
+      }).finally(() => {
+        if (syncAbortRef.current === controller) syncAbortRef.current = null;
+      });
+    }, pollIntervalMs);
+    return () => {
+      window.clearInterval(interval);
+      syncAbortRef.current?.abort();
+      syncAbortRef.current = null;
+    };
+  }, [activeRoom?.roomId, loading, sending, hasThinking]);
+
+  useEffect(() => () => {
+    ++loadGenRef.current;
+    ++roomsLoadGenRef.current;
+    currentRoomIdRef.current = null;
+    loadedMaxSeqRef.current = 0;
+    requestAbortRef.current?.abort();
+    syncAbortRef.current?.abort();
+    if (hintTimerRef.current !== null) window.clearTimeout(hintTimerRef.current);
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+  }, []);
+
   useEffect(() => {
     if (activeRoom) setMemoryDraft(activeRoom.memoryMd ?? "");
-  }, [activeRoom]);
+  }, [activeRoom?.roomId, activeRoom?.memoryVersion]);
+
+  useEffect(() => {
+    setAddBotError(null);
+    setAddingBotId(null);
+  }, [activeRoom?.roomId, addBotOpen]);
 
   const members = useMemo(() => activeRoomMembers(activeRoom), [activeRoom]);
+  const memberNameByBotId = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const member of members) {
+      if (member.botId) map[member.botId] = member.displayName;
+    }
+    return map;
+  }, [members]);
   const mentionQuery = useMemo(() => {
     const prefix = draft.slice(0, cursorPos).match(/(?:^|\s)@([^\s@]*)$/u);
     return prefix?.[1] ?? "";
@@ -159,42 +536,125 @@ export function GroupRoomView(props: {
     () => filterMentionCandidates(mentionQuery, members),
     [mentionQuery, members],
   );
-  const allMentionVisible = !mentionQuery || "all".includes(mentionQuery.toLocaleLowerCase());
+  const allMentionVisible = useMemo(() => {
+    const query = mentionQuery.toLocaleLowerCase();
+    if (!query) return true;
+    return "all".startsWith(query) || "全体".startsWith(query) || "所有".startsWith(query);
+  }, [mentionQuery]);
   const mentionOptionCount = mentionCandidates.length + (allMentionVisible ? 1 : 0);
 
   useEffect(() => {
     setMentionIndex(0);
   }, [mentionQuery]);
 
+  const addableBots = useMemo(
+    () => uniqueAvailableBots.filter((bot) => !members.some((member) => member.botId === bot.botId)),
+    [uniqueAvailableBots, members],
+  );
+
+  const addBotToRoom = useCallback(
+    async (bot: (typeof availableBots)[number]) => {
+      if (!activeRoom || addingBotId) return;
+      const threadId = bot.threadId?.trim() ?? "";
+      if (!threadId) {
+        setAddBotError(`Bot「${bot.displayName}」缺少主线程信息，暂时无法加入群聊。`);
+        return;
+      }
+      const memberId = bot.memberId?.trim() || bot.botId.trim();
+      if (!memberId || !bot.botId.trim()) {
+        setAddBotError(`Bot「${bot.displayName}」缺少成员标识，暂时无法加入群聊。`);
+        return;
+      }
+      setAddingBotId(bot.botId);
+      setAddBotError(null);
+      try {
+        await addV3RoomMember(activeRoom.roomId, {
+          memberId,
+          botId: bot.botId,
+          threadId,
+          displayName: bot.displayName,
+          handle: bot.handle,
+          ...(bot.hostId ? { hostId: bot.hostId } : {}),
+          ...(bot.roleSnapshot ? { roleSnapshot: bot.roleSnapshot } : {}),
+        });
+        setAddBotOpen(false);
+        await loadRoom(activeRoom.roomId);
+      } catch (cause) {
+        setAddBotError(
+          cause instanceof Error && cause.message ? `添加 Bot 失败：${cause.message}` : "添加 Bot 失败，请稍后重试。",
+        );
+      } finally {
+        setAddingBotId(null);
+      }
+    },
+    [activeRoom, addingBotId, loadRoom],
+  );
+
+  const removeMember = useCallback(
+    async (member: V3GroupMember) => {
+      if (!activeRoom || removingMemberId) return;
+      setRemovingMemberId(member.memberId);
+      setError(null);
+      try {
+        await removeV3RoomMember(activeRoom.roomId, member.memberId);
+        await loadRoom(activeRoom.roomId);
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : "移除成员失败");
+      } finally {
+        setRemovingMemberId(null);
+      }
+    },
+    [activeRoom, loadRoom, removingMemberId],
+  );
+
   const sendMessage = useCallback(async () => {
     if (!activeRoom || !draft.trim() || sending) return;
+    const content = draft.trim();
     setSending(true);
     setError(null);
     try {
-      await postV3RoomMessage(activeRoom.roomId, {
+      const result = await postV3RoomMessage(activeRoom.roomId, {
         senderType: "human",
         senderName: "human",
-        content: draft.trim(),
+        content,
         ...(replyToSeq === null ? {} : { replyToSeq }),
       });
+      const sentSeq = typeof result.seq === "number" && Number.isFinite(result.seq) ? result.seq : 0;
+      const afterSeq = Math.max(loadedMaxSeqRef.current, sentSeq);
+      const targets = collectWakeTargets(result);
+      if (targets.length > 0) {
+        const startedAt = Date.now();
+        const next: Record<string, ThinkingEntry> = { ...thinkingRef.current };
+        for (const memberId of targets) next[memberId] = { startedAt, afterSeq };
+        thinkingRef.current = next;
+        setThinking(next);
+      } else if (/@[^\s@]/u.test(content)) {
+        showHint(
+          result.relayPaused
+            ? "自动接力已暂停，成员可能不会回复。"
+            : "已发送，暂未唤醒成员（可能未匹配到群成员）。",
+        );
+      }
       setDraft("");
+      setCursorPos(0);
       setReplyToSeq(null);
       setMentionOpen(false);
+      nearBottomRef.current = true;
       await loadRoom(activeRoom.roomId);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "消息发送失败");
     } finally {
       setSending(false);
     }
-  }, [activeRoom, draft, loadRoom, replyToSeq, sending]);
+  }, [activeRoom, draft, loadRoom, replyToSeq, sending, showHint]);
 
   const stopRelay = async () => {
     if (!activeRoom) return;
     setError(null);
     try {
       const room = await stopV3RoomRelay(activeRoom.roomId);
-      setActiveRoom(room);
-      setRooms((current) => current.map((item) => (item.roomId === room.roomId ? room : item)));
+      setActiveRoom((prev) => (prev && prev.roomId === room.roomId ? mergeRoomUpdate(prev, room) : prev));
+      setRooms((current) => current.map((item) => (item.roomId === room.roomId ? mergeRoomUpdate(item, room) : item)));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "停止接力失败");
     }
@@ -209,12 +669,12 @@ export function GroupRoomView(props: {
         expectedVersion: activeRoom.memoryVersion,
         memoryMd: memoryDraft,
       });
-      setActiveRoom(room);
-      setRooms((current) => current.map((item) => (item.roomId === room.roomId ? room : item)));
+      setActiveRoom((prev) => (prev && prev.roomId === room.roomId ? mergeRoomUpdate(prev, room) : prev));
+      setRooms((current) => current.map((item) => (item.roomId === room.roomId ? mergeRoomUpdate(item, room) : item)));
     } catch (cause) {
       const conflict = cause instanceof Error &&
         ((cause as Error & { status?: number }).status === 409 || cause.message.includes("409"));
-      setMemoryError(conflict ? "记忆版本已变化，请先刷新并合并后再保存。" : (cause instanceof Error ? cause.message : "共享记忆保存失败"));
+      setMemoryError(conflict ? "笔记版本已变化，请先刷新并合并后再保存。" : (cause instanceof Error ? cause.message : "群聊笔记保存失败"));
     } finally {
       setMemorySaving(false);
     }
@@ -238,34 +698,205 @@ export function GroupRoomView(props: {
     }
   };
 
-  const chooseMention = (member: V3GroupMember) => {
-    const next = insertMentionAtCursor(draft, cursorPos, member.handle);
+  const startRenameRoom = () => {
+    if (!activeRoom) return;
+    setRenameDraft(roomTitle(activeRoom));
+    setRenaming(true);
+    setConfirmDeleteRoom(false);
+  };
+
+  const commitRenameRoom = async () => {
+    if (!activeRoom || roomActionBusy) return;
+    const title = renameDraft.trim();
+    if (!title || title === roomTitle(activeRoom)) {
+      setRenaming(false);
+      return;
+    }
+    setRoomActionBusy(true);
+    setError(null);
+    const roomId = activeRoom.roomId;
+    try {
+      const room = await updateV3Room(roomId, { title });
+      setActiveRoom((prev) => (prev && prev.roomId === roomId ? mergeRoomUpdate(prev, room) : prev));
+      setRooms((current) => current.map((item) => (item.roomId === roomId ? mergeRoomUpdate(item, room) : item)));
+      setRenaming(false);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "重命名失败");
+    } finally {
+      setRoomActionBusy(false);
+    }
+  };
+
+  const deleteRoom = async () => {
+    if (!activeRoom || roomActionBusy) return;
+    const roomId = activeRoom.roomId;
+    setRoomActionBusy(true);
+    setError(null);
+    try {
+      await deleteV3Room(roomId);
+      setConfirmDeleteRoom(false);
+      const remaining = rooms.filter((item) => item.roomId !== roomId);
+      setRooms(remaining);
+      if (currentRoomIdRef.current === roomId) {
+        currentRoomIdRef.current = null;
+        loadedMaxSeqRef.current = 0;
+        initialRoomIdRef.current = undefined;
+        setActiveRoom(null);
+        setMessages([]);
+        clearThinking();
+        setTaskStateByMessage({});
+      }
+      const nextRoom = remaining[0];
+      if (nextRoom) await loadRoom(nextRoom.roomId);
+      else setLoading(false);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "归档群聊失败");
+    } finally {
+      setRoomActionBusy(false);
+    }
+  };
+
+  const applyMention = useCallback(
+    (handle: string) => {
+      const safeCursor = Math.max(0, Math.min(cursorPos, draft.length));
+      const next = insertMentionAtCursor(draft, safeCursor, handle);
+      const normalizedHandle = handle.replace(/^@/, "");
+      const before = draft.slice(0, safeCursor);
+      const mentionStart = before.lastIndexOf("@");
+      const nextCursor =
+        next === draft || mentionStart < 0
+          ? next.length
+          : mentionStart + 1 + normalizedHandle.length + 1;
+      setDraft(next);
+      setCursorPos(nextCursor);
+      setMentionOpen(false);
+      requestAnimationFrame(() => {
+        const input = inputRef.current;
+        if (!input) return;
+        input.focus();
+        input.setSelectionRange(nextCursor, nextCursor);
+      });
+    },
+    [cursorPos, draft],
+  );
+
+  const insertAllMention = useCallback(() => {
+    const base = draft;
+    const needsSpace = base.length > 0 && !/\s$/u.test(base);
+    const next = `${base}${needsSpace ? " " : ""}@all `;
     setDraft(next);
+    setCursorPos(next.length);
     setMentionOpen(false);
     requestAnimationFrame(() => {
       const input = inputRef.current;
       if (!input) return;
       input.focus();
-      const nextCursor = next.length - draft.slice(cursorPos).length;
-      input.setSelectionRange(nextCursor, nextCursor);
-      setCursorPos(nextCursor);
+      input.setSelectionRange(next.length, next.length);
     });
-  };
+  }, [draft]);
 
   const chooseCurrentMention = () => {
     if (allMentionVisible && mentionIndex === 0) {
-      const next = insertMentionAtCursor(draft, cursorPos, "all");
-      setDraft(next);
-      setMentionOpen(false);
+      applyMention("all");
       return;
     }
     const member = mentionCandidates[mentionIndex - (allMentionVisible ? 1 : 0)];
-    if (member) chooseMention(member);
+    if (member) applyMention(member.handle);
+    else setMentionOpen(false);
+  };
+
+  const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    // 中文 IME 组合输入期间（Enter 用于上屏候选词）绝不触发发送 / 选择提及。
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (mentionOpen) {
+      if (event.key === "Escape") {
+        // 仅收起补全菜单，绝不穿透关闭整个群聊弹窗。
+        event.preventDefault();
+        event.stopPropagation();
+        event.nativeEvent.stopImmediatePropagation();
+        setMentionOpen(false);
+        return;
+      }
+      if (mentionOptionCount > 0 && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+        event.preventDefault();
+        setMentionIndex((current) =>
+          event.key === "ArrowDown"
+            ? (current + 1) % mentionOptionCount
+            : (current - 1 + mentionOptionCount) % mentionOptionCount,
+        );
+        return;
+      }
+      if (mentionOptionCount > 0 && event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        chooseCurrentMention();
+        return;
+      }
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void sendMessage();
+    }
+  };
+
+  const handleMessageScroll = () => {
+    const el = messageListRef.current;
+    if (!el) return;
+    nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+  };
+
+  const jumpToMessage = (seq: number) => {
+    const el = messageElsRef.current.get(seq);
+    if (!el) {
+      showHint(`未在当前消息列表中找到 #${seq}`);
+      return;
+    }
+    if (typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    setHighlightSeq(seq);
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightSeq(null);
+      highlightTimerRef.current = null;
+    }, HIGHLIGHT_DURATION_MS);
+  };
+
+  const convertMessageToTask = async (message: V3GroupMessage) => {
+    const key = messageTaskKey(message);
+    const current = taskStateByMessage[key];
+    if (current === "busy" || current === "done") return;
+    setTaskStateByMessage((prev) => ({ ...prev, [key]: "busy" }));
+    const firstLine = message.content
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? "群聊任务";
+    const title = firstLine.length > 60 ? `${firstLine.slice(0, 60)}…` : firstLine;
+    const senderMember = message.senderMemberId
+      ? members.find((member) => member.memberId === message.senderMemberId)
+      : undefined;
+    const assigneeBotId = message.senderType === "agent" ? senderMember?.botId : undefined;
+    try {
+      await createV3Task({
+        title,
+        description: message.content,
+        ...(assigneeBotId ? { assigneeBotId } : {}),
+      });
+      setTaskStateByMessage((prev) => ({ ...prev, [key]: "done" }));
+      showHint("已转为看板任务，可在协作任务看板中查看。");
+    } catch (cause) {
+      setTaskStateByMessage((prev) => ({ ...prev, [key]: "error" }));
+      showHint(cause instanceof Error && cause.message ? `建单失败：${cause.message}` : "建单失败，请稍后重试。");
+    }
   };
 
   if (!activeRoom && !loading) {
     return (
-      <section className={cn("flex min-h-96 flex-col items-center justify-center gap-3 rounded-2xl border border-border/70 bg-background p-8", className)}>
+      <section className={cn("relative flex min-h-96 flex-col items-center justify-center gap-3 rounded-2xl border border-border/70 bg-background p-8", className)}>
+        {onClose ? (
+          <button type="button" onClick={onClose} aria-label="关闭" className="absolute top-3 right-3 rounded-md p-2 hover:bg-accent">
+            <XIcon className="size-4" />
+          </button>
+        ) : null}
         <UsersIcon className="size-8 text-muted-foreground" />
         <p className="text-muted-foreground text-sm">还没有群聊房间</p>
         <button type="button" onClick={() => setNewRoomOpen(true)} className="inline-flex items-center gap-2 rounded-lg bg-primary px-3 py-2 text-primary-foreground text-sm"><PlusIcon className="size-4" />新建房间</button>
@@ -276,6 +907,7 @@ export function GroupRoomView(props: {
 
   return (
     <section className={cn("flex min-h-[620px] min-w-0 overflow-hidden rounded-2xl border border-border/70 bg-background shadow-sm", className)}>
+      <style>{"@keyframes w9-typing-bounce{0%,80%,100%{transform:translateY(0);opacity:.45}40%{transform:translateY(-3px);opacity:1}}.w9-typing-dots>span{animation:w9-typing-bounce 1.2s infinite ease-in-out}.w9-typing-dots>span:nth-child(2){animation-delay:.15s}.w9-typing-dots>span:nth-child(3){animation-delay:.3s}@media (prefers-reduced-motion: reduce){.w9-typing-dots>span{animation:none}}"}</style>
       <aside className="hidden w-56 shrink-0 border-border/70 border-r bg-muted/20 p-3 md:block">
         <div className="mb-3 flex items-center justify-between px-1"><span className="font-semibold text-sm">群聊房间</span><button type="button" aria-label="新建房间" title="新建房间" onClick={() => setNewRoomOpen((open) => !open)} className="rounded-md p-1.5 hover:bg-accent"><PlusIcon className="size-4" /></button></div>
         {newRoomOpen ? <NewRoomForm title={newRoomTitle} policy={newRoomPolicy} hops={newRoomHops} busy={roomCreating} onTitle={setNewRoomTitle} onPolicy={setNewRoomPolicy} onHops={setNewRoomHops} onCancel={() => setNewRoomOpen(false)} onSubmit={() => void createRoom()} compact /> : null}
@@ -283,24 +915,259 @@ export function GroupRoomView(props: {
       </aside>
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="shrink-0 border-border/70 border-b px-4 py-3">
-          <div className="flex items-center gap-2"><div className="min-w-0 flex-1"><h2 className="truncate font-semibold" dir="auto">{activeRoom ? roomTitle(activeRoom) : "群聊房间"}</h2><p className="text-muted-foreground text-xs">{activeRoom?.unmentionedPolicy ?? "none"} · 最多 {activeRoom?.maxAgentHops ?? 0} 跳</p></div><button type="button" onClick={() => void loadRooms()} title="刷新" aria-label="刷新" className="rounded-md p-2 hover:bg-accent"><RefreshCwIcon className="size-4" /></button><button type="button" onClick={() => setMemoryOpen((open) => !open)} className={cn("inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs", memoryOpen && "bg-accent")}><BookOpenIcon className="size-3.5" />共享记忆</button><button type="button" onClick={() => void stopRelay()} className="inline-flex items-center gap-1.5 rounded-md border border-destructive/40 px-2.5 py-1.5 text-destructive text-xs hover:bg-destructive/10"><SquareIcon className="size-3" />停止接力</button>{onClose ? <button type="button" onClick={onClose} aria-label="关闭" className="rounded-md p-2 hover:bg-accent"><XIcon className="size-4" /></button> : null}</div>
+          <div className="flex items-center gap-2">
+            <div className="min-w-0 flex-1">
+              {renaming && activeRoom ? (
+                <input
+                  autoFocus
+                  value={renameDraft}
+                  onChange={(event) => setRenameDraft(event.target.value)}
+                  onBlur={() => void commitRenameRoom()}
+                  onKeyDown={(event) => {
+                    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      void commitRenameRoom();
+                    } else if (event.key === "Escape") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      event.nativeEvent.stopImmediatePropagation();
+                      setRenaming(false);
+                    }
+                  }}
+                  aria-label="群聊名称"
+                  className="w-full rounded-md border border-border/70 bg-background px-2 py-1 font-semibold text-sm outline-none focus:ring-2 focus:ring-ring"
+                />
+              ) : (
+                <h2 className="truncate font-semibold" dir="auto">{activeRoom ? roomTitle(activeRoom) : "群聊房间"}</h2>
+              )}
+              <p className="truncate text-muted-foreground text-xs" title={activeRoom ? `最多 ${activeRoom.maxAgentHops ?? 0} 跳接力` : undefined}>{replyPolicyLabel(activeRoom?.unmentionedPolicy)} · 最多 {activeRoom?.maxAgentHops ?? 0} 跳</p>
+            </div>
+            {activeRoom && !renaming ? <button type="button" onClick={startRenameRoom} title="重命名房间" aria-label="重命名房间" className="rounded-md p-2 text-muted-foreground hover:bg-accent hover:text-foreground"><PencilIcon className="size-4" /></button> : null}
+            {activeRoom ? (
+              confirmDeleteRoom ? (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-destructive/40 px-1.5 py-1 text-xs">
+                  <span className="text-destructive">归档此群聊？</span>
+                  <button type="button" disabled={roomActionBusy} onClick={() => void deleteRoom()} className="rounded bg-destructive px-1.5 py-0.5 text-destructive-foreground disabled:opacity-50">{roomActionBusy ? "处理中…" : "确认"}</button>
+                  <button type="button" onClick={() => setConfirmDeleteRoom(false)} className="rounded px-1.5 py-0.5 hover:bg-accent">取消</button>
+                </span>
+              ) : (
+                <button type="button" onClick={() => { setConfirmDeleteRoom(true); setRenaming(false); }} title="归档群聊" aria-label="归档群聊" className="rounded-md p-2 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"><Trash2Icon className="size-4" /></button>
+              )
+            ) : null}
+            <button type="button" onClick={() => void loadRooms()} title="刷新" aria-label="刷新" className="rounded-md p-2 hover:bg-accent"><RefreshCwIcon className="size-4" /></button>
+            <button type="button" onClick={() => setMemoryOpen((open) => !open)} className={cn("inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs", memoryOpen && "bg-accent")}><BookOpenIcon className="size-3.5" />群聊笔记</button>
+            <button type="button" onClick={() => void stopRelay()} className="inline-flex items-center gap-1.5 rounded-md border border-destructive/40 px-2.5 py-1.5 text-destructive text-xs hover:bg-destructive/10"><SquareIcon className="size-3" />停止接力</button>
+            {onClose ? <button type="button" onClick={onClose} aria-label="关闭" className="rounded-md p-2 hover:bg-accent"><XIcon className="size-4" /></button> : null}
+          </div>
           <div className="mt-2 flex gap-2 md:hidden"><select aria-label="切换群聊房间" value={activeRoom?.roomId ?? ""} onChange={(event) => void loadRoom(event.target.value)} className="min-w-0 flex-1 rounded-md border border-border/70 bg-background px-2 py-1.5 text-xs">{rooms.map((room) => <option key={room.roomId} value={room.roomId}>{roomTitle(room)}</option>)}</select><button type="button" onClick={() => setNewRoomOpen((open) => !open)} aria-label="新建房间" className="rounded-md border border-border/70 px-2.5 hover:bg-accent"><PlusIcon className="size-4" /></button></div>
           {newRoomOpen ? <div className="mt-2 md:hidden"><NewRoomForm title={newRoomTitle} policy={newRoomPolicy} hops={newRoomHops} busy={roomCreating} onTitle={setNewRoomTitle} onPolicy={setNewRoomPolicy} onHops={setNewRoomHops} onCancel={() => setNewRoomOpen(false)} onSubmit={() => void createRoom()} compact /></div> : null}
-          <div className="mt-3 flex gap-2 overflow-x-auto pb-0.5">{members.map((member) => <button key={member.memberId} type="button" onClick={() => onJumpToMemberThread?.(member)} className="flex shrink-0 items-center gap-1.5 rounded-full border border-border/70 bg-muted/30 px-2.5 py-1 text-left text-xs hover:bg-accent"><span className="size-2 rounded-full bg-emerald-500" /><span className="font-medium">{member.displayName}</span><span className="text-muted-foreground">@{member.handle}</span><span className="text-muted-foreground">{member.roleSnapshot}</span><span className="rounded-full bg-background px-1.5 py-0.5 text-[10px]">seq {member.lastDeliveredSeq}</span></button>)}</div>
+          <div className="mt-3 flex flex-wrap gap-2 pb-0.5">
+            {members.map((member) => (
+              <span key={member.memberId} title={`最近送达 #${member.lastDeliveredSeq}`} className="group inline-flex shrink-0 items-center rounded-full border border-border/70 bg-muted/30 pr-1 text-left text-xs hover:bg-accent">
+                <button type="button" onClick={() => onJumpToMemberThread?.(member)} className="flex items-center gap-1.5 rounded-full py-1 pr-1 pl-2.5 text-left">
+                  <span className="size-2 rounded-full bg-emerald-500" />
+                  <span className="font-medium">{member.displayName}</span>
+                  <span className="text-muted-foreground">@{member.handle}</span>
+                  {member.roleSnapshot ? <span className="text-muted-foreground">{member.roleSnapshot}</span> : null}
+                </button>
+                <button type="button" aria-label={`移除 ${member.displayName}`} title={`移除 ${member.displayName}`} disabled={removingMemberId === member.memberId} onClick={(event) => { event.stopPropagation(); void removeMember(member); }} className="ml-0.5 inline-flex size-4 items-center justify-center rounded-full text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 group-hover:opacity-100 disabled:opacity-40">
+                  <XIcon className="size-3" />
+                </button>
+              </span>
+            ))}
+            {activeRoom ? <button type="button" onClick={() => setAddBotOpen((v) => !v)} className="shrink-0 rounded-full border border-dashed px-2.5 py-1 text-xs">+ 添加 Bot</button> : null}
+          </div>
+          {addBotOpen && activeRoom ? (
+            <div className="mt-2 rounded-lg border border-border/70 p-2">
+              {uniqueAvailableBots.length === 0 ? (
+                <p className="text-muted-foreground text-xs">暂无可添加的 Bot</p>
+              ) : addableBots.length === 0 ? (
+                <p className="text-muted-foreground text-xs">所有 Bot 均已在群内，无需重复添加</p>
+              ) : (
+                <div className="flex flex-wrap gap-1">
+                  {addableBots.map((bot) => {
+                    const missingThread = !bot.threadId?.trim();
+                    const adding = addingBotId === bot.botId;
+                    return (
+                      <button
+                        key={bot.botId}
+                        type="button"
+                        disabled={missingThread || addingBotId !== null}
+                        title={missingThread ? "该 Bot 缺少主线程信息，暂时无法加入" : undefined}
+                        onClick={() => void addBotToRoom(bot)}
+                        className="rounded-md border border-border/70 px-2 py-1 text-xs hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {adding ? "添加中…" : `${bot.displayName} @${bot.handle}`}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {addBotError ? (
+                <p role="alert" className="mt-2 text-destructive text-xs">
+                  {addBotError}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
           {activeRoom?.relayPaused ? <div className="mt-3 rounded-lg border border-amber-300/60 bg-amber-50 px-3 py-2 text-amber-900 text-xs dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-100">已达最大自动接力跳数，为防刷屏已暂停。发送一条人类消息即可自动重置并继续。</div> : null}
-          {activeRoom ? <div className="mt-3"><ApprovalBannerTray sessionKey={`room:${activeRoom.roomId}`} /></div> : null}
+          {activeRoom ? (
+            <div className="mt-3">
+              <ApprovalBannerTray
+                sessionKey={`room:${activeRoom.roomId}`}
+                botNameMap={memberNameByBotId}
+                onDecided={() => {
+                  if (currentRoomIdRef.current) void loadRoom(currentRoomIdRef.current);
+                }}
+              />
+            </div>
+          ) : null}
         </header>
         {error ? <div role="alert" className="mx-4 mt-3 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-destructive text-xs">{error}</div> : null}
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
-          {loading ? <p className="py-10 text-center text-muted-foreground text-sm">正在加载…</p> : messages.map((rawMessage) => { const message = rawMessage as MessageWithCompatFields; const isHuman = message.senderType === "human"; const isSystem = message.senderType === "system"; const mentioned = message.mentionedMemberIds ?? []; return <article key={`${message.seq}-${message.messageId}`} className={cn("rounded-xl border px-3 py-2.5", isHuman ? "ml-auto max-w-[82%] border-primary/20 bg-primary/5" : isSystem ? "mx-auto max-w-[90%] border-dashed bg-muted/30" : "mr-auto max-w-[88%] border-border/70 bg-card")}><div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground"><span className="font-medium text-foreground">{isHuman ? "你" : message.senderName || (isSystem ? "系统" : "Agent")}</span>{message.hopCount > 0 ? <span className="rounded-full bg-muted px-1.5 py-0.5">hop #{message.hopCount}</span> : null}{message.isNotifyOnly ? <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">仅通知</span> : null}<span className="ml-auto">{messageTime(message)}</span></div><p className="whitespace-pre-wrap break-words text-sm" dir="auto">{message.content}</p><div className="mt-2 flex flex-wrap items-center gap-1">{mentioned.map((memberId) => { const member = members.find((item) => item.memberId === memberId); return <span key={memberId} className="rounded-full bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">@{member?.handle ?? memberId}</span>; })}{message.replyToSeq !== null && message.replyToSeq !== undefined ? <button type="button" onClick={() => setReplyToSeq(message.replyToSeq ?? null)} className="inline-flex items-center gap-1 text-muted-foreground text-xs hover:text-foreground"><MessageCircleIcon className="size-3" />回复 #{message.replyToSeq}</button> : null}{!isSystem ? <button type="button" onClick={() => setReplyToSeq(message.seq)} className="ml-auto text-muted-foreground text-xs hover:text-foreground">引用回复</button> : null}</div></article>; })}
+        <div ref={messageListRef} onScroll={handleMessageScroll} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4" data-group-message-list="true">
+          {loading && messages.length === 0 ? (
+            <p className="py-10 text-center text-muted-foreground text-sm">正在加载…</p>
+          ) : (
+            <>
+              {messages.length === 0 && thinkingIds.length === 0 ? (
+                <p className="py-10 text-center text-muted-foreground text-sm">还没有消息，发一句试试。</p>
+              ) : null}
+              {messages.map((rawMessage) => {
+                const message = rawMessage as MessageWithCompatFields;
+                const isHuman = message.senderType === "human";
+                const isSystem = message.senderType === "system";
+                const mentioned = message.mentionedMemberIds ?? [];
+                const taskKey = messageTaskKey(message);
+                const taskState = taskStateByMessage[taskKey];
+                const isHighlighted = highlightSeq === message.seq;
+                return (
+                  <article
+                    key={`${message.seq}-${message.messageId}`}
+                    ref={(el) => {
+                      if (el) messageElsRef.current.set(message.seq, el);
+                      else messageElsRef.current.delete(message.seq);
+                    }}
+                    data-group-message-seq={message.seq}
+                    className={cn(
+                      "rounded-xl border px-3 py-2.5 transition-shadow",
+                      isHuman ? "ml-auto max-w-[82%] border-primary/20 bg-primary/5" : isSystem ? "mx-auto max-w-[90%] border-dashed bg-muted/30" : "mr-auto max-w-[88%] border-border/70 bg-card",
+                      isHighlighted && "ring-2 ring-primary/60",
+                    )}
+                  >
+                    <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <span className="font-medium text-foreground">{isHuman ? "你" : message.senderName || (isSystem ? "系统" : "Agent")}</span>
+                      {message.hopCount > 0 ? <span title={`自动接力第 ${message.hopCount} 跳`} className="rounded-full bg-muted px-1.5 py-0.5">自动接力</span> : null}
+                      {message.isNotifyOnly ? <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">仅通知</span> : null}
+                      <span className="ml-auto" title={`#${message.seq}`}>{messageTime(message)}</span>
+                    </div>
+                    {isSystem ? (
+                      <p className="whitespace-pre-wrap break-words text-sm" dir="auto">{message.content}</p>
+                    ) : (
+                      <ChatMarkdown text={message.content} cwd={undefined} />
+                    )}
+                    <div className="mt-2 flex flex-wrap items-center gap-1">
+                      {mentioned.map((memberId) => {
+                        const member = members.find((item) => item.memberId === memberId);
+                        return <span key={memberId} className="rounded-full bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">@{member?.handle ?? memberId}</span>;
+                      })}
+                      {message.replyToSeq !== null && message.replyToSeq !== undefined ? (
+                        <button type="button" onClick={() => jumpToMessage(message.replyToSeq ?? 0)} title={`跳到 #${message.replyToSeq}`} className="inline-flex items-center gap-1 text-muted-foreground text-xs hover:text-foreground">
+                          <MessageCircleIcon className="size-3" />回复 #{message.replyToSeq}
+                        </button>
+                      ) : null}
+                      {!isSystem ? (
+                        <span className="ml-auto inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={taskState === "busy" || taskState === "done"}
+                            onClick={() => void convertMessageToTask(message)}
+                            title="把这条消息转成看板任务"
+                            className={cn(
+                              "inline-flex items-center gap-1 text-xs disabled:cursor-default",
+                              taskState === "done" ? "text-emerald-600 dark:text-emerald-400" : taskState === "error" ? "text-destructive" : "text-muted-foreground hover:text-foreground disabled:opacity-60",
+                            )}
+                          >
+                            {taskState === "busy" ? <LoaderCircleIcon className="size-3 animate-spin" /> : taskState === "done" ? <CheckIcon className="size-3" /> : <ListPlusIcon className="size-3" />}
+                            {taskState === "busy" ? "建单中…" : taskState === "done" ? "已建单" : taskState === "error" ? "重试建单" : "转为看板任务"}
+                          </button>
+                          <button type="button" onClick={() => { setReplyToSeq(message.seq); inputRef.current?.focus(); }} className="text-muted-foreground text-xs hover:text-foreground">引用回复</button>
+                        </span>
+                      ) : null}
+                    </div>
+                  </article>
+                );
+              })}
+              {thinkingIds.length > 0 ? (
+                <div className="flex flex-col gap-1.5" aria-live="polite" data-group-thinking="true">
+                  {thinkingIds.map((memberId) => (
+                    <div key={memberId} className="mr-auto inline-flex max-w-[88%] items-center gap-2 rounded-xl border border-border/60 bg-muted/30 px-3 py-2 text-muted-foreground text-xs">
+                      <span>{members.find((member) => member.memberId === memberId)?.displayName ?? memberId} 正在思考…</span>
+                      <span className="w9-typing-dots inline-flex items-center gap-0.5" aria-hidden="true">
+                        <span className="size-1 rounded-full bg-current" />
+                        <span className="size-1 rounded-full bg-current" />
+                        <span className="size-1 rounded-full bg-current" />
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </>
+          )}
         </div>
-        {memoryOpen && activeRoom ? <aside className="border-border/70 border-t bg-muted/10 p-4"><div className="mb-2 flex items-center justify-between"><div><h3 className="font-medium text-sm">共享 memory.md</h3><p className="text-muted-foreground text-xs">版本 {activeRoom.memoryVersion}</p></div><button type="button" onClick={() => setMemoryOpen(false)} aria-label="关闭共享记忆" className="rounded-md p-1 hover:bg-accent"><XIcon className="size-4" /></button></div><textarea value={memoryDraft} onChange={(event) => setMemoryDraft(event.target.value)} className="min-h-28 w-full resize-y rounded-lg border border-border/70 bg-background p-2.5 font-mono text-xs outline-none focus:ring-2 focus:ring-ring" aria-label="共享 memory.md" />{memoryError ? <p role="alert" className="mt-2 text-destructive text-xs">{memoryError}</p> : null}<div className="mt-2 flex justify-end"><button type="button" disabled={memorySaving} onClick={() => void saveMemory()} className="rounded-lg bg-primary px-3 py-1.5 text-primary-foreground text-xs disabled:opacity-50">{memorySaving ? "保存中…" : "保存记忆"}</button></div></aside> : null}
-        <footer className="relative shrink-0 border-border/70 border-t p-3"><div className="relative flex items-end gap-2"><textarea ref={inputRef} value={draft} onChange={(event) => { setDraft(event.target.value); setCursorPos(event.target.selectionStart); setMentionOpen(/(?:^|\s)@[^\s@]*$/u.test(event.target.value.slice(0, event.target.selectionStart))); }} onClick={(event) => setCursorPos(event.currentTarget.selectionStart)} onKeyUp={(event) => setCursorPos(event.currentTarget.selectionStart)} onKeyDown={(event) => { if (mentionOpen && (event.key === "ArrowDown" || event.key === "ArrowUp")) { event.preventDefault(); setMentionIndex((current) => event.key === "ArrowDown" ? (current + 1) % mentionOptionCount : (current - 1 + mentionOptionCount) % mentionOptionCount); return; } if (mentionOpen && event.key === "Enter" && !event.shiftKey) { event.preventDefault(); chooseCurrentMention(); return; } if (event.key === "Enter" && (event.metaKey || !event.shiftKey)) { event.preventDefault(); void sendMessage(); } }} placeholder="发送消息，输入 @ 提及成员" rows={2} className="min-h-12 flex-1 resize-none rounded-xl border border-border/70 bg-background px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-ring" aria-label="群聊消息" />{mentionOpen && (mentionCandidates.length > 0 || !mentionQuery) ? <div className="absolute bottom-full left-0 z-10 mb-2 max-h-48 w-72 overflow-y-auto rounded-xl border border-border/70 bg-popover p-1 shadow-lg">{allMentionVisible ? <button type="button" aria-selected={mentionIndex === 0} onMouseDown={(event) => event.preventDefault()} onClick={() => { const next = insertMentionAtCursor(draft, cursorPos, "all"); setDraft(next); setMentionOpen(false); }} className={cn("flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm hover:bg-accent", mentionIndex === 0 && "bg-accent")}><span className="size-2 rounded-full bg-primary" /><span>所有活跃成员</span><span className="text-muted-foreground">@all</span></button> : null}{mentionCandidates.map((member, index) => { const optionIndex = index + (allMentionVisible ? 1 : 0); return <button key={member.memberId} type="button" aria-selected={mentionIndex === optionIndex} onMouseDown={(event) => event.preventDefault()} onClick={() => chooseMention(member)} className={cn("flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm hover:bg-accent", mentionIndex === optionIndex && "bg-accent")}><span className="size-2 rounded-full bg-emerald-500" /><span>{member.displayName}</span><span className="text-muted-foreground">@{member.handle}</span></button>; })}</div> : null}<button type="button" disabled={sending || !draft.trim()} onClick={() => void sendMessage()} aria-label="发送" className="rounded-xl bg-primary p-3 text-primary-foreground disabled:opacity-40"><SendIcon className="size-4" /></button></div>{replyToSeq !== null ? <button type="button" onClick={() => setReplyToSeq(null)} className="mt-1 text-muted-foreground text-xs">回复 #{replyToSeq} · 清除</button> : null}</footer>
+        {memoryOpen && activeRoom ? <aside className="border-border/70 border-t bg-muted/10 p-4"><div className="mb-2 flex items-center justify-between"><div><h3 className="font-medium text-sm">群聊笔记</h3><p className="text-muted-foreground text-xs">群内成员共享的协作笔记</p></div><button type="button" onClick={() => setMemoryOpen(false)} aria-label="关闭群聊笔记" className="rounded-md p-1 hover:bg-accent"><XIcon className="size-4" /></button></div><textarea value={memoryDraft} onChange={(event) => setMemoryDraft(event.target.value)} className="min-h-28 w-full resize-y rounded-lg border border-border/70 bg-background p-2.5 font-mono text-xs outline-none focus:ring-2 focus:ring-ring" aria-label="群聊笔记" />{memoryError ? <p role="alert" className="mt-2 text-destructive text-xs">{memoryError}</p> : null}<div className="mt-2 flex justify-end"><button type="button" disabled={memorySaving} onClick={() => void saveMemory()} className="rounded-lg bg-primary px-3 py-1.5 text-primary-foreground text-xs disabled:opacity-50">{memorySaving ? "保存中…" : "保存笔记"}</button></div></aside> : null}
+        <footer className="relative shrink-0 border-border/70 border-t p-3">
+          <div className="relative flex items-end gap-2">
+            <textarea
+              ref={inputRef}
+              value={draft}
+              onChange={(event) => {
+                const value = event.target.value;
+                const pos = event.target.selectionStart;
+                setDraft(value);
+                setCursorPos(pos);
+                setMentionOpen(/(?:^|\s)@[^\s@]*$/u.test(value.slice(0, pos)));
+              }}
+              onClick={(event) => setCursorPos(event.currentTarget.selectionStart)}
+              onKeyUp={(event) => setCursorPos(event.currentTarget.selectionStart)}
+              onKeyDown={handleInputKeyDown}
+              placeholder="发送消息，输入 @ 提及成员"
+              rows={2}
+              className="min-h-12 flex-1 resize-none rounded-xl border border-border/70 bg-background px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-ring"
+              aria-label="群聊消息"
+            />
+            <button type="button" onClick={insertAllMention} title="提及所有成员" className="shrink-0 rounded-full border border-border/70 px-2 py-1 text-muted-foreground text-xs hover:bg-accent hover:text-foreground">@全体</button>
+            {mentionOpen && mentionOptionCount > 0 ? (
+              <div role="listbox" aria-label="提及成员" className="absolute bottom-full left-0 z-10 mb-2 max-h-48 w-72 overflow-y-auto rounded-xl border border-border/70 bg-popover p-1 shadow-lg">
+                {allMentionVisible ? (
+                  <button type="button" role="option" aria-selected={mentionIndex === 0} onMouseDown={(event) => event.preventDefault()} onClick={() => applyMention("all")} className={cn("flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm hover:bg-accent", mentionIndex === 0 && "bg-accent")}>
+                    <span className="size-2 rounded-full bg-primary" />
+                    <span>所有活跃成员</span>
+                    <span className="text-muted-foreground">@all / @全体</span>
+                  </button>
+                ) : null}
+                {mentionCandidates.map((member, index) => {
+                  const optionIndex = index + (allMentionVisible ? 1 : 0);
+                  return (
+                    <button key={member.memberId} type="button" role="option" aria-selected={mentionIndex === optionIndex} onMouseDown={(event) => event.preventDefault()} onClick={() => applyMention(member.handle)} className={cn("flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm hover:bg-accent", mentionIndex === optionIndex && "bg-accent")}>
+                      <span className="size-2 rounded-full bg-emerald-500" />
+                      <span>{member.displayName}</span>
+                      <span className="text-muted-foreground">@{member.handle}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+            <button type="button" disabled={sending || !draft.trim()} onClick={() => void sendMessage()} aria-label="发送" className="rounded-xl bg-primary p-3 text-primary-foreground disabled:opacity-40"><SendIcon className="size-4" /></button>
+          </div>
+          {replyToSeq !== null ? <button type="button" onClick={() => setReplyToSeq(null)} className="mt-1 text-muted-foreground text-xs">回复 #{replyToSeq} · 清除</button> : null}
+          {hint ? <p role="status" className="mt-1 text-muted-foreground text-xs">{hint}</p> : null}
+        </footer>
       </div>
     </section>
   );
 }
 
 function NewRoomForm(props: { title: string; policy: "none" | "last_speaker" | "leader"; hops: number; busy: boolean; compact?: boolean; onTitle: (value: string) => void; onPolicy: (value: "none" | "last_speaker" | "leader") => void; onHops: (value: number) => void; onCancel: () => void; onSubmit: () => void }) {
-  return <div className={cn("mb-3 grid gap-2 rounded-xl border border-border/70 bg-background p-3", props.compact && "p-2")}><input autoFocus value={props.title} onChange={(event) => props.onTitle(event.target.value)} placeholder="房间标题" className="rounded-md border border-border/70 bg-background px-2 py-1.5 text-xs outline-none focus:ring-2 focus:ring-ring" /><select value={props.policy} onChange={(event) => props.onPolicy(event.target.value as "none" | "last_speaker" | "leader")} className="rounded-md border border-border/70 bg-background px-2 py-1.5 text-xs"><option value="none">未提及：不自动接力</option><option value="last_speaker">未提及：上一位发言者</option><option value="leader">未提及：房间 Leader</option></select><label className="flex items-center justify-between gap-2 text-xs"><span>最大接力跳数</span><input type="number" min={1} max={20} value={props.hops} onChange={(event) => props.onHops(Math.max(1, Math.min(20, Number(event.target.value) || 1)))} className="w-16 rounded-md border border-border/70 bg-background px-2 py-1.5 text-xs" /></label><div className="flex justify-end gap-2"><button type="button" onClick={props.onCancel} className="rounded-md px-2 py-1.5 text-muted-foreground text-xs hover:bg-accent">取消</button><button type="button" disabled={props.busy || !props.title.trim()} onClick={props.onSubmit} className="rounded-md bg-primary px-2 py-1.5 text-primary-foreground text-xs disabled:opacity-50">{props.busy ? "创建中…" : "创建"}</button></div></div>;
+  return <div className={cn("mb-3 grid gap-2 rounded-xl border border-border/70 bg-background p-3", props.compact && "p-2")}><input autoFocus value={props.title} onChange={(event) => props.onTitle(event.target.value)} placeholder="房间标题" className="rounded-md border border-border/70 bg-background px-2 py-1.5 text-xs outline-none focus:ring-2 focus:ring-ring" /><select value={props.policy} onChange={(event) => props.onPolicy(event.target.value as "none" | "last_speaker" | "leader")} className="rounded-md border border-border/70 bg-background px-2 py-1.5 text-xs"><option value="none">未提及：仅被 @ 时回复</option><option value="last_speaker">未提及：自动接力上一位</option><option value="leader">未提及：组长统筹</option></select><label className="flex items-center justify-between gap-2 text-xs"><span>最多自动接力跳数</span><input type="number" min={1} max={20} value={props.hops} onChange={(event) => props.onHops(Math.max(1, Math.min(20, Number(event.target.value) || 1)))} className="w-16 rounded-md border border-border/70 bg-background px-2 py-1.5 text-xs" /></label><div className="flex justify-end gap-2"><button type="button" onClick={props.onCancel} className="rounded-md px-2 py-1.5 text-muted-foreground text-xs hover:bg-accent">取消</button><button type="button" disabled={props.busy || !props.title.trim()} onClick={props.onSubmit} className="rounded-md bg-primary px-2 py-1.5 text-primary-foreground text-xs disabled:opacity-50">{props.busy ? "创建中…" : "创建"}</button></div></div>;
 }

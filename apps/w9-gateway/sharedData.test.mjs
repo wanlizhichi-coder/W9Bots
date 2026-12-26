@@ -42,7 +42,7 @@ test("exports a strict safe identifier regex", () => {
 });
 
 test("table lifecycle: create, list, idempotent create, alter, drop", async (t) => {
-  const { store } = await makeStore(t, { maxTables: 3, maxColumnsPerTable: 4 });
+  const { store, dir } = await makeStore(t, { maxTables: 3, maxColumnsPerTable: 4 });
 
   const created = await store.createTable({
     botKey: "Tibo",
@@ -164,11 +164,18 @@ test("table lifecycle: create, list, idempotent create, alter, drop", async (t) 
   const dropped = await store.dropTable({ botKey: "Tibo", table: "ledger" });
   assert.deepEqual(dropped, { ok: true, dropped: "ledger" });
 
-  // force: true allows a non-owner to drop.
-  const forced = await store.dropTable({ botKey: "Poteto", table: "t2", force: true });
+  // By default (allowAdminForce: false), force: true does NOT let a non-owner drop another bot's table.
+  await assert.rejects(
+    store.dropTable({ botKey: "Poteto", table: "t2", force: true }),
+    /owner|permission/i,
+  );
+
+  // Only an explicit allowAdminForce: true store permits admin-forced drops.
+  const adminStore = createSharedDataStore({ dataDir: dir, allowAdminForce: true });
+  const forced = await adminStore.dropTable({ botKey: "Poteto", table: "t2", force: true });
   assert.deepEqual(forced, { ok: true, dropped: "t2" });
 
-  const remaining = await store.listTables();
+  const remaining = await adminStore.listTables();
   assert.deepEqual(remaining.tables.map((tbl) => tbl.name), ["t3"]);
 
   await assert.rejects(
@@ -947,4 +954,193 @@ test("validates constructor options", async () => {
     () => createSharedDataStore({ dataDir: "/tmp/x", maxQueryRows: -1 }),
     /maxQueryRows/i,
   );
+});
+
+test("rejects disk snapshots that exceed configured table, column, row, or row-byte limits", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "w9-shared-data-limits-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "shared-data.json");
+  const payload = { version: 1, tables: { items: { name: "items", ownerBotKey: "Tibo", columns: ["a", "b"], rows: [{ _id: "1", a: "xxxxxxxxxxxxxxxx", _updatedBy: "Tibo", _updatedAt: "now" }] } } };
+  await writeFile(file, JSON.stringify(payload), "utf8");
+  const store = createSharedDataStore({ dataDir: dir, maxColumnsPerTable: 1, maxRowBytes: 4 });
+  await assert.rejects(store.listTables(), /maxColumnsPerTable|maxRowBytes|corrupt/i);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), payload);
+});
+
+test("two shared-data instances merge concurrent writes without lost rows", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "w9-shared-data-cross-process-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const first = createSharedDataStore({ dataDir: dir });
+  const second = createSharedDataStore({ dataDir: dir });
+  await first.createTable({ botKey: "Tibo", table: "events", columns: ["id"] });
+  await Promise.all(Array.from({ length: 20 }, (_, index) => (index % 2 ? first : second).upsertRow({ botKey: "Tibo", table: "events", row: { id: String(index) }, keyColumn: "id" })));
+  const reopened = createSharedDataStore({ dataDir: dir });
+  assert.equal((await reopened.queryTable({ table: "events", limit: 100 })).total, 20);
+});
+
+// ---------------------------------------------------------------------------
+// Nonce-guarded lockfile
+// ---------------------------------------------------------------------------
+
+test("shared data lock: a fresh foreign lock blocks until timeout and is never deleted", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "w9-shared-data-lock-fresh-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const lockPath = path.join(dir, "shared-data.json.lock");
+  const foreign = JSON.stringify({ pid: 4242, nonce: "f0f0f0f0f0f0f0f0", acquiredAt: Date.now() });
+  await writeFile(lockPath, foreign, "utf8");
+
+  const store = createSharedDataStore({
+    dataDir: dir,
+    lockStaleMs: 5000,
+    lockTimeoutMs: 120,
+    lockPollMinMs: 10,
+    lockPollMaxMs: 15,
+  });
+  const started = Date.now();
+  await assert.rejects(store.listTables(), /Timed out acquiring shared data lock/);
+  assert.ok(Date.now() - started < 3000, "timeout override must keep the test fast");
+  assert.equal(await readFile(lockPath, "utf8"), foreign, "fresh foreign lock must be preserved");
+});
+
+test("shared data lock: stale lock (foreign nonce) is reclaimed and released cleanly", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "w9-shared-data-lock-stale-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const lockPath = path.join(dir, "shared-data.json.lock");
+  // New JSON lock format with an old acquiredAt.
+  await writeFile(
+    lockPath,
+    JSON.stringify({ pid: 999999, nonce: "deadbeefdeadbeef", acquiredAt: Date.now() - 5000 }),
+    "utf8",
+  );
+  const store = createSharedDataStore({
+    dataDir: dir,
+    lockStaleMs: 60,
+    lockTimeoutMs: 2000,
+    lockPollMinMs: 10,
+    lockPollMaxMs: 15,
+  });
+  const created = await store.createTable({ botKey: "Tibo", table: "events", columns: ["id"] });
+  assert.equal(created.created, true);
+  assert.equal(created.table.name, "events");
+  // The store wrote its own nonce lock, then removed only its own lock on release.
+  await assert.rejects(readFile(lockPath, "utf8"), (error) => error.code === "ENOENT");
+  // No tombstones or reclaim guards left behind.
+  assert.deepEqual((await readdir(dir)).sort(), ["shared-data.json"]);
+});
+
+test("shared data lock: legacy timestamp-only lockfiles are reclaimed once stale", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "w9-shared-data-lock-legacy-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const lockPath = path.join(dir, "shared-data.json.lock");
+  await writeFile(lockPath, JSON.stringify({ pid: 12345, timestamp: Date.now() - 60_000 }), "utf8");
+  const store = createSharedDataStore({
+    dataDir: dir,
+    lockStaleMs: 50,
+    lockTimeoutMs: 1000,
+    lockPollMinMs: 10,
+    lockPollMaxMs: 15,
+  });
+  assert.deepEqual(await store.listTables(), { tables: [] });
+  await assert.rejects(readFile(lockPath, "utf8"), (error) => error.code === "ENOENT");
+});
+
+test("shared data lock: the store writes pid/nonce/acquiredAt and never deletes a foreign lock on release", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "w9-shared-data-lock-format-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const lockPath = path.join(dir, "shared-data.json.lock");
+  const storeFile = path.join(dir, "shared-data.json");
+  // Seed a large snapshot so the store's critical section lasts long enough to observe.
+  const rows = Array.from({ length: 500 }, (_, i) => ({
+    _id: `row_${i}`,
+    id: `id-${i}`,
+    payload: "x".repeat(4000),
+    _updatedBy: "Tibo",
+    _updatedAt: "2026-12-24T00:00:00.000Z",
+  }));
+  const seed = {
+    version: 1,
+    tables: {
+      events: {
+        name: "events",
+        ownerBotKey: "Tibo",
+        description: "",
+        columns: ["id", "payload"],
+        rows,
+        createdAt: "2026-12-24T00:00:00.000Z",
+        updatedAt: "2026-12-24T00:00:00.000Z",
+      },
+    },
+  };
+  await writeFile(storeFile, JSON.stringify(seed), "utf8");
+  const staleNonce = "aaaaaaaaaaaaaaaa";
+  await writeFile(
+    lockPath,
+    JSON.stringify({ pid: 1, nonce: staleNonce, acquiredAt: Date.now() - 10_000 }),
+    "utf8",
+  );
+  const store = createSharedDataStore({
+    dataDir: dir,
+    lockStaleMs: 5000,
+    lockTimeoutMs: 4000,
+    lockPollMinMs: 2,
+    lockPollMaxMs: 6,
+  });
+  const write = store.upsertRow({ botKey: "Tibo", table: "events", row: { id: "new", payload: "y" }, keyColumn: "id" });
+  let observed = null;
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    try {
+      const parsed = JSON.parse(await readFile(lockPath, "utf8"));
+      if (parsed && parsed.nonce && parsed.nonce !== staleNonce) {
+        observed = parsed;
+        break;
+      }
+    } catch {
+      // Lock released between reads; keep polling while the write is in flight.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.ok(observed, "store should have written its own lock record");
+  assert.equal(observed.pid, process.pid);
+  assert.match(observed.nonce, /^[0-9a-f]{16}$/);
+  assert.equal(typeof observed.acquiredAt, "number");
+  assert.ok(observed.acquiredAt >= Date.now() - 10_000);
+
+  // Simulate a takeover while the store is still working: overwrite with a foreign nonce.
+  const foreign = JSON.stringify({ pid: 4242, nonce: "cccccccccccccccc", acquiredAt: Date.now() });
+  await writeFile(lockPath, foreign, "utf8").catch(() => {});
+  const result = await write;
+  assert.equal(result.ok, true);
+  // The store's release must not delete the foreign lock.
+  assert.equal(await readFile(lockPath, "utf8"), foreign);
+  await (await import("node:fs/promises")).unlink(lockPath);
+  assert.deepEqual((await readdir(dir)).sort(), ["shared-data.json"]);
+});
+
+test("shared data lock: concurrent stores over a stale lock stay mutually exclusive", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "w9-shared-data-lock-race-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const lockPath = path.join(dir, "shared-data.json.lock");
+  await writeFile(
+    lockPath,
+    JSON.stringify({ pid: 1, nonce: "bbbbbbbbbbbbbbbb", acquiredAt: Date.now() - 10_000 }),
+    "utf8",
+  );
+  const stores = Array.from({ length: 4 }, () =>
+    createSharedDataStore({ dataDir: dir, lockStaleMs: 5000, lockTimeoutMs: 4000, lockPollMinMs: 2, lockPollMaxMs: 6 }),
+  );
+  await stores[0].createTable({ botKey: "Tibo", table: "events", columns: ["id"] });
+  await Promise.all(
+    Array.from({ length: 16 }, (_, index) =>
+      stores[index % stores.length].upsertRow({
+        botKey: "Tibo",
+        table: "events",
+        row: { id: String(index) },
+        keyColumn: "id",
+      }),
+    ),
+  );
+  const reopened = createSharedDataStore({ dataDir: dir });
+  assert.equal((await reopened.queryTable({ table: "events", limit: 100 })).total, 16);
+  await assert.rejects(readFile(lockPath, "utf8"), (error) => error.code === "ENOENT");
 });

@@ -194,6 +194,262 @@ export function historyExcerpt(text, limit, msgId = "") {
   return `${head}${marker}${tail}`;
 }
 
+const HEAD_TAIL_HEAD_SHARE = 0.62; // head ~60-65%, tail ~35-40%
+const PINNED_STATE_HEADER = "【Pinned State / 固定约束】";
+const PINNED_STATE_DEFAULT_CHARS = 1200;
+const PINNED_STATE_MIN_CHARS = 120;
+const PINNED_MAX_ITEMS = 8;
+const PINNED_MAX_CONCLUSIONS = 4;
+const PINNED_MAX_PATHS = 10;
+const PINNED_MAX_IDS = 8;
+const PINNED_MESSAGE_SUMMARY_CHARS = 360;
+
+const PINNED_CONSTRAINT_RE = /(?:不要|禁止|必须|务必|始终|记住|只改|规则|不得|严禁|不允许)/u;
+const PINNED_DECISION_RE = /(?:决定|决策|确定采用|最终方案|最终决定|采用(?:了)?|结论[：:]|定稿|敲定)/u;
+const PINNED_PENDING_RE = /(?:TODO|FIXME|待办|待处理|未完成|尚未完成|未闭环|下一步|还需要|待确认|待定|待拍板)/iu;
+const PINNED_PENDING_STATUSES = new Set([
+  "attention",
+  "dispatched",
+  "running",
+  "blocked",
+  "needs_input",
+  "pending",
+  "queued",
+  "in_progress",
+  "open",
+  "todo",
+]);
+const PINNED_PATH_RE =
+  /(?:\/(?:Users|tmp|var|etc|opt|home|private|usr|Volumes)\/[A-Za-z0-9._\-/]+|[A-Za-z]:\\[A-Za-z0-9._\\-]+|(?:\.{0,2}\/)?[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-]+)*\.(?:mjs|cjs|js|jsx|ts|tsx|json|md|py|go|rs|sh|css|html|ya?ml|toml|swift|kt|java|sql))/g;
+const PINNED_ID_RE =
+  /\b(threadId|environmentId|reportId|subagentId|messageId|msgId|taskId|sessionId|botKey|env)\s*[=:：]\s*["'`]?([A-Za-z0-9][A-Za-z0-9_-]{2,})/gi;
+const PINNED_UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+
+function safeTailSlice(s, budget) {
+  if (budget <= 0) return "";
+  let tail = safeSliceUtf16(s, s.length - budget, s.length);
+  // safeSliceUtf16 may have pulled the tail start back over a complete
+  // surrogate pair, making it one unit too long; drop that whole code point.
+  while (tail.length > budget) {
+    const cp = tail.codePointAt(0);
+    if (cp === undefined) return "";
+    tail = tail.slice(cp > 0xffff ? 2 : 1);
+  }
+  return tail;
+}
+
+function buildHeadTailMarker(omittedChars, msgId) {
+  const id = collapseWhitespace(msgId).replace(/"/g, "'");
+  return id
+    ? `\n…[省略 ${omittedChars} 字符，可用 search_history 按消息 ID "${id}" 检索全文]…\n`
+    : `\n…[省略 ${omittedChars} 字符]…\n`;
+}
+
+/**
+ * Head + tail excerpt that never exceeds `maxChars` UTF-16 code units.
+ *
+ * Unlike `historyExcerpt` (whose omission marker is fixed), the marker here
+ * reports how many characters were dropped: `\n…[省略 N 字符]…\n`.
+ *
+ * - Empty input, invalid limit or text already within `maxChars` -> unchanged.
+ * - Otherwise: head (~62%) + omission marker + tail (~38%), so trailing error
+ *   stacks, final conclusions and latest state survive truncation.
+ * - Surrogate-safe: never emits a lone surrogate.
+ * - `options.msgId`: embed a `search_history` hint naming the message id.
+ * - When the marker alone cannot fit (tiny limits), degrades to head + "…" + tail.
+ */
+export function headTailExcerpt(text, maxChars, options = {}) {
+  const s = text === undefined || text === null ? "" : String(text);
+  if (!s) return "";
+  const lim = toInteger(maxChars, DEFAULT_MAX_SINGLE_MESSAGE_CHARS);
+  if (lim <= 0) return "";
+  if (s.length <= lim) return s;
+  if (lim === 1) return ELLIPSIS;
+
+  const opts = options && typeof options === "object" ? options : {};
+  const rawRatio = Number(opts.headRatio);
+  const headShare = Number.isFinite(rawRatio)
+    ? Math.min(0.95, Math.max(0.05, rawRatio))
+    : HEAD_TAIL_HEAD_SHARE;
+
+  // The omitted count is <= s.length, so this marker width is an upper bound.
+  const maxMarkerLen = buildHeadTailMarker(s.length, opts.msgId).length;
+  if (lim - maxMarkerLen >= 2) {
+    const remaining = lim - maxMarkerLen;
+    const headBudget = Math.floor(remaining * headShare);
+    const head = safeSliceUtf16(s, 0, headBudget);
+    const tail = safeTailSlice(s, remaining - head.length);
+    const omitted = Math.max(0, s.length - head.length - tail.length);
+    const out = `${head}${buildHeadTailMarker(omitted, opts.msgId)}${tail}`;
+    if (out.length <= lim) return out;
+  }
+
+  // The omission marker cannot fit: keep head + ellipsis + tail within lim.
+  const headBudget = Math.max(0, Math.min(lim - 1, Math.floor((lim - 1) * headShare)));
+  const tailBudget = Math.max(0, lim - 1 - headBudget);
+  const head = safeSliceUtf16(s, 0, headBudget);
+  const tail = safeTailSlice(s, tailBudget);
+  return `${head}${ELLIPSIS}${tail}`;
+}
+
+function pinnedMessageSummary(item, limit = PINNED_MESSAGE_SUMMARY_CHARS) {
+  // Collapse whitespace first, then head+tail truncate so the tail of long
+  // constraints/conclusions survives (a head-only clip would drop it).
+  const summary = collapseWhitespace(item?.content);
+  return summary ? headTailExcerpt(summary, limit) : "";
+}
+
+function pinnedItemText(item) {
+  if (typeof item === "string") return collapseWhitespace(item);
+  return collapseWhitespace(item?.summary);
+}
+
+function clipPinnedSection(label, text, maxChars) {
+  const full = `${label}：${text}`;
+  if (full.length <= maxChars) return full;
+  const labelCost = label.length + 1;
+  if (maxChars <= labelCost + 1) return headTailExcerpt(full, maxChars);
+  return `${label}：${headTailExcerpt(text, maxChars - labelCost)}`;
+}
+
+/**
+ * Render a Pinned State object as an independent 「Pinned State / 固定约束」
+ * block, strictly within `maxChars`. Returns "" when nothing is pinned.
+ */
+export function formatPinnedState(state, options = {}) {
+  const s = state && typeof state === "object" ? state : {};
+  const opts = options && typeof options === "object" ? options : {};
+  const maxChars = toInteger(opts.maxChars ?? s.maxChars, PINNED_STATE_DEFAULT_CHARS);
+  if (maxChars <= PINNED_STATE_HEADER.length + 1) return "";
+
+  const sections = [];
+  const push = (label, text) => {
+    const body = collapseWhitespace(text);
+    if (body) sections.push({ label, body });
+  };
+  push("约束", (Array.isArray(s.constraints) ? s.constraints : []).map(pinnedItemText).filter(Boolean).join("；"));
+  push(
+    "待处理/未闭环",
+    (Array.isArray(s.pendingActions) ? s.pendingActions : [])
+      .map((x) => {
+        const summary = pinnedItemText(x);
+        if (!summary) return "";
+        return `[${collapseWhitespace(x?.status) || "open"}] ${summary}`;
+      })
+      .filter(Boolean)
+      .join("；"),
+  );
+  push("关键决策", (Array.isArray(s.keyDecisions) ? s.keyDecisions : []).map(pinnedItemText).filter(Boolean).join("；"));
+  const refs = [
+    ...(Array.isArray(s.paths) ? s.paths : []),
+    ...(Array.isArray(s.ids) ? s.ids : []),
+  ]
+    .map((x) => (typeof x === "string" ? x : x?.value))
+    .map((x) => collapseWhitespace(x))
+    .filter(Boolean);
+  push("文件路径/ID", refs.join("、"));
+  push("最近结论", (Array.isArray(s.recentConclusions) ? s.recentConclusions : []).map(pinnedItemText).filter(Boolean).join("；"));
+  if (sections.length === 0) return "";
+
+  // Fair-share the remaining budget across sections; short sections hand
+  // their unused budget to later ones so nothing is dropped needlessly.
+  let remaining = maxChars - PINNED_STATE_HEADER.length - sections.length;
+  const lines = [PINNED_STATE_HEADER];
+  for (let i = 0; i < sections.length; i++) {
+    if (remaining <= 0) break;
+    const share = Math.max(1, Math.floor(remaining / (sections.length - i)));
+    const line = clipPinnedSection(sections[i].label, sections[i].body, Math.min(share, remaining));
+    lines.push(line);
+    remaining -= line.length;
+  }
+  const out = lines.join("\n");
+  return out.length <= maxChars ? out : headTailExcerpt(out, maxChars);
+}
+
+/**
+ * Deterministically extract durable, never-drop state from a message list:
+ * constraints, open/unclosed work, key decisions, explicit file paths / IDs,
+ * and recent conclusions. `text` is the rendered 「Pinned State / 固定约束」
+ * block bounded by `maxChars`.
+ */
+export function extractPinnedState(messages, options = {}) {
+  const list = normalizeChatMessages(messages);
+  const opts = options && typeof options === "object" ? options : {};
+  const maxChars = Math.max(PINNED_STATE_MIN_CHARS, toInteger(opts.maxChars, PINNED_STATE_DEFAULT_CHARS));
+  const constraints = [];
+  const pendingActions = [];
+  const keyDecisions = [];
+  const recentConclusions = [];
+  const pathSet = new Set();
+  const idSet = new Set();
+  const idValues = new Set();
+
+  for (const item of list) {
+    const role = item.role.toLowerCase();
+    const status = String(item.raw?.status ?? item.raw?.eventKind ?? "").trim().toLowerCase();
+    const content = item.content;
+    if (!content) continue;
+    const createdAt = toIsoText(item.createdAt);
+
+    if (role === "user" && PINNED_CONSTRAINT_RE.test(content)) {
+      const summary = pinnedMessageSummary(item);
+      if (summary) constraints.push({ id: item.id, summary, createdAt });
+    }
+    if (PINNED_PENDING_STATUSES.has(status) || PINNED_PENDING_RE.test(content)) {
+      const summary = pinnedMessageSummary(item);
+      if (summary) pendingActions.push({ id: item.id, status: status || "open", summary, createdAt });
+    }
+    if (role === "assistant" && PINNED_DECISION_RE.test(content)) {
+      const summary = pinnedMessageSummary(item);
+      if (summary) keyDecisions.push({ id: item.id, summary, createdAt });
+    }
+    if (status === "completed" || role === "tool") {
+      const summary = pinnedMessageSummary(item);
+      if (summary) recentConclusions.push({ id: item.id, summary, createdAt });
+    }
+
+    if (pathSet.size < PINNED_MAX_PATHS) {
+      PINNED_PATH_RE.lastIndex = 0;
+      let match;
+      while ((match = PINNED_PATH_RE.exec(content)) !== null) {
+        const value = match[0].replace(/[.,;:)\]}'"]+$/g, "");
+        if (value.length >= 3 && value.length <= 200) pathSet.add(value);
+        if (pathSet.size >= PINNED_MAX_PATHS) break;
+      }
+    }
+    if (idSet.size < PINNED_MAX_IDS) {
+      PINNED_ID_RE.lastIndex = 0;
+      let match;
+      while ((match = PINNED_ID_RE.exec(content)) !== null) {
+        idSet.add(`${match[1]}=${match[2]}`);
+        idValues.add(match[2].toLowerCase());
+        if (idSet.size >= PINNED_MAX_IDS) break;
+      }
+      PINNED_UUID_RE.lastIndex = 0;
+      while (idSet.size < PINNED_MAX_IDS && (match = PINNED_UUID_RE.exec(content)) !== null) {
+        // Skip UUIDs already captured as the value of an explicit key=value id.
+        if (!idValues.has(match[0].toLowerCase())) idSet.add(match[0]);
+      }
+    }
+  }
+
+  const bounded = {
+    constraints: constraints.slice(-PINNED_MAX_ITEMS),
+    pendingActions: pendingActions.slice(-PINNED_MAX_ITEMS),
+    keyDecisions: keyDecisions.slice(-PINNED_MAX_ITEMS),
+    recentConclusions: recentConclusions.slice(-PINNED_MAX_CONCLUSIONS),
+    paths: Array.from(pathSet),
+    ids: Array.from(idSet),
+  };
+  const text = formatPinnedState(bounded, { maxChars });
+  return { ...bounded, text };
+}
+
+/** Backwards-compatible alias for `extractPinnedState`. */
+export function extractPinnedConversationState(messages, options = {}) {
+  return extractPinnedState(messages, options);
+}
+
 // ---------------------------------------------------------------------------
 // Rolling worker / routine digests
 // ---------------------------------------------------------------------------
@@ -205,7 +461,7 @@ function normalizeDigestEntry(raw) {
   const eventKind = clipOneLine(raw.eventKind, 32);
   const normalizedSummary = collapseWhitespace(raw.summary);
   const summary = normalizedSummary
-    ? historyExcerpt(normalizedSummary, MAX_WORKER_DIGEST_ENTRY_CHARS)
+    ? headTailExcerpt(normalizedSummary, MAX_WORKER_DIGEST_ENTRY_CHARS)
     : "";
   const threadId = clipOneLine(raw.threadId, 80);
   const environmentId = clipOneLine(raw.environmentId, 80);
@@ -323,11 +579,18 @@ function normalizeChatMessages(messages) {
   return out;
 }
 
-function buildOlderContextBlock(olderItems, budgetChars) {
+function buildOlderContextBlock(olderItems, budgetChars, pinnedState = null) {
   if (!olderItems || olderItems.length === 0) return "";
   if (budgetChars <= OLDER_CONTEXT_HEADER.length + 1) return "";
 
-  const usable = budgetChars - OLDER_CONTEXT_HEADER.length - 1;
+  const baseUsable = budgetChars - OLDER_CONTEXT_HEADER.length - 1;
+  let pinnedText = pinnedState?.text ? `${pinnedState.text}\n` : "";
+  let usable = baseUsable - pinnedText.length;
+  // Never let the pinned block crowd out every older turn line.
+  if (pinnedText && usable < 80) {
+    pinnedText = "";
+    usable = baseUsable;
+  }
   const lines = [];
   let used = 0;
 
@@ -343,15 +606,17 @@ function buildOlderContextBlock(olderItems, budgetChars) {
     if (avail <= prefix.length + SEARCH_MIN_EXCERPT_CHARS) break;
 
     const text = collapseWhitespace(item.content);
+    const perLineBudget =
+      olderItems.length > 1 ? Math.min(avail - prefix.length, 400) : avail - prefix.length;
     let line;
     let partial = false;
-    if (prefix.length + text.length <= avail) {
+    if (text.length <= perLineBudget) {
       line = prefix + text;
     } else {
-      const excerpt = historyExcerpt(text, avail - prefix.length, item.id);
+      const excerpt = headTailExcerpt(text, perLineBudget, { msgId: item.id });
       // Flatten the omission marker's newlines so the one-line-per-message format holds.
       line = `${prefix}${excerpt.replace(/\s*\n\s*/g, " ")}`;
-      partial = true;
+      partial = perLineBudget === avail - prefix.length;
     }
     if (line.length > avail) line = safeSliceUtf16(line, 0, avail);
     if (!text) line = line.trimEnd();
@@ -362,7 +627,7 @@ function buildOlderContextBlock(olderItems, budgetChars) {
 
   if (lines.length === 0) return "";
   lines.reverse(); // chronological order
-  return `${OLDER_CONTEXT_HEADER}\n${lines.join("\n")}`;
+  return `${OLDER_CONTEXT_HEADER}\n${pinnedText}${lines.join("\n")}`;
 }
 
 function buildHandoffNotice(previousModel, chosenModel) {
@@ -441,7 +706,7 @@ export function buildBudgetedChatWindow(messages, options = {}) {
 
     if (cursor === currentIdx) {
       let content = item.content;
-      if (content.length > currentHardCap) content = historyExcerpt(content, currentHardCap, item.id);
+      if (content.length > currentHardCap) content = headTailExcerpt(content, currentHardCap, { msgId: item.id });
       picked.push({ index: cursor, message: { ...item.raw, content } });
       pickedIdx.add(cursor);
       recentChars += content.length;
@@ -457,7 +722,7 @@ export function buildBudgetedChatWindow(messages, options = {}) {
 
     let content = item.content;
     if (content.length > maxSingleMessageChars) {
-      content = historyExcerpt(content, maxSingleMessageChars, item.id);
+      content = headTailExcerpt(content, maxSingleMessageChars, { msgId: item.id });
     }
     const remaining = recentBudgetChars - recentChars;
     if (content.length > remaining) {
@@ -490,7 +755,19 @@ export function buildBudgetedChatWindow(messages, options = {}) {
   for (let i = 0; i < totalMessages; i++) {
     if (!pickedIdx.has(i)) olderItems.push(list[i]);
   }
-  const olderContextBlock = buildOlderContextBlock(olderItems, olderBudgetChars);
+  // Pin durable state inside at most half of the older budget so older turn
+  // lines still fit, and keep the whole block within olderBudgetChars.
+  const pinnedBudget = Math.min(
+    PINNED_STATE_DEFAULT_CHARS,
+    Math.floor(olderBudgetChars * 0.5),
+  );
+  const pinnedState =
+    pinnedBudget >= PINNED_STATE_MIN_CHARS ? extractPinnedState(olderItems, { maxChars: pinnedBudget }) : null;
+  const olderContextBlock = buildOlderContextBlock(
+    olderItems,
+    olderBudgetChars,
+    pinnedState?.text ? pinnedState : null,
+  );
 
   // Cross-model switch detection: latest assistant message carrying a model name.
   let previousModel = "";
@@ -631,7 +908,11 @@ export function searchBotHistory(messages, params = {}) {
     }
     if (!target) return { matches: [], totalMatched: 0 };
     const safeContent = safeRedact(target.content);
-    const excerpt = historyExcerpt(safeContent, SEARCH_EXCERPT_ABSOLUTE_LIMIT, target.id);
+    const idExcerptLimit =
+      p.maxExcerptChars !== undefined && p.maxExcerptChars !== null
+        ? maxExcerptChars
+        : SEARCH_EXCERPT_ABSOLUTE_LIMIT;
+    const excerpt = headTailExcerpt(safeContent, idExcerptLimit, { msgId: target.id });
     return {
       matches: [
         {

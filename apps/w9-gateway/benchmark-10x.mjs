@@ -7,7 +7,7 @@
  * Usage:
  *   node benchmark-10x.mjs [http://127.0.0.1:8319]
  */
-const BASE = (process.argv[2] || process.env.W9_GATEWAY_URL || "http://127.0.0.1:8319").replace(/\/+$/, "");
+const BASE = (process.argv[2] || "http://127.0.0.1:8319").replace(/\/+$/, "");
 const BOT_KEY = `bench:find10x_${Date.now()}`;
 const BOT_KEY_ENC = encodeURIComponent(BOT_KEY);
 
