@@ -1,5 +1,5 @@
 import { PauseIcon, PlayIcon, SkipForwardIcon, Trash2Icon } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useRef, useState } from "react";
 
 import { ScheduledRelativeLabel } from "../settings/ScheduledRelativeLabel";
 import { Button } from "../ui/button";
@@ -55,6 +55,8 @@ export function RoutinesDialog(props: { readonly captain: Captain; readonly onCl
   const { addRoutine, runRoutine, toggleRoutine, deleteRoutine } = useCaptainActions();
   const [draft, setDraft] = useState<RoutineDraft>(LOCALIZED_DEFAULT_ROUTINE);
   const [busy, setBusy] = useState(false);
+  const composingRef = useRef(false);
+  const lastCompositionEndAtRef = useRef(0);
   const act = async (work: Promise<boolean>) => {
     setBusy(true);
     const done = await work;
@@ -129,9 +131,28 @@ export function RoutinesDialog(props: { readonly captain: Captain; readonly onCl
           <form
             id="new-routine"
             className="mt-4 grid grid-cols-1 gap-2 border-t pt-4"
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+              lastCompositionEndAtRef.current = Date.now();
+            }}
+            onKeyDown={(event: KeyboardEvent<HTMLFormElement>) => {
+              if (event.target instanceof HTMLTextAreaElement) return;
+              if (
+                event.key === "Enter" &&
+                (composingRef.current ||
+                  event.nativeEvent.isComposing ||
+                  event.keyCode === 229 ||
+                  Date.now() - lastCompositionEndAtRef.current < 50)
+              ) {
+                event.preventDefault();
+              }
+            }}
             onSubmit={(event) => {
               event.preventDefault();
-              if (busy || !isRoutineValid(draft)) return;
+              if (composingRef.current || busy || !isRoutineValid(draft)) return;
               void act(addRoutine(thread, { ...draft, prompt: draft.prompt.trim() }));
             }}
           >

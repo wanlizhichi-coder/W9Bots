@@ -31,6 +31,10 @@ const {
   normalizeRoomWakeupUsage,
   MAX_EVENT_SUBSCRIBERS,
   MAX_EXPIRED_DISPATCHED_RECONCILE_PER_TICK,
+  createTimestampedLogger,
+  redactBotForOutput,
+  classifyUpstream400,
+  formatUpstreamErrorDetail,
 } = await import("./server.mjs");
 
 const {
@@ -65,7 +69,15 @@ const {
   upsertDispatchedWorker,
 } = await import("./autoSettle.mjs");
 
-const { buildRemoteShellCommand, buildSubagentCommandSpec, createSubagentManager, extractSubagentOutput } = await import("./subagentRunner.mjs");
+const {
+  buildRemoteShellCommand,
+  buildSubagentCommandSpec,
+  createSubagentManager,
+  extractSubagentOutput,
+  buildSubagentLocalPath,
+  truncateUtf8Tail,
+  reapOrphanedSubagentProcess,
+} = await import("./subagentRunner.mjs");
 
 // Minimal 1x1 valid PNG
 const TINY_PNG_DATA_URL =
@@ -1328,6 +1340,12 @@ test("v2.7 report outbox survives a persistence crash and restores without dupli
   await new Promise((resolve) => second.listen(0, "127.0.0.1", resolve));
   try {
     await second.reportOutbox.restore({ autoProcess: true });
+    // Parallel reportOutbox slice preserves the exponential retry backoff across restarts
+    // (`nextAttemptAt = Math.max(rawNext, now)`), so wait for the scheduled retry to drain.
+    const drainStart = Date.now();
+    while (second.reportOutbox.status().pendingCount > 0 && Date.now() - drainStart < 5000) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
     const state = await fetch(`http://127.0.0.1:${second.address().port}/api/bots/outbox-v27`).then((r) => r.json());
     assert.equal(state.bot.reportedIds.filter((id) => id === "outbox-v27").length, 1);
     assert.equal(second.reportOutbox.status().pendingCount, 0);
@@ -1542,6 +1560,13 @@ test("v2.7 staged outbox retry recovers SSE broadcast failure AND settle bookkee
 
     failBroadcast = false;
     await server.reportOutbox.restore({ autoProcess: true });
+    // Retry backoff survives restore (`nextAttemptAt = Math.max(rawNext, now)`): wait for drain.
+    {
+      const drainStart = Date.now();
+      while (server.reportOutbox.status().pendingCount > 0 && Date.now() - drainStart < 5000) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
     assert.equal(broadcastCount, 1);
     assert.equal(settleCalls, 1);
     assert.equal(server.reportOutbox.status().pendingCount, 0);
@@ -1573,6 +1598,16 @@ test("v2.7 staged outbox retry recovers SSE broadcast failure AND settle bookkee
     assert.equal(server.reportOutbox.status().pendingCount, 1);
 
     await server.reportOutbox.restore({ autoProcess: true });
+    {
+      const drainStart = Date.now();
+      while (
+        (server.reportOutbox.status().pendingCount > 0 ||
+          !(await fetch(`${base}/api/bots/${botKey}`).then((r) => r.json())).bot.settledReportIds.includes("staged-rep-2")) &&
+        Date.now() - drainStart < 5000
+      ) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
     assert.equal(settleCalls, 2); // MUST NOT call settleWorkerThread a second time!
     assert.equal(server.reportOutbox.status().pendingCount, 0);
     const botAfterB = await fetch(`${base}/api/bots/${botKey}`).then((r) => r.json());
@@ -3926,9 +3961,11 @@ test("H1-3 delegate_to_home_thread refuses pending confirmations, flags answered
     const doneCancelled = JSON.parse(sseCancelled.match(/event: done\ndata: ([^\n]+)/)[1]);
     const actCancelled = doneCancelled.message.actions.find((a) => a.name === "delegate_to_home_thread");
     assert.equal(actCancelled.status, "cancelled");
-    assert.match(actCancelled.note, /已被新消息打断，取消派发/);
+    // W1: user-initiated /cancel is reported distinctly from new-message preemption.
+    assert.match(actCancelled.note, /已手动取消，未派发/);
+    assert.doesNotMatch(actCancelled.note, /已被新消息打断/);
     assert.equal(sendCalls.length, 1, "no send may happen after preemption/cancel");
-    assert.match(doneCancelled.message.content, /⚠️ 派发未成功：已被新消息打断/);
+    assert.match(doneCancelled.message.content, /⚠️ 派发未成功：已手动取消，未派发/);
     const botCancelled = await fetch(`${base}/api/bots/${encodeURIComponent(botKeyCancelled)}`).then((r) => r.json());
     assert.equal(botCancelled.bot.dispatchedWorkers.length, 0);
   } finally {
@@ -4026,18 +4063,24 @@ test("H1-4 chat enforces first-token, idle and total upstream timeouts with inte
   };
 
   try {
-    // 1) First-token timeout: no token ever arrives -> fallback text persisted + broadcast.
+    // 1) First-token timeout: no token ever arrives -> W1 error bubble persisted + broadcast.
     const botKey1 = "bot-timeout-first";
     const r1 = await runChat("WAIT_FIRST", botKey1);
     assert.match(r1.sse, /event: error\ndata: \{[^\n]*"error":"模型响应超时，请稍后重试"/);
     assert.equal(r1.done.interrupted, true);
-    const TIMEOUT_FALLBACK = "（等待模型响应超时，请稍后重试）";
+    const TIMEOUT_FALLBACK = "⚠️ 请求失败：模型响应超时（等待首个响应超时）（请稍后重试或切换其他可用模型）";
     assert.equal(r1.done.message.content, TIMEOUT_FALLBACK);
+    assert.equal(r1.done.message.meta?.error, true);
+    assert.equal(r1.done.message.meta?.upstreamFailed, true);
+    assert.equal(r1.done.message.meta?.timeoutKind, "first_token");
     const state1 = await fetch(`${base}/api/bots/${encodeURIComponent(botKey1)}`).then((r) => r.json());
     const persisted1 = state1.bot.messages.find((m) => m.role === "assistant");
-    assert.ok(persisted1, "timeout fallback must be persisted");
+    assert.ok(persisted1, "timeout error bubble must be persisted");
     assert.equal(persisted1.content, TIMEOUT_FALLBACK);
     assert.equal(persisted1.interrupted, true);
+    assert.equal(persisted1.meta?.error, true);
+    assert.equal(persisted1.meta?.upstreamFailed, true);
+    assert.equal(persisted1.meta?.timeoutKind, "first_token");
     assert.ok(
       broadcastEvents.some(
         (e) =>
@@ -4045,9 +4088,10 @@ test("H1-4 chat enforces first-token, idle and total upstream timeouts with inte
           e.payload?.kind === "chat" &&
           e.payload?.botKey === botKey1 &&
           e.payload?.message?.interrupted === true &&
-          e.payload?.message?.content === TIMEOUT_FALLBACK,
+          e.payload?.message?.content === TIMEOUT_FALLBACK &&
+          e.payload?.message?.meta?.error === true,
       ),
-      "timeout fallback must be broadcast via bot_updated",
+      "timeout error bubble must be broadcast via bot_updated",
     );
     assert.ok(await waitFor(() => upstreamAborted.includes("WAIT_FIRST")), "first-token timeout must abort upstream");
     const cancel1 = await fetch(`${base}/api/bots/${encodeURIComponent(botKey1)}/cancel`, { method: "POST" }).then((r) => r.json());
@@ -6145,7 +6189,17 @@ test("K1 W1-A P2-1 expired zombie dispatched workers reconcile once (max 5/tick)
     assert.equal(z1.reconciled, 5);
     assert.equal(reads.length, 5);
     const after1 = (await fetch(`${base}/api/bots/${encoded}`).then((r) => r.json())).bot;
-    assert.equal(after1.messages.length, messageCountBefore, "no stale report message may be added");
+    // W1 P1: never-reported expired workers get ONE lightweight redacted `event` notice each
+    // (instead of being dropped silently); they are NOT proactive assistant replies.
+    assert.equal(after1.messages.length, messageCountBefore + 5, "one expiry notice event per never-reported zombie");
+    const expiryEvents1 = after1.messages.filter((m) => m.meta?.kind === "worker-expired");
+    assert.equal(expiryEvents1.length, 5);
+    for (const evt of expiryEvents1) {
+      assert.equal(evt.role, "event");
+      assert.equal(evt.meta.source, "gateway");
+      assert.equal(Boolean(evt.meta.proactive), false, "expiry notice must not masquerade as a proactive reply");
+      assert.match(evt.content, /超过 \d+ 小时仍无回报，已停止跟踪/);
+    }
     const byThread = (bot, id) => bot.dispatchedWorkers.find((w) => w.threadId === id);
     assert.equal(byThread(after1, "w-z-completed").status, "completed");
     assert.ok(byThread(after1, "w-z-completed").watchStoppedAt);
@@ -6168,13 +6222,19 @@ test("K1 W1-A P2-1 expired zombie dispatched workers reconcile once (max 5/tick)
     assert.equal(byThread(after2, "w-z-extra-1").status, "completed");
     assert.ok(byThread(after2, "w-z-extra-1").watchStoppedAt);
     assert.equal(byThread(after2, "w-z-extra-2").status, "completed");
-    assert.equal(after2.messages.length, messageCountBefore);
+    assert.equal(after2.messages.length, messageCountBefore + 7, "the last two zombies each get one expiry notice");
+    const expiryThreads = new Set(
+      after2.messages.filter((m) => m.meta?.kind === "worker-expired").map((m) => m.meta.workerThreadId),
+    );
+    for (const threadId of threadIds) assert.equal(expiryThreads.has(threadId), true, `missing expiry notice for ${threadId}`);
 
-    // Tick 3: everything converged -> no more reads.
+    // Tick 3: everything converged -> no more reads, no duplicate notices.
     const z3 = await server.pollActiveDispatchedWorkersOnce();
     assert.equal(z3.checked, 0);
     assert.equal(z3.reconciled, 0);
     assert.equal(reads.length, 7);
+    const after3 = (await fetch(`${base}/api/bots/${encoded}`).then((r) => r.json())).bot;
+    assert.equal(after3.messages.filter((m) => m.meta?.kind === "worker-expired").length, 7);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(testDir, { recursive: true, force: true });
@@ -8545,5 +8605,1151 @@ test("resolveT3ThreadModelConfig & t3CliBridge.configureThread align Bot T3 home
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Wave 2 · Slice W1 — realtime chat error bubbles, v3 board sync, concurrency,
+// SSE keepalive, legacy security depth, subagent runner hardening, TTFT split.
+// ---------------------------------------------------------------------------
+
+test("W1 P0-1 upstream failure/timeout error bubbles, deterministic 400 fast-fail, retryable 400 fallback, reasoning TTFT split", async () => {
+  // --- unit: 400 classification + redacted detail formatting ---
+  assert.equal(classifyUpstream400('{"error":{"code":"model_not_found","message":"model xyz not found"}}'), "deterministic");
+  assert.equal(classifyUpstream400('{"error":{"message":"unknown provider foo"}}'), "deterministic");
+  assert.equal(classifyUpstream400('{"error":{"type":"invalid_request_error","message":"messages must not be empty"}}'), "deterministic");
+  assert.equal(classifyUpstream400('{"error":{"type":"invalid_request_error","message":"unsupported parameter: reasoning_effort"}}'), "retryable");
+  assert.equal(classifyUpstream400("bad request"), "retryable");
+  assert.equal(classifyUpstream400(""), "retryable");
+  const detail = formatUpstreamErrorDetail(
+    400,
+    JSON.stringify({ error: { code: "model_not_found", message: "model xyz sk-proj-abcdefghijklmnopqrstuvwxyz" } }),
+  );
+  assert.match(detail, /^上游模型返回 400：model_not_found: /);
+  assert.equal(detail.includes("sk-proj-"), false, "upstream error detail must be redacted");
+
+  const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-w1-upstream-"));
+  const upstreamCalls = [];
+  const upstream = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      let body = {};
+      try { body = JSON.parse(raw); } catch {}
+      const users = (body.messages || []).filter((m) => m.role === "user" && typeof m.content === "string");
+      const lastUser = users.length ? users[users.length - 1].content : "";
+      upstreamCalls.push({ mode: lastUser, body });
+      if (lastUser === "DETERMINISTIC_400") {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { type: "invalid_request_error", code: "unknown_provider", message: "unknown provider foo sk-proj-abcdefghijklmnopqrstuvwxyz" } }));
+        return;
+      }
+      if (lastUser === "RETRYABLE_400") {
+        if (body.reasoning_effort !== undefined) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { type: "invalid_request_error", message: "invalid_request_error: unsupported parameter reasoning_effort" } }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "重试成功" } }] })}\n\ndata: [DONE]\n\n`);
+        return;
+      }
+      if (lastUser === "UPSTREAM_503") {
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "service overloaded" } }));
+        return;
+      }
+      // REASONING_STREAM: reasoning delta first, visible content later.
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "先想一下" } }] })}\n\n`);
+      setTimeout(() => {
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "最终答案" } }] })}\n\n`);
+        res.end("data: [DONE]\n\n");
+      }, 25);
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const broadcastEvents = [];
+  const server = createGatewayServer({
+    dataDir: testDir,
+    cliproxyBase: `http://127.0.0.1:${upstream.address().port}`,
+    apiKey: "test-key",
+    enableMemoryReviewer: false,
+    onBroadcast: (event, payload) => broadcastEvents.push({ event, payload }),
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const chat = async (botKey, text) => {
+    const res = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    const sse = await res.text();
+    const m = sse.match(/event: done\ndata: ([^\n]+)/);
+    assert.ok(m, `chat (${text}) must emit a done frame: ${sse.slice(0, 300)}`);
+    return { sse, done: JSON.parse(m[1]) };
+  };
+  try {
+    // 1) Deterministic 400: NO reasoning_effort retry; redacted error bubble persisted/mirrored/broadcast.
+    const bot1 = "env-w1up:home-deterministic";
+    const r1 = await chat(bot1, "DETERMINISTIC_400");
+    assert.equal(upstreamCalls.filter((c) => c.mode === "DETERMINISTIC_400").length, 1, "deterministic 400 must not be retried");
+    assert.match(r1.done.message.content, /^⚠️ 请求失败：上游模型返回 400：.*unknown provider/);
+    assert.match(r1.done.message.content, /（请稍后重试或切换其他可用模型）$/);
+    assert.equal(r1.done.message.content.includes("sk-proj-"), false, "error bubble must be redacted");
+    assert.equal(r1.done.message.meta?.error, true);
+    assert.equal(r1.done.message.meta?.upstreamFailed, true);
+    assert.equal("timeoutKind" in (r1.done.message.meta || {}), false);
+    const state1 = await fetch(`${base}/api/bots/${encodeURIComponent(bot1)}`).then((r) => r.json());
+    const persisted1 = state1.bot.messages.find((m) => m.role === "assistant");
+    assert.ok(persisted1, "error bubble must be persisted (survives refresh)");
+    assert.match(persisted1.content, /^⚠️ 请求失败：上游模型返回 400/);
+    assert.equal(persisted1.meta?.error, true);
+    assert.equal(persisted1.meta?.upstreamFailed, true);
+    assert.ok(
+      broadcastEvents.some(
+        (e) =>
+          e.event === "bot_updated" &&
+          e.payload?.kind === "chat" &&
+          e.payload?.botKey === bot1 &&
+          e.payload?.message?.meta?.error === true &&
+          /⚠️ 请求失败/.test(e.payload?.message?.content || ""),
+      ),
+      "error bubble must be broadcast via bot_updated kind=chat",
+    );
+    const v3Delta = server.v3SyncAndPerf.messageStore.getDelta({ botKey: bot1, afterSeq: 0, updatedSinceMs: 0, limit: 50 });
+    assert.ok((v3Delta.messages || []).some((m) => m.messageId === persisted1.id), "error bubble must be mirrored to the v3 message store");
+    const cancelAfterError = await fetch(`${base}/api/bots/${encodeURIComponent(bot1)}/cancel`, { method: "POST" }).then((r) => r.json());
+    assert.deepEqual(cancelAfterError, { ok: true, cancelled: false }, "stream slot must be released after an error turn");
+
+    // 2) Retryable 400 (unsupported parameter): retry without reasoning_effort succeeds.
+    const bot2 = "env-w1up:home-retryable";
+    const r2 = await chat(bot2, "RETRYABLE_400");
+    const retryCalls = upstreamCalls.filter((c) => c.mode === "RETRYABLE_400");
+    assert.equal(retryCalls.length, 2, "parameter-unsupported 400 must retry once");
+    assert.equal("reasoning_effort" in retryCalls[0].body, true);
+    assert.equal("reasoning_effort" in retryCalls[1].body, false, "retry must drop reasoning_effort");
+    assert.equal(r2.done.message.content, "重试成功");
+    assert.equal(r2.done.message.meta?.error, undefined);
+
+    // 3) 503 upstream failure: error bubble carries the status + reason.
+    const bot3 = "env-w1up:home-503";
+    const r3 = await chat(bot3, "UPSTREAM_503");
+    assert.equal(r3.done.message.content, "⚠️ 请求失败：上游模型返回 503：service overloaded（请稍后重试或切换其他可用模型）");
+    assert.equal(r3.done.message.meta?.error, true);
+    assert.equal(r3.done.message.meta?.upstreamFailed, true);
+
+    // 4) Reasoning stream: firstReasoningMs is split from visible TTFT in the rolling metrics.
+    const bot4 = "env-w1up:home-reasoning";
+    const r4 = await chat(bot4, "REASONING_STREAM");
+    assert.equal(r4.done.message.content, "最终答案");
+    assert.equal(typeof r4.done.firstReasoningMs, "number");
+    const snap = server.metricsTracker.snapshot();
+    const modelStats = snap.models["gpt-6.2-sol"];
+    assert.ok(modelStats);
+    assert.equal(typeof modelStats.ttftP50Ms, "number");
+    assert.equal(typeof modelStats.reasoningTtftP50Ms, "number");
+    assert.equal(typeof modelStats.reasoningTtftP95Ms, "number");
+    assert.equal(typeof snap.reasoningTtftP50Ms, "number");
+    assert.equal(typeof snap.reasoningTtftP95Ms, "number");
+    assert.ok(modelStats.reasoningTtftP50Ms >= 0);
+    assert.ok(modelStats.ttftP50Ms >= 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    upstream.closeAllConnections?.();
+    await new Promise((resolve) => upstream.close(resolve));
+    await fs.rm(testDir, { recursive: true, force: true });
+  }
+});
+
+test("W1 P1 TTFT metrics tracker: firstReasoningMs split keeps legacy ttft fields and adds reasoningTtft percentiles", () => {
+  const tracker = createGatewayMetricsTracker({ windowSize: 10 });
+  tracker.recordRequest({ model: "m1", ttftMs: 800, firstReasoningMs: 200, totalMs: 1500, statusCode: 200, ok: true });
+  tracker.recordRequest({ model: "m1", ttftMs: 1000, firstReasoningMs: 300, totalMs: 1800, statusCode: 200, ok: true });
+  tracker.recordRequest({ model: "m1", ttftMs: 500, totalMs: 900, statusCode: 200, ok: true });
+  const snap = tracker.snapshot();
+  // Legacy fields unchanged: ttft over [500, 800, 1000].
+  assert.equal(snap.ttftP50Ms, 800);
+  assert.equal(snap.ttftP95Ms, 1000);
+  assert.equal(snap.models.m1.ttftP50Ms, 800);
+  assert.equal(snap.models.m1.ttftP95Ms, 1000);
+  // Reasoning first-token split over [200, 300] only (requests without reasoning are excluded).
+  assert.equal(snap.reasoningTtftP50Ms, 200);
+  assert.equal(snap.reasoningTtftP95Ms, 300);
+  assert.equal(snap.models.m1.reasoningTtftP50Ms, 200);
+  assert.equal(snap.models.m1.reasoningTtftP95Ms, 300);
+  assert.equal(snap.reasoningTtft.samples, 2);
+  assert.equal(snap.ttft.p50, 800);
+  // No reasoning samples at all → null, never NaN.
+  const tracker2 = createGatewayMetricsTracker();
+  tracker2.recordRequest({ model: "m2", ttftMs: 100, totalMs: 200, statusCode: 200, ok: true });
+  const snap2 = tracker2.snapshot();
+  assert.equal(snap2.reasoningTtftP50Ms, null);
+  assert.equal(snap2.reasoningTtftP95Ms, null);
+});
+
+test("W1 P1 detectUnfulfilledToolPromise no longer false-positives on tidying/concept replies or substantive answers", () => {
+  const hit = (userText, assistantText) => detectUnfulfilledToolPromise({ userText, assistantText, toolCallCount: 0 });
+  // Concept / tidying asks must never trigger the guard.
+  assert.equal(hit("帮我整理一下思路", "好的，我这边先整理一下：先明确目标，再拆解步骤。"), false);
+  assert.equal(hit("帮我整理一下思路", "我这边先整理一下，稍等。"), false);
+  assert.equal(hit("帮我检查一下这个概念理解得对不对", "现在检查一下：这个概念说的是函数与其词法环境的组合。"), false);
+  assert.equal(hit("帮我处理一下这个想法", "我来处理一下：这个想法可以从三个方面来看。"), false);
+  assert.equal(hit("帮我更新一下我的理解", "我先更新一下：之前的结论需要修正。"), false);
+  // Substantive answer already given (code block / step list / 首先…其次…最后) → not an empty promise.
+  assert.equal(hit("帮我看下日志文件报错", "我马上查：\n```sh\ntail -n 50 app.log\n```"), false);
+  assert.equal(hit("帮我看下日志文件报错", "排查步骤：\n1. 打开日志\n2. 搜索 ERROR 关键字"), false);
+  assert.equal(hit("帮我看下日志文件报错", "首先确认服务是否存活，其次查看端口占用，最后重启服务即可。"), false);
+  // Genuine empty promises are still caught.
+  assert.equal(hit("帮我看下日志文件报错", "好的，我马上去查日志，稍等。"), true);
+  assert.equal(hit("派后台查一下状态", "已经派给后台了。"), true);
+  assert.equal(hit("把代码改一下，跑测试", "我先让后台处理一下，马上回来。"), true);
+});
+
+test("W1 P0-3 delegate_to_home_thread uses a per-dispatch unique v3 worker id (no collision with historical terminal tasks)", async () => {
+  const { createHash } = await import("node:crypto");
+  const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-w1-delegate-v3-"));
+  const homeThreadId = "home-w1-v3";
+  const botKey = `env-w1v3:${homeThreadId}`;
+  const encoded = encodeURIComponent(botKey);
+  let dispatchSeq = 0;
+  const sendCalls = [];
+  let threadState = {
+    thread: { threadId: homeThreadId, title: "常驻主线程", archived: false, settled: false, activeRunId: null, latestRunId: "run-base", pendingRequestCount: 0, status: "completed", runCount: 1 },
+    messages: [{ role: "assistant", runId: "run-base", text: "历史回复" }],
+    recentRuns: [{ runId: "run-base", status: "completed" }],
+    items: [{ type: "assistant_message", text: "历史回复" }],
+  };
+  const upstream = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      dispatchSeq += 1;
+      const seq = dispatchSeq;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const chunk = {
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: `tc-dispatch-${seq}`,
+                  function: {
+                    name: "delegate_to_home_thread",
+                    arguments: JSON.stringify({ title: `看板派发${seq}`, instruction: `检查三台 Mac 的磁盘 ${seq}` }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+      res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const server = createGatewayServer({
+    dataDir: testDir,
+    cliproxyBase: `http://127.0.0.1:${upstream.address().port}`,
+    apiKey: "test-key",
+    enableMemoryReviewer: false,
+    readWorkerThread: async () => JSON.parse(JSON.stringify(threadState)),
+    sendWorkerThread: async (args) => {
+      sendCalls.push(args);
+      return { ok: true, via: "test-send", runId: `run-disp-${sendCalls.length}` };
+    },
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const taskIdFor = (workerId) => `w9task_${createHash("sha256").update(`${botKey}:${workerId}`).digest("hex").slice(0, 16)}`;
+  const chat = async () => {
+    const res = await fetch(`${base}/api/bots/${encoded}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "帮我巡检三台 Mac 的磁盘" }),
+    });
+    const sse = await res.text();
+    const done = JSON.parse(sse.match(/event: done\ndata: ([^\n]+)/)[1]);
+    return done.message.actions.find((a) => a.name === "delegate_to_home_thread");
+  };
+  try {
+    // ---- Dispatch #1 ----
+    const act1 = await chat();
+    assert.equal(act1.status, "dispatched");
+    const v3WorkerId1 = `env-w1v3:${homeThreadId}:tc-dispatch-1`;
+    assert.equal(act1.v3WorkerId, v3WorkerId1, "action must record the per-dispatch v3 worker id");
+    let bot = (await fetch(`${base}/api/bots/${encoded}`).then((r) => r.json())).bot;
+    let homeEntry = bot.dispatchedWorkers.find((w) => w.threadId === homeThreadId);
+    assert.equal(homeEntry.v3WorkerId, v3WorkerId1, "tracked dispatchedWorker entry must persist v3WorkerId");
+    const taskId1 = taskIdFor(v3WorkerId1);
+    let task1 = server.v3Runtime.taskGraph.getTask(taskId1);
+    assert.ok(task1, "dispatch #1 must create its own v3 task");
+    assert.equal(task1.status, "in_progress");
+    assert.equal(task1.origin_kind, "w9bots_chat");
+    assert.equal(task1.origin_id, v3WorkerId1);
+    assert.ok(typeof task1.lease_expires_at_ms === "number" && task1.lease_expires_at_ms > Date.now());
+    assert.equal(
+      server.v3Runtime.taskGraph.getTask(taskIdFor(`env-w1v3:${homeThreadId}`)),
+      undefined,
+      "must not write the legacy fixed-hash task id",
+    );
+
+    // Poller completes run #1 → the SAME v3 task transitions to completed.
+    threadState = {
+      thread: { threadId: homeThreadId, title: "常驻主线程", archived: false, settled: false, activeRunId: null, latestRunId: "run-disp-1", pendingRequestCount: 0, status: "completed", runCount: 2 },
+      messages: [{ role: "assistant", runId: "run-disp-1", text: "第一轮完成" }],
+      recentRuns: [{ runId: "run-disp-1", status: "completed" }],
+      items: [{ type: "assistant_message", text: "第一轮完成" }],
+    };
+    const poll1 = await server.pollActiveDispatchedWorkersOnce();
+    assert.equal(poll1.reported, 1);
+    task1 = server.v3Runtime.taskGraph.getTask(taskId1);
+    assert.equal(task1.status, "completed", "proactive-report must update the SAME per-dispatch v3 task");
+    assert.equal(task1.lease_expires_at_ms, null, "terminal state clears the v3 task lease");
+
+    // ---- Dispatch #2 (same home thread, fresh action id) ----
+    const act2 = await chat();
+    assert.equal(act2.status, "dispatched");
+    const v3WorkerId2 = `env-w1v3:${homeThreadId}:tc-dispatch-2`;
+    assert.equal(act2.v3WorkerId, v3WorkerId2);
+    assert.notEqual(v3WorkerId2, v3WorkerId1);
+    const taskId2 = taskIdFor(v3WorkerId2);
+    assert.notEqual(taskId2, taskId1);
+    let task2 = server.v3Runtime.taskGraph.getTask(taskId2);
+    assert.ok(task2, "second dispatch must create a fresh v3 task (not collide with the historical terminal one)");
+    assert.equal(task2.status, "in_progress");
+    assert.equal(server.v3Runtime.taskGraph.getTask(taskId1).status, "completed", "historical task stays completed");
+    bot = (await fetch(`${base}/api/bots/${encoded}`).then((r) => r.json())).bot;
+    homeEntry = bot.dispatchedWorkers.find((w) => w.threadId === homeThreadId);
+    assert.equal(homeEntry.v3WorkerId, v3WorkerId2, "re-armed home entry points at the newest dispatch's v3 task");
+
+    // Poller completes run #2 → task #2 completed.
+    threadState = {
+      thread: { threadId: homeThreadId, title: "常驻主线程", archived: false, settled: false, activeRunId: null, latestRunId: "run-disp-2", pendingRequestCount: 0, status: "completed", runCount: 3 },
+      messages: [{ role: "assistant", runId: "run-disp-2", text: "第二轮完成" }],
+      recentRuns: [{ runId: "run-disp-2", status: "completed" }],
+      items: [{ type: "assistant_message", text: "第二轮完成" }],
+    };
+    const poll2 = await server.pollActiveDispatchedWorkersOnce();
+    assert.equal(poll2.reported, 1);
+    task2 = server.v3Runtime.taskGraph.getTask(taskId2);
+    assert.equal(task2.status, "completed");
+    assert.equal(server.v3Runtime.taskGraph.getTask(taskId1).status, "completed");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolve) => upstream.close(resolve));
+    await fs.rm(testDir, { recursive: true, force: true });
+  }
+});
+
+test("W1 P0-3 orphaned subagents reconcile their v3 tasks to blocked (hook + sweep + startup, live subagents skipped)", async () => {
+  const { createHash } = await import("node:crypto");
+  const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-w1-orphan-v3-"));
+  const orphanBotKey = "env-w1orphan:home-orphan";
+  const cleaned = orphanBotKey.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96);
+  const botFile = path.join(testDir, "bots", `${cleaned}__${createHash("sha256").update(orphanBotKey).digest("hex").slice(0, 10)}.json`);
+  await fs.mkdir(path.dirname(botFile), { recursive: true });
+  await fs.writeFile(
+    botFile,
+    JSON.stringify({
+      botKey: orphanBotKey,
+      messages: [],
+      subagents: [
+        { subagentId: "subagent_orphan_w1", status: "running", title: "孤儿任务一", agent: "claude" },
+        { subagentId: "subagent_orphan_w2", status: "running", title: "孤儿任务二", agent: "claude" },
+      ],
+    }),
+    "utf8",
+  );
+  const server = createGatewayServer({
+    dataDir: testDir,
+    apiKey: "",
+    enableMemoryReviewer: false,
+    subagentExecutor: async ({ signal }) => {
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      return { status: "cancelled" };
+    },
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const taskIdFor = (botKey, workerId) => `w9task_${createHash("sha256").update(`${botKey}:${workerId}`).digest("hex").slice(0, 16)}`;
+  try {
+    // Orphan task (never reported) + a phantom task with no subagent at all.
+    server.syncWorkerToV3Task({ botKey: orphanBotKey, workerId: "subagent_orphan_w1", title: "孤儿任务一", eventKind: "dispatched" });
+    const ghostBotKey = "env-w1orphan:ghost-bot";
+    server.syncWorkerToV3Task({ botKey: ghostBotKey, workerId: "subagent_ghost_w1", title: "幽灵任务", eventKind: "dispatched" });
+    const orphanTask1Id = taskIdFor(orphanBotKey, "subagent_orphan_w1");
+    const ghostTaskId = taskIdFor(ghostBotKey, "subagent_ghost_w1");
+    assert.equal(server.v3Runtime.taskGraph.getTask(orphanTask1Id).status, "in_progress");
+    assert.equal(server.v3Runtime.taskGraph.getTask(ghostTaskId).status, "in_progress");
+
+    // A live in-memory subagent (spawned via REST) keeps its own in_progress v3 task through the sweep.
+    const liveBotKey = "env-w1orphan:live-bot";
+    const spawned = await fetch(`${base}/api/bots/${encodeURIComponent(liveBotKey)}/subagents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "活着的任务", brief: "等待取消", timeoutSec: 600 }),
+    }).then((r) => r.json());
+    assert.equal(spawned.ok, true);
+    const liveSubagentId = spawned.subagent.subagentId;
+    assert.ok(liveSubagentId.startsWith("subagent_"));
+    const liveTaskId = taskIdFor(liveBotKey, liveSubagentId);
+    const liveTask = server.v3Runtime.taskGraph.getTask(liveTaskId);
+    assert.ok(liveTask, "POST /subagents must write the subagent onto the v3 Kanban board at start");
+    assert.equal(liveTask.status, "in_progress");
+    assert.equal(liveTask.origin_kind, "w9bots_chat");
+    assert.equal(liveTask.origin_id, liveSubagentId);
+
+    // Sweep: tasks with no running subagent → blocked + lease cleared. The orphan is still
+    // recorded `running` on disk at this point (reconcileOrphanedSubagents has not run yet), so
+    // it counts as alive; the phantom task with no matching subagent is blocked; the live
+    // in-memory subagent task is untouched.
+    const sweep = server.reconcileSubagentV3Tasks();
+    assert.equal(sweep.blocked, 1, `expected exactly the phantom task blocked, got ${sweep.blocked}`);
+    assert.equal(
+      server.v3Runtime.taskGraph.getTask(orphanTask1Id).status,
+      "in_progress",
+      "a subagent still recorded running on disk is not treated as an orphan by the sweep",
+    );
+    assert.equal(server.v3Runtime.taskGraph.getTask(ghostTaskId).status, "blocked");
+    assert.equal(server.v3Runtime.taskGraph.getTask(ghostTaskId).lease_expires_at_ms, null);
+    assert.equal(server.v3Runtime.taskGraph.getTask(liveTaskId).status, "in_progress", "a running subagent's task must never be blocked");
+
+    // Cleanly cancel the live subagent (its task ends cancelled via the normal completion path).
+    const cancelled = await fetch(`${base}/api/bots/${encodeURIComponent(liveBotKey)}/subagents/${encodeURIComponent(liveSubagentId)}/cancel`, { method: "POST" }).then((r) => r.json());
+    assert.equal(cancelled.subagent.status, "cancelled");
+
+    // Hook: reconcileOrphanedSubagents marks disk orphans failed AND mirrors onto their v3 tasks
+    // (w1 was still `running` on disk so its task is still in_progress; w2 gets a fresh task).
+    server.syncWorkerToV3Task({ botKey: orphanBotKey, workerId: "subagent_orphan_w2", title: "孤儿任务二", eventKind: "dispatched" });
+    const orphanTask2Id = taskIdFor(orphanBotKey, "subagent_orphan_w2");
+    assert.equal(server.v3Runtime.taskGraph.getTask(orphanTask2Id).status, "in_progress");
+    const reconciled = await server.reconcileOrphanedSubagents();
+    assert.equal(reconciled.changed, 1);
+    const saved = JSON.parse(await fs.readFile(botFile, "utf8"));
+    for (const sub of saved.subagents) {
+      assert.equal(sub.status, "failed");
+      assert.match(sub.error, /Gateway 进程已重启/);
+    }
+    const orphan1After = server.v3Runtime.taskGraph.getTask(orphanTask1Id);
+    assert.equal(orphan1After.status, "blocked", "orphan hook must move the orphaned subagent's v3 task to blocked");
+    assert.equal(orphan1After.lease_expires_at_ms, null);
+    const orphan2 = server.v3Runtime.taskGraph.getTask(orphanTask2Id);
+    assert.equal(orphan2.status, "blocked", "orphan hook must move the orphaned subagent's v3 task to blocked");
+    assert.equal(orphan2.lease_expires_at_ms, null);
+    // The hook never fabricates a v3 task for an orphan that had none.
+    assert.equal(
+      server.v3Runtime.taskGraph.getTask(taskIdFor("env-w1orphan:no-such-bot", "subagent_never_existed")),
+      undefined,
+    );
+
+    // Startup sweep: a phantom in_progress subagent task is blocked when a new gateway boots.
+    const startupBotKey = "env-w1orphan:startup-bot";
+    server.syncWorkerToV3Task({ botKey: startupBotKey, workerId: "subagent_startup_ghost", title: "重启幽灵", eventKind: "dispatched" });
+    const startupTaskId = taskIdFor(startupBotKey, "subagent_startup_ghost");
+    assert.equal(server.v3Runtime.taskGraph.getTask(startupTaskId).status, "in_progress");
+    const second = createGatewayServer({ dataDir: testDir, apiKey: "", enableMemoryReviewer: false });
+    await new Promise((resolve) => second.listen(0, "127.0.0.1", resolve));
+    try {
+      const startupTask = second.v3Runtime.taskGraph.getTask(startupTaskId);
+      assert.equal(startupTask.status, "blocked", "createGatewayServer startup sweep must block phantom subagent tasks");
+      assert.equal(startupTask.lease_expires_at_ms, null);
+    } finally {
+      await new Promise((resolve) => second.close(resolve));
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(testDir, { recursive: true, force: true });
+  }
+});
+
+test("W1 P1 chat registers activeStreams before any await (/cancel + concurrent /chat preempt mid-request) and streams SSE keepalive + stream-status renewals", async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-w1-chat-concurrency-"));
+  let upstreamHits = 0;
+  let holdMs = 0;
+  const upstream = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      upstreamHits += 1;
+      const send = () => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "正常回复" } }] })}\n\ndata: [DONE]\n\n`);
+      };
+      if (holdMs > 0) setTimeout(send, holdMs);
+      else send();
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const broadcastEvents = [];
+  const server = createGatewayServer({
+    dataDir: testDir,
+    cliproxyBase: `http://127.0.0.1:${upstream.address().port}`,
+    apiKey: "test-key",
+    enableMemoryReviewer: false,
+    onBroadcast: (event, payload) => broadcastEvents.push({ event, payload }),
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  const openChat = (botKey) => {
+    const req = http.request({
+      host: "127.0.0.1",
+      port,
+      path: `/api/bots/${encodeURIComponent(botKey)}/chat`,
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+    });
+    const response = new Promise((resolve, reject) => {
+      req.on("response", (res) => {
+        let body = "";
+        res.on("data", (c) => (body += c));
+        res.on("end", () => resolve({ status: res.statusCode, sse: body }));
+      });
+      req.on("error", reject);
+    });
+    return { req, response };
+  };
+  const parseDone = (sse) => {
+    const m = sse.match(/event: done\ndata: ([^\n]+)/);
+    assert.ok(m, `missing done frame: ${sse.slice(0, 300)}`);
+    return JSON.parse(m[1]);
+  };
+  try {
+    // ---- A) /cancel lands while the request BODY is still streaming (before readBody/loadBot) ----
+    const botA = "env-w1cc:home-cancel-early";
+    const a = openChat(botA);
+    a.req.write('{"text":"'); // partial JSON body, request not ended
+    await sleep(50);
+    const cancelRes = await fetch(`${base}/api/bots/${encodeURIComponent(botA)}/cancel`, { method: "POST" }).then((r) => r.json());
+    assert.deepEqual(cancelRes, { ok: true, cancelled: true }, "/cancel must see the controller before readBody/loadBot completes");
+    a.req.end('慢速到达的问题"}');
+    const respA = await a.response;
+    assert.equal(respA.status, 200);
+    const doneA = parseDone(respA.sse);
+    assert.equal(doneA.interrupted, true);
+    assert.equal(upstreamHits, 0, "a turn cancelled before body completion must never reach the upstream");
+    const cancelAgain = await fetch(`${base}/api/bots/${encodeURIComponent(botA)}/cancel`, { method: "POST" }).then((r) => r.json());
+    assert.deepEqual(cancelAgain, { ok: true, cancelled: false }, "stream slot must be released after the cancelled turn");
+
+    // ---- B) A concurrent /chat preempts the earlier turn synchronously (before its body completes) ----
+    const botB = "env-w1cc:home-preempt-early";
+    const b1 = openChat(botB);
+    b1.req.write('{"text":"'); // partial body, registered in activeStreams
+    await sleep(50);
+    const b2 = await fetch(`${base}/api/bots/${encodeURIComponent(botB)}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "正常第二轮提问" }),
+    });
+    const body2 = await b2.text();
+    assert.equal(b2.status, 200);
+    assert.match(body2, /正常回复/);
+    assert.equal(upstreamHits, 1);
+    b1.req.end('上一轮还没发完的提问"}');
+    const respB1 = await b1.response;
+    const doneB1 = parseDone(respB1.sse);
+    assert.equal(doneB1.interrupted, true);
+    assert.equal(doneB1.message.content, "（上一条回复正在等待模型响应时已被你的新消息打断）");
+    assert.equal(upstreamHits, 1, "the preempted turn must not reach the upstream");
+
+    // ---- C) Long silent reasoning: SSE keepalive comments + stream-status renewals, timers cleared ----
+    holdMs = 220;
+    broadcastEvents.length = 0;
+    const keepAliveServer = createGatewayServer({
+      dataDir: await fs.mkdtemp(path.join(os.tmpdir(), "w9-w1-keepalive-")),
+      cliproxyBase: `http://127.0.0.1:${upstream.address().port}`,
+      apiKey: "test-key",
+      enableMemoryReviewer: false,
+      chatSseKeepAliveMs: 25,
+      chatStreamStatusRenewMs: 60,
+      onBroadcast: (event, payload) => broadcastEvents.push({ event, payload }),
+    });
+    await new Promise((resolve) => keepAliveServer.listen(0, "127.0.0.1", resolve));
+    try {
+      const kBase = `http://127.0.0.1:${keepAliveServer.address().port}`;
+      const botK = "env-w1cc:home-keepalive";
+      const res = await fetch(`${kBase}/api/bots/${encodeURIComponent(botK)}/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "请深度思考后回答" }),
+      });
+      const sse = await res.text();
+      const doneK = parseDone(sse);
+      assert.equal(doneK.message.content, "正常回复");
+      const keepAliveCount = (sse.match(/: keepalive\n\n/g) || []).length;
+      assert.ok(keepAliveCount >= 3, `expected SSE keepalive comments during silence, got ${keepAliveCount}`);
+      assert.ok(sse.indexOf(": keepalive") < sse.indexOf("event: done"), "keepalives must arrive before the terminal frame");
+      const renewals = broadcastEvents.filter((e) => e.payload?.kind === "stream-status" && e.payload?.streaming === true && e.payload?.botKey === botK);
+      assert.ok(renewals.length >= 2, `expected stream-status renewals during silence, got ${renewals.length}`);
+      const doneIdx = broadcastEvents.findIndex((e) => e.payload?.kind === "stream-status" && e.payload?.streaming === false && e.payload?.botKey === botK);
+      assert.ok(doneIdx >= 0, "final stream-status streaming=false must be broadcast");
+      // Timers must be cleared in `finally`: no keepalive/renewal frames after completion.
+      const keepAliveAfter = (sse.match(/: keepalive\n\n/g) || []).length;
+      const renewalsAfter = renewals.length;
+      const eventsAfter = broadcastEvents.length;
+      await sleep(160);
+      assert.equal(renewals.length, renewalsAfter, "stream-status renewal timer must be cleared after completion");
+      assert.equal(broadcastEvents.length, eventsAfter, "no broadcasts may fire after the chat finally block");
+      assert.equal((sse.match(/: keepalive\n\n/g) || []).length, keepAliveAfter);
+    } finally {
+      await new Promise((resolve) => keepAliveServer.close(resolve));
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    upstream.closeAllConnections?.();
+    await new Promise((resolve) => upstream.close(resolve));
+    await fs.rm(testDir, { recursive: true, force: true });
+  }
+});
+
+test("W1 P1 legacy defense depth: CORP/nosniff, Sec-Fetch-Site cross-site 403, 413 body limit, 0600 files, GET redaction, timestamped logger", async () => {
+  const { createHash } = await import("node:crypto");
+  // --- timestamped logger ---
+  const captured = [];
+  const fakeBase = {};
+  for (const m of ["log", "info", "warn", "error", "debug"]) fakeBase[m] = (...args) => captured.push({ m, args });
+  const tsLogger = createTimestampedLogger(fakeBase);
+  tsLogger.info("hello %s", 1);
+  tsLogger.warn({ code: "X" });
+  tsLogger.debug("noop");
+  assert.equal(captured.length, 3);
+  assert.match(captured[0].args[0], /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\] hello %s$/);
+  assert.equal(captured[0].args[1], 1);
+  assert.match(captured[1].args[0], /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\]$/);
+  assert.deepEqual(captured[1].args[1], { code: "X" });
+  // Missing methods never throw.
+  const partialLogger = createTimestampedLogger({ info: captured[0] ? (...a) => captured.push({ m: "pinfo", a }) : null });
+  assert.doesNotThrow(() => {
+    partialLogger.info("x");
+    partialLogger.error("missing method tolerated");
+  });
+
+  // --- redactBotForOutput unit (pure, non-mutating) ---
+  const rawBot = {
+    botKey: "k",
+    messages: [{ id: "m1", role: "assistant", content: "token sk-proj-abcdefghijklmnopqrstuvwxyz", actions: [{ id: "a1", note: "Bearer abcdefghijklmnopqrstuvwxyz012345" }] }],
+    subagents: [{ subagentId: "s1", summary: "sk-proj-abcdefghijklmnopqrstuvwxyz", outputPreview: "ok", error: "xoxb-1234567890abcdef" }],
+  };
+  const safeBot = redactBotForOutput(rawBot);
+  assert.equal(JSON.stringify(safeBot).includes("sk-proj-"), false);
+  assert.equal(JSON.stringify(safeBot).includes("xoxb-1234567890"), false);
+  assert.equal(JSON.stringify(safeBot).includes("abcdefghijklmnopqrstuvwxyz012345"), false);
+  assert.match(rawBot.messages[0].content, /sk-proj-/, "redaction must not mutate the source record");
+
+  const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-w1-security-"));
+  const server = createGatewayServer({ dataDir: testDir, apiKey: "", enableMemoryReviewer: false });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const botKey = "env-w1sec:home-sec";
+    const encoded = encodeURIComponent(botKey);
+    // Legacy responses carry CORP + nosniff.
+    const health = await fetch(`${base}/health`);
+    assert.equal(health.headers.get("cross-origin-resource-policy"), "same-origin");
+    assert.equal(health.headers.get("x-content-type-options"), "nosniff");
+
+    // No Origin + Sec-Fetch-Site: cross-site → 403 on legacy writes.
+    const crossSite = await fetch(`${base}/api/bots/${encoded}/read`, {
+      method: "POST",
+      headers: { "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(crossSite.status, 403);
+    assert.equal(crossSite.headers.get("cross-origin-resource-policy"), "same-origin");
+    assert.equal(crossSite.headers.get("x-content-type-options"), "nosniff");
+    assert.deepEqual(await crossSite.json(), { error: "Origin forbidden", code: "ORIGIN_FORBIDDEN" });
+    const sameSite = await fetch(`${base}/api/bots/${encoded}/read`, {
+      method: "POST",
+      headers: { "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(sameSite.status, 200, "same-origin / direct requests without Origin stay allowed");
+
+    // GET /api/bots/:botKey headers + redaction of persisted secrets.
+    const getBot = await fetch(`${base}/api/bots/${encoded}`);
+    assert.equal(getBot.headers.get("cross-origin-resource-policy"), "same-origin");
+    assert.equal(getBot.headers.get("x-content-type-options"), "nosniff");
+    await getBot.text();
+
+    const secretBotKey = "env-w1sec:home-secret";
+    const secretEncoded = encodeURIComponent(secretBotKey);
+    const postSecret = await fetch(`${base}/api/bots/${secretEncoded}/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "m-secret",
+        role: "assistant",
+        content: "密钥是 sk-proj-abcdefghijklmnopqrstuvwxyz",
+        actions: [{ id: "a-secret", name: "delegate_to_home_thread", status: "error", note: "Bearer abcdefghijklmnopqrstuvwxyz012345" }],
+      }),
+    });
+    assert.equal(postSecret.status, 200);
+    // Raw subagent record with secrets written straight to disk (predates redaction).
+    const cleaned = secretBotKey.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96);
+    const secretFile = path.join(testDir, "bots", `${cleaned}__${createHash("sha256").update(secretBotKey).digest("hex").slice(0, 10)}.json`);
+    const disk = JSON.parse(await fs.readFile(secretFile, "utf8"));
+    disk.subagents = [{ subagentId: "sub-secret", status: "completed", title: "子代理", summary: "摘要 sk-proj-abcdefghijklmnopqrstuvwxyz", outputPreview: "ghp_abcdefghijklmnopqrst", error: "err sk-proj-abcdefghijklmnopqrstuvwxyz" }];
+    await fs.writeFile(secretFile, JSON.stringify(disk, null, 2), "utf8");
+    // Bust the file cache by touching mtime/size via a save.
+    await fetch(`${base}/api/bots/${secretEncoded}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "Sec" }) });
+    const secretGet = await fetch(`${base}/api/bots/${secretEncoded}`);
+    const secretGetBody = await secretGet.text();
+    assert.equal(secretGetBody.includes("sk-proj-"), false, "GET /api/bots/:botKey must redact message secrets");
+    assert.equal(secretGetBody.includes("abcdefghijklmnopqrstuvwxyz012345"), false, "GET /api/bots/:botKey must redact action notes");
+    const secretSubs = await fetch(`${base}/api/bots/${secretEncoded}/subagents`);
+    const secretSubsBody = await secretSubs.text();
+    assert.equal(secretSubsBody.includes("sk-proj-"), false, "GET /subagents must redact subagent output");
+    assert.equal(secretSubsBody.includes("ghp_"), false, "GET /subagents must redact outputPreview");
+
+    // Media + /api/events carry CORP + nosniff.
+    const mediaPost = await fetch(`${base}/api/bots/${encoded}/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ role: "user", content: "图", images: [{ dataUrl: TINY_PNG_DATA_URL, name: "s.png" }] }),
+    }).then((r) => r.json());
+    const imgUrl = mediaPost.bot.messages.find((m) => m.role === "user" && m.images?.length)?.images?.[0]?.url;
+    assert.ok(imgUrl, "media upload must yield a URL");
+    const mediaRes = await fetch(`${base}${imgUrl}`);
+    assert.equal(mediaRes.status, 200);
+    assert.equal(mediaRes.headers.get("cross-origin-resource-policy"), "same-origin");
+    assert.equal(mediaRes.headers.get("x-content-type-options"), "nosniff");
+    const evAbort = new AbortController();
+    const evRes = await fetch(`${base}/api/events`, { signal: evAbort.signal });
+    assert.equal(evRes.status, 200);
+    assert.equal(evRes.headers.get("cross-origin-resource-policy"), "same-origin");
+    assert.equal(evRes.headers.get("x-content-type-options"), "nosniff");
+    evAbort.abort();
+
+    // 413 (not 500/400) for oversized bodies.
+    const huge = JSON.stringify({ botOrder: Array.from({ length: 5000 }, (_, i) => `bot-${i}-${"x".repeat(20)}`) });
+    const tooLarge = await fetch(`${base}/api/preferences`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: huge });
+    assert.equal(tooLarge.status, 413);
+    assert.deepEqual(await tooLarge.json(), { error: "Preferences payload too large" });
+
+    // Files are owner-only (0600).
+    const statFile = async (fp) => {
+      const st = await fs.stat(fp);
+      return st.mode & 0o777;
+    };
+    assert.equal(await statFile(secretFile), 0o600, "saveBot must write bot JSON with mode 0600");
+    const prefsPut = await fetch(`${base}/api/preferences`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ botOrder: ["env-a:a"] }) });
+    assert.equal(prefsPut.status, 200);
+    assert.equal(await statFile(path.join(testDir, "preferences.json")), 0o600, "preferences.json must be written with mode 0600");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(testDir, { recursive: true, force: true });
+  }
+});
+
+test("W1 P0-3 subagentRunner hardening: UTF-8 safe truncation, PATH, process-group reap, provider warn, grace-before-remote-cleanup, redaction", async () => {
+  // --- UTF-8 tail truncation never splits a multi-byte character ---
+  assert.equal(truncateUtf8Tail("甲乙丙丁", 5), "丁");
+  assert.equal(truncateUtf8Tail("甲乙", 4), "乙");
+  assert.equal(truncateUtf8Tail("甲a", 2), "a");
+  assert.equal(truncateUtf8Tail("abc", 10), "abc");
+  assert.equal(truncateUtf8Tail("甲乙丙丁", 0), "");
+  assert.equal(truncateUtf8Tail("甲乙丙丁", 12), "甲乙丙丁");
+
+  // --- PATH covers npm-global / pnpm / bun (existing dirs only) ---
+  const localPath = buildSubagentLocalPath({ HOME: "/tmp/nonexistent-w1-home", PATH: "/usr/bin:/bin" });
+  assert.ok(localPath.split(":").includes("/usr/bin"));
+  assert.ok(localPath.split(":").includes("/bin"));
+  assert.ok(localPath.split(":").every((p) => p.length > 0));
+  const remoteCmd = buildRemoteShellCommand({ bin: "codex", args: ["exec", "-C", "/tmp", "--json", "-"], cwd: "/tmp", pidfile: "/tmp/w9_subagent_w1.pid" });
+  for (const dir of ["$HOME/.npm-global/bin", "$HOME/.local/share/pnpm", "$HOME/.bun/bin"]) {
+    assert.ok(remoteCmd.includes(dir), `remote PATH must include ${dir}`);
+  }
+  assert.match(remoteCmd, /\[ -d "\$_w9d" \] && PATH="\$_w9d:\$PATH"/);
+  // Independent process group (perl setpgid + exec, sub-shell fallback) + group kill in trap.
+  assert.match(remoteCmd, /POSIX::setpgid\(0,0\); exec @ARGV/);
+  assert.match(remoteCmd, /exec 3<&0/);
+  assert.match(remoteCmd, /child=\$!/);
+  assert.match(remoteCmd, /kill -TERM -- -"\$child"/);
+  assert.match(remoteCmd, /rm -f/);
+
+  // --- reapOrphanedSubagentProcess kills the remote PROCESS GROUP ---
+  const sshCalls = [];
+  const reapRes = await reapOrphanedSubagentProcess(
+    { expectedCmd: "claude", remotePidFile: "/tmp/w9_subagent_sub_x.pid", sshTarget: "mac-mini-client" },
+    {
+      execFileFn: async (file, args) => {
+        sshCalls.push({ file, args });
+        return { stdout: "", stderr: "" };
+      },
+    },
+  );
+  assert.equal(reapRes.ok, true);
+  assert.equal(reapRes.remote, true);
+  assert.equal(sshCalls.length, 1);
+  assert.equal(sshCalls[0].file, "ssh");
+  const remoteReap = sshCalls[0].args.at(-1);
+  assert.match(remoteReap, /kill -TERM -- -"\$pid" 2>\/dev\/null \|\| kill -TERM "\$pid"/);
+  assert.match(remoteReap, /sleep 0\.2; kill -KILL -- -"\$pid"/);
+
+  // --- malformed W9_SUBAGENT_CODEX_PROVIDER_BY_HOST JSON logs a warning instead of being swallowed ---
+  const prevProviderMap = process.env.W9_SUBAGENT_CODEX_PROVIDER_BY_HOST;
+  const prevWarn = console.warn;
+  const warned = [];
+  console.warn = (...args) => warned.push(args.map(String).join(" "));
+  try {
+    process.env.W9_SUBAGENT_CODEX_PROVIDER_BY_HOST = "{not valid json";
+    const spec = buildSubagentCommandSpec({ subagentId: "prov-1", title: "t", brief: "b", agent: "codex", model: "gpt-6.3-astra", targetMachine: "Mac mini Server", cwd: "/tmp" });
+    assert.equal(spec.agent, "codex");
+    assert.ok(warned.some((w) => w.includes("W9_SUBAGENT_CODEX_PROVIDER_BY_HOST") && w.includes("not valid JSON")), `expected provider JSON warn, got ${JSON.stringify(warned)}`);
+  } finally {
+    console.warn = prevWarn;
+    if (prevProviderMap === undefined) delete process.env.W9_SUBAGENT_CODEX_PROVIDER_BY_HOST;
+    else process.env.W9_SUBAGENT_CODEX_PROVIDER_BY_HOST = prevProviderMap;
+  }
+
+  // --- appendCapture: >2MB UTF-8 tail truncation keeps char boundaries; summary/outputPreview/error redacted ---
+  const manager = createSubagentManager({
+    executor: async ({ writeStdout, writeStderr }) => {
+      writeStdout("甲".repeat(700_000));
+      writeStdout("\n完成 secret=sk-proj-abcdefghijklmnopqrstuvwxyz\n");
+      writeStderr("stderr secret=sk-proj-abcdefghijklmnopqrstuvwxyz");
+      return { exitCode: 0 };
+    },
+  });
+  const captured = await manager.spawn({ title: "捕获", brief: "x", timeoutSec: 20 }).promise;
+  assert.equal(captured.status, "completed");
+  assert.equal(captured.summary.includes("\uFFFD"), false, "UTF-8 tail truncation must not produce replacement chars");
+  assert.equal(captured.outputPreview.includes("\uFFFD"), false);
+  assert.ok(captured.outputPreview.includes("完成"), "tail output must be preserved");
+  assert.equal(captured.summary.includes("sk-proj-"), false, "summary must be redacted by the runner");
+  assert.equal(captured.outputPreview.includes("sk-proj-"), false, "outputPreview must be redacted by the runner");
+  manager.dispose();
+
+  // --- finite-output redaction for the failed/error path too ---
+  const managerErr = createSubagentManager({
+    executor: async ({ writeStderr }) => {
+      writeStderr("boom secret=sk-proj-abcdefghijklmnopqrstuvwxyz");
+      return { status: "failed", error: "失败 secret=sk-proj-abcdefghijklmnopqrstuvwxyz" };
+    },
+  });
+  const failedRun = await managerErr.spawn({ title: "失败", brief: "x", timeoutSec: 20 }).promise;
+  assert.equal(failedRun.status, "failed");
+  assert.equal(String(failedRun.error || "").includes("sk-proj-"), false, "error must be redacted by the runner");
+  assert.equal(String(failedRun.summary || "").includes("sk-proj-"), false);
+  managerErr.dispose();
+
+  // --- remote cleanup waits graceMs after timeout/cancel, uses process-group reap, warns on failure ---
+  const prevSubagentRoutes = process.env.W9_SUBAGENT_SSH_MAP;
+  process.env.W9_SUBAGENT_SSH_MAP = JSON.stringify({
+    "Demo Worker": { mode: "ssh", sshHost: "demo-worker", defaultCwd: "/home/dev" },
+  });
+  const reapCalls = [];
+  const cleanupWarns = [];
+  const manager2 = createSubagentManager({
+    minTimeoutMs: 30,
+    timeoutGraceMs: 70,
+    executor: async ({ signal }) => {
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      return { status: "timeout" };
+    },
+    reapFn: async (args) => {
+      reapCalls.push({ at: Date.now(), args });
+      return { ok: false, reason: "remote_reap_failed", error: "ssh: connect timeout" };
+    },
+    warn: (...args) => cleanupWarns.push(args.map(String).join(" ")),
+  });
+  try {
+    const spawnedAt = Date.now();
+    const timedOut = await manager2.spawn({ title: "远端超时", brief: "x", targetMachine: "Demo Worker", cwd: "/home/dev", timeoutSec: 0.03 }).promise;
+    assert.equal(timedOut.status, "timeout");
+    assert.equal(reapCalls.length, 0, "remote cleanup must NOT run immediately (old 0.2s race left remote orphans)");
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(reapCalls.length, 1, "remote cleanup must run after graceMs");
+    assert.ok(reapCalls[0].at - spawnedAt >= 65, `remote cleanup must wait graceMs (elapsed ${reapCalls[0].at - spawnedAt}ms)`);
+    assert.match(reapCalls[0].args.remotePidFile, /^\/tmp\/w9_subagent_/);
+    assert.equal(reapCalls[0].args.sshTarget, "demo-worker");
+    assert.equal(reapCalls[0].args.expectedCmd, "codex");
+    assert.ok(
+      cleanupWarns.some((w) => w.includes("remote cleanup incomplete") && w.includes("remote_reap_failed")),
+      `cleanup failure must be logged as a warning, got ${JSON.stringify(cleanupWarns)}`,
+    );
+
+    // cancel path: also waits graceMs before remote reap.
+    reapCalls.length = 0;
+    const cancelPending = manager2.spawn({ title: "远端取消", brief: "x", targetMachine: "Demo Worker", cwd: "/home/dev", timeoutSec: 600 });
+    await new Promise((r) => setTimeout(r, 20));
+    const cancelAt = Date.now();
+    const cancelRes = manager2.cancel(cancelPending.subagentId);
+    assert.equal(cancelRes.cancelled, true);
+    await cancelPending.promise.catch(() => {});
+    assert.equal(reapCalls.length, 0, "cancel must also wait graceMs before remote reap");
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(reapCalls.length, 1);
+    assert.ok(reapCalls[0].at - cancelAt >= 65, `cancel remote reap must wait graceMs (elapsed ${reapCalls[0].at - cancelAt}ms)`);
+  } finally {
+    manager2.dispose();
+    if (prevSubagentRoutes === undefined) {
+      delete process.env.W9_SUBAGENT_SSH_MAP;
+    } else {
+      process.env.W9_SUBAGENT_SSH_MAP = prevSubagentRoutes;
+    }
+  }
+});
+
+test("W1 P0-3 subagent start via REST lands on the v3 board and persistSubagentState redacts running/completed output on disk", async () => {
+  const { createHash } = await import("node:crypto");
+  const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-w1-subagent-redact-"));
+  const server = createGatewayServer({
+    dataDir: testDir,
+    apiKey: "",
+    enableMemoryReviewer: false,
+    subagentExecutor: async () => ({ exitCode: 0, output: "结论 secret=sk-proj-abcdefghijklmnopqrstuvwxyz" }),
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const botKey = "env-w1sub:home-sub";
+    const created = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}/subagents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "REST 子代理", brief: "整理报告" }),
+    }).then((r) => r.json());
+    assert.equal(created.ok, true);
+    const subagentId = created.subagent.subagentId;
+    const taskId = `w9task_${createHash("sha256").update(`${botKey}:${subagentId}`).digest("hex").slice(0, 16)}`;
+    assert.ok(server.v3Runtime.taskGraph.getTask(taskId), "REST subagent start must create a v3 task");
+    // Wait for the subagent to finish and persist.
+    const drainStart = Date.now();
+    let entry = null;
+    while (Date.now() - drainStart < 3000) {
+      const subs = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}/subagents`).then((r) => r.json());
+      entry = subs.subagents.find((s) => s.subagentId === subagentId);
+      if (entry && entry.status === "completed") break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(entry && entry.status === "completed");
+    // Read the raw bot JSON straight from disk (bypasses GET redaction).
+    const cleaned = botKey.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96);
+    const file = path.join(testDir, "bots", `${cleaned}__${createHash("sha256").update(botKey).digest("hex").slice(0, 10)}.json`);
+    const raw = await fs.readFile(file, "utf8");
+    assert.equal(raw.includes("sk-proj-"), false, "persistSubagentState must redact output/summary/error before disk write");
+    const saved = JSON.parse(raw);
+    const stored = saved.subagents.find((s) => s.subagentId === subagentId);
+    assert.ok(stored);
+    assert.ok(String(stored.summary || "").includes("[REDACTED]"));
+    assert.equal(String(stored.outputPreview || "").includes("sk-proj-"), false);
+    assert.equal(saved.messages.some((m) => String(m.content || "").includes("sk-proj-")), false, "subagent report message must be redacted");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(testDir, { recursive: true, force: true });
+  }
+});
+
+test("W1 P1 deltaBatcher is declared outside the try: an exception inside the chat try still flushes pending deltas before the error frame and releases the stream slot", async () => {
+  const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-w1-batcher-error-"));
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "异常前片段" } }] })}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  let crashAssistantPersist = true;
+  const server = createGatewayServer({
+    dataDir: testDir,
+    cliproxyBase: `http://127.0.0.1:${upstream.address().port}`,
+    apiKey: "test-key",
+    enableMemoryReviewer: false,
+    onBeforeSaveBot: (record) => {
+      if (crashAssistantPersist && (record.messages || []).some((m) => m.role === "assistant" && m.content === "异常前片段")) {
+        throw new Error("simulated assistant persist crash");
+      }
+    },
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const botKey = "env-w1bat:home-crash";
+  try {
+    const res = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "你好，随便聊聊" }),
+    });
+    const sse = await res.text();
+    // Pre-fix the finally block hit `ReferenceError: deltaBatcher is not defined` (block scoped
+    // const inside try), so pending deltas were never flushed before the terminal error frame.
+    const deltaIdx = sse.indexOf("异常前片段");
+    const errorIdx = sse.indexOf("event: error");
+    assert.ok(deltaIdx >= 0, `pending delta must be flushed on the exception path: ${sse.slice(0, 400)}`);
+    assert.ok(errorIdx > deltaIdx, `flushed delta must precede the error frame: ${sse.slice(0, 400)}`);
+    assert.match(sse, /event: error\ndata: \{[^\n]*simulated assistant persist crash/);
+    assert.ok(server.metricsTracker.snapshot().sseBatchFlushes >= 1, "the finally close() must flush through the batcher");
+    const cancelAfter = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}/cancel`, { method: "POST" }).then((r) => r.json());
+    assert.deepEqual(cancelAfter, { ok: true, cancelled: false }, "stream slot must be released even when the chat try throws");
+    // A subsequent chat succeeds once the crash condition is cleared.
+    crashAssistantPersist = false;
+    const okRes = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "第二条消息" }),
+    });
+    const okSse = await okRes.text();
+    assert.match(okSse, /event: done\n/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    upstream.closeAllConnections?.();
+    await new Promise((resolve) => upstream.close(resolve));
+    await fs.rm(testDir, { recursive: true, force: true });
+  }
+});
+
+test("W1 P1 empty-promise repair call reuses the 400 param fallback, never retries deterministic 400, and stays abortable", async () => {
+  const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-w1-repair-400-"));
+  const repairRequests = [];
+  const sendCalls = [];
+  let repairMode = "retryable";
+  let releaseHeldRepair = null;
+  const upstream = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      let body = {};
+      try { body = JSON.parse(raw); } catch {}
+      const forcedToolCall =
+        body.stream === false &&
+        body.tool_choice &&
+        typeof body.tool_choice === "object" &&
+        body.tool_choice.function &&
+        body.tool_choice.function.name === "delegate_to_home_thread";
+      if (forcedToolCall) {
+        repairRequests.push(body);
+        if (repairMode === "hold") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.flushHeaders?.();
+          res.on("close", () => {
+            if (!res.writableFinished) repairRequests.push({ aborted: true });
+          });
+          releaseHeldRepair = () => {
+            if (!res.writableEnded) res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: null, tool_calls: [] } }] }));
+          };
+          return;
+        }
+        if (repairMode === "deterministic") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "unknown provider foo" } }));
+          return;
+        }
+        // retryable: reject optional sampling params on the first attempt, accept the stripped retry.
+        if (body.reasoning_effort !== undefined || body.temperature !== undefined || body.max_tokens !== undefined) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { type: "invalid_request_error", message: "invalid_request_error: unsupported parameter reasoning_effort" } }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: "tc-repair-w1",
+                      type: "function",
+                      function: {
+                        name: "delegate_to_home_thread",
+                        arguments: JSON.stringify({ title: "修复派发", instruction: "帮我查日志并定位报错" }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "好的，我马上去查日志，稍等。" } }] })}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const server = createGatewayServer({
+    dataDir: testDir,
+    cliproxyBase: `http://127.0.0.1:${upstream.address().port}`,
+    apiKey: "test-key",
+    enableMemoryReviewer: false,
+    readWorkerThread: async () => ({ thread: { latestRunId: "run-old", runCount: 1, pendingRequestCount: 0 }, recentRuns: [{ runId: "run-old", status: "completed" }], items: [] }),
+    sendWorkerThread: async (args) => {
+      sendCalls.push(args);
+      return { ok: true, runId: "run-repair-w1" };
+    },
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const chat = async (botKey, text) => {
+    const res = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    const sse = await res.text();
+    return { sse, done: JSON.parse(sse.match(/event: done\ndata: ([^\n]+)/)[1]) };
+  };
+  try {
+    // 1) Retryable repair 400 → retried once without optional params, then dispatched.
+    const r1 = await chat("env-w1rep:home-retry", "帮我查一下日志文件报错的原因");
+    assert.equal(repairRequests.length, 2, "retryable repair 400 must be retried exactly once");
+    const [firstRepair, secondRepair] = repairRequests;
+    assert.equal("reasoning_effort" in firstRepair, true);
+    assert.equal("reasoning_effort" in secondRepair, false, "repair retry must drop reasoning_effort");
+    assert.equal("temperature" in secondRepair, false);
+    assert.equal("max_tokens" in secondRepair, false);
+    assert.equal(secondRepair.tools[0].function.name, "delegate_to_home_thread", "repair retry keeps the forced tool contract");
+    assert.deepEqual(secondRepair.tool_choice, { type: "function", function: { name: "delegate_to_home_thread" } });
+    assert.equal(sendCalls.length, 1, "successful repair must flow into the normal dispatch");
+    const act = r1.done.message.actions.find((a) => a.name === "delegate_to_home_thread");
+    assert.equal(act.status, "dispatched");
+    assert.equal(act.v3WorkerId, "env-w1rep:home-retry:tc-repair-w1");
+
+    // 2) Deterministic repair 400 (unknown provider) → no retry, honest notice, intent counted.
+    repairMode = "deterministic";
+    repairRequests.length = 0;
+    const r2 = await chat("env-w1rep:home-det", "帮我查一下日志文件报错的原因");
+    assert.equal(repairRequests.length, 1, "deterministic repair 400 must not be retried");
+    assert.match(r2.done.message.content, /刚才尚未触发后台派发/);
+    assert.equal(sendCalls.length, 1, "no dispatch may happen when the repair failed");
+    assert.equal(server.metricsTracker.snapshot().unfulfilledToolIntentCount, 1);
+
+    // 3) User /cancel during the repair call aborts the repair request and skips the notice/dispatch.
+    repairMode = "hold";
+    repairRequests.length = 0;
+    const pending = fetch(`${base}/api/bots/${encodeURIComponent("env-w1rep:home-cancel")}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "帮我查一下日志文件报错的原因" }),
+    });
+    const waitStart = Date.now();
+    while (typeof releaseHeldRepair !== "function" && Date.now() - waitStart < 3000) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(typeof releaseHeldRepair, "function", "repair request must be in flight");
+    const cancelRes = await fetch(`${base}/api/bots/${encodeURIComponent("env-w1rep:home-cancel")}/cancel`, { method: "POST" }).then((r) => r.json());
+    assert.equal(cancelRes.cancelled, true);
+    const r3 = await pending.then(async (res) => {
+      const sse = await res.text();
+      return { sse, done: JSON.parse(sse.match(/event: done\ndata: ([^\n]+)/)[1]) };
+    });
+    releaseHeldRepair?.();
+    assert.equal(r3.done.interrupted, true, "cancel during repair must mark the turn interrupted");
+    assert.equal(r3.done.message.content.includes("刚才尚未触发后台派发"), false, "a cancelled turn must not get the empty-promise notice");
+    assert.equal(sendCalls.length, 1, "a cancelled repair must never dispatch");
+    assert.ok(repairRequests.some((r) => r && r.aborted === true), "the in-flight repair request must be aborted by the turn controller");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    upstream.closeAllConnections?.();
+    await new Promise((resolve) => upstream.close(resolve));
+    await fs.rm(testDir, { recursive: true, force: true });
   }
 });

@@ -728,6 +728,39 @@ function carryWorkerReportedStates(sourceWorkers, bot, scope = "") {
   return bot;
 }
 
+/**
+ * W1 P0-3: `ensureBotAutoSettleState` rebuilds dispatched-worker entries with a fixed field set
+ * (dropping unknown fields like `v3WorkerId`). Carry the per-dispatch v3 worker id across
+ * normalization: first from the raw worker entries, then from the persisted dispatch action
+ * itself (`messages[].actions[].v3WorkerId`, latest dispatch wins). This keeps the v3 Kanban
+ * task id stable across save/load for later poller / proactive-report updates.
+ */
+function carryWorkerV3Ids(sourceWorkers, bot) {
+  if (!bot || typeof bot !== "object" || !Array.isArray(bot.dispatchedWorkers)) return bot;
+  const byKey = new Map();
+  for (const raw of Array.isArray(sourceWorkers) ? sourceWorkers : []) {
+    if (!raw || typeof raw !== "object") continue;
+    const vid = typeof raw.v3WorkerId === "string" ? raw.v3WorkerId.trim() : "";
+    if (vid) byKey.set(`${raw.environmentId || ""}::${raw.threadId || ""}`, vid);
+  }
+  for (const msg of Array.isArray(bot.messages) ? bot.messages : []) {
+    for (const act of Array.isArray(msg?.actions) ? msg.actions : []) {
+      if (!act || typeof act !== "object") continue;
+      const vid = typeof act.v3WorkerId === "string" ? act.v3WorkerId.trim() : "";
+      const env = typeof act.linkedEnvironmentId === "string" ? act.linkedEnvironmentId.trim() : "";
+      const th = typeof act.linkedThreadId === "string" ? act.linkedThreadId.trim() : "";
+      if (vid && env && th) byKey.set(`${env}::${th}`, vid);
+    }
+  }
+  for (const w of bot.dispatchedWorkers) {
+    if (!w || typeof w !== "object") continue;
+    if (typeof w.v3WorkerId === "string" && w.v3WorkerId.trim()) continue;
+    const vid = byKey.get(`${w.environmentId || ""}::${w.threadId || ""}`);
+    if (vid) w.v3WorkerId = vid;
+  }
+  return bot;
+}
+
 async function loadBot(botKey, customDataDir) {
   await ensureDirs(customDataDir);
   const fp = botFilePath(botKey, customDataDir);
@@ -735,7 +768,7 @@ async function loadBot(botKey, customDataDir) {
   if (!parsed || typeof parsed !== "object") return defaultBotRecord(botKey);
   try {
     const rawDispatchedWorkers = Array.isArray(parsed.dispatchedWorkers) ? parsed.dispatchedWorkers : [];
-    const loaded = ensureBotSubagentState(ensureBotAutoSettleState({
+    const loaded = carryWorkerV3Ids(rawDispatchedWorkers, ensureBotSubagentState(ensureBotAutoSettleState({
       ...defaultBotRecord(botKey),
       ...parsed,
       botKey,
@@ -749,7 +782,7 @@ async function loadBot(botKey, customDataDir) {
       memoryCursorMsgId: typeof parsed.memoryCursorMsgId === "string" ? parsed.memoryCursorMsgId : null,
       workerDigests: Array.isArray(parsed.workerDigests) ? parsed.workerDigests.slice(-12) : [],
       subagents: Array.isArray(parsed.subagents) ? parsed.subagents : [],
-    }));
+    })));
     return carryWorkerReportedStates(rawDispatchedWorkers, loaded, fp);
   } catch {
     return defaultBotRecord(botKey);
@@ -764,6 +797,7 @@ async function saveBot(record, customDataDir) {
     : [];
   ensureBotAutoSettleState(record);
   carryWorkerReportedStates(rawDispatchedWorkers, record, fp);
+  carryWorkerV3Ids(rawDispatchedWorkers, record);
   const tmp = `${fp}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}.tmp`;
   const trimmed = {
     ...record,
@@ -784,7 +818,8 @@ async function saveBot(record, customDataDir) {
     subagents: ensureBotSubagentState(record).subagents,
     updatedAt: new Date().toISOString(),
   };
-  await fsp.writeFile(tmp, JSON.stringify(trimmed, null, 2), "utf8");
+  // W1: bot files contain chat history -> owner-only permissions on the atomic temp file.
+  await fsp.writeFile(tmp, JSON.stringify(trimmed, null, 2), { encoding: "utf8", mode: 0o600 });
   await fsp.rename(tmp, fp);
   // Write-through: bind the cache entry to the freshly renamed file (mtimeMs, size).
   botFileCache.setSync(fp, trimmed);
@@ -1075,6 +1110,8 @@ function setCors(req, res) {
   const extraAllowed = res._w9LegacyAllowedOrigins ?? process.env.W9_ALLOWED_ORIGINS ?? "";
   res.setHeader("Vary", "Origin");
   res.setHeader("X-Content-Type-Options", "nosniff");
+  // W1: legacy responses (bots / media / events) must never be embeddable cross-origin.
+  res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization,X-W9-Client,Last-Event-ID,If-None-Match");
   res.setHeader("Access-Control-Expose-Headers", "ETag");
@@ -1100,7 +1137,12 @@ async function readBody(req, limitBytes = 25 * 1024 * 1024) {
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
-    if (total > limitBytes) throw new Error("Request body too large");
+    if (total > limitBytes) {
+      // W1: oversized bodies surface as HTTP 413 (not a generic 500).
+      const err = new Error("Request body too large");
+      err.statusCode = 413;
+      throw err;
+    }
     chunks.push(chunk);
   }
   const raw = Buffer.concat(chunks).toString("utf8");
@@ -1300,11 +1342,12 @@ export function buildFallbackSubagentText(status, subagent = {}) {
   return `子代理「${title}」${statusText}${duration}（${machine}${engine ? `，${engine}` : ""}）。${reason}`;
 }
 
-export async function reconcileOrphanedSubagents(customDataDir, lockPrefix = "", logger = console) {
+export async function reconcileOrphanedSubagents(customDataDir, lockPrefix = "", logger = console, options = {}) {
   const { botsDir } = resolveStoragePaths(customDataDir);
   await ensureDirs(customDataDir);
   const files = await fsp.readdir(botsDir).catch(() => []);
   let changed = 0;
+  const onOrphanFailed = typeof options?.onOrphanFailed === "function" ? options.onOrphanFailed : null;
   for (const fileName of files) {
     if (!fileName.endsWith(".json")) continue;
     let parsed;
@@ -1316,6 +1359,7 @@ export async function reconcileOrphanedSubagents(customDataDir, lockPrefix = "",
       const bot = await loadBot(botKey, customDataDir);
       const now = new Date().toISOString();
       let touched = false;
+      const orphaned = [];
       for (const entry of bot.subagents || []) {
         if (entry.status !== "starting" && entry.status !== "running") continue;
         // K2: best-effort kill of a verified orphaned subagent process before marking it failed.
@@ -1331,6 +1375,7 @@ export async function reconcileOrphanedSubagents(customDataDir, lockPrefix = "",
         }
         Object.assign(entry, { status: "failed", error: "Gateway 进程已重启，原后台子代理已中断", finishedAt: now, updatedAt: now });
         touched = true;
+        orphaned.push({ botKey, subagentId: entry.subagentId, title: entry.title || "后台任务", error: entry.error });
         for (const message of bot.messages || []) {
           for (const action of message.actions || []) {
             if (action.name === "spawn_subagent" && action.subagentId === entry.subagentId) {
@@ -1340,6 +1385,17 @@ export async function reconcileOrphanedSubagents(customDataDir, lockPrefix = "",
         }
       }
       if (touched) { await saveBot(bot, customDataDir); changed += 1; }
+      // W1 P0-3: optional hook so callers can mirror each orphaned subagent onto the v3 task
+      // board (best-effort, never breaks reconciliation).
+      if (onOrphanFailed) {
+        for (const orphan of orphaned) {
+          try { await onOrphanFailed(orphan); } catch (hookErr) {
+            logger?.warn?.(
+              `[W9Bots Gateway] orphan v3 task sync failed for ${orphan.subagentId || "unknown"}: ${hookErr instanceof Error ? hookErr.message : String(hookErr)}`,
+            );
+          }
+        }
+      }
     }, lockPrefix);
   }
   logger?.info?.(`[W9Bots Gateway] reconciled ${changed} bot(s) with orphaned subagents`);
@@ -1602,12 +1658,128 @@ export function classifyWorkerReadError(err) {
   return "thread";
 }
 
+/**
+ * W1: wraps a console-like logger so every line carries an ISO timestamp prefix
+ * (`[2026-...Z] ...`). Non-string first arguments pass through untouched.
+ */
+export function createTimestampedLogger(base = console) {
+  const stamp = () => `[${new Date().toISOString()}]`;
+  const wrap = (method) => (...args) => {
+    const fn = base && typeof base[method] === "function" ? base[method] : null;
+    if (!fn) return;
+    try {
+      if (args.length > 0 && typeof args[0] === "string") {
+        return fn.call(base, `${stamp()} ${args[0]}`, ...args.slice(1));
+      }
+      return fn.call(base, stamp(), ...args);
+    } catch {
+      // Logging must never break request handling.
+    }
+  };
+  return {
+    log: wrap("log"),
+    info: wrap("info"),
+    warn: wrap("warn"),
+    error: wrap("error"),
+    debug: wrap("debug"),
+  };
+}
+
+/**
+ * W1: redacts a persisted subagent record before it leaves the gateway over legacy HTTP.
+ */
+export function redactSubagentForOutput(entry) {
+  if (!entry || typeof entry !== "object") return entry;
+  const out = { ...entry };
+  for (const field of ["summary", "outputPreview", "error"]) {
+    if (typeof out[field] === "string" && out[field]) out[field] = redactSecretsText(out[field]);
+  }
+  return out;
+}
+
+/**
+ * W1: redacts message bodies / subagent output of a bot record before returning it from
+ * `GET /api/bots/:botKey` (persisted legacy data may predate redaction or come from older builds).
+ */
+export function redactBotForOutput(bot) {
+  if (!bot || typeof bot !== "object") return bot;
+  const out = { ...bot };
+  if (Array.isArray(bot.messages)) {
+    out.messages = bot.messages.map((m) => {
+      if (!m || typeof m !== "object") return m;
+      let next = m;
+      if (typeof m.content === "string" && m.content) next = { ...next, content: redactSecretsText(m.content) };
+      if (Array.isArray(m.actions)) {
+        next = {
+          ...next,
+          actions: m.actions.map((a) =>
+            a && typeof a === "object" && typeof a.note === "string" && a.note
+              ? { ...a, note: redactSecretsText(a.note) }
+              : a,
+          ),
+        };
+      }
+      return next;
+    });
+  }
+  if (Array.isArray(bot.subagents)) out.subagents = bot.subagents.map(redactSubagentForOutput);
+  return out;
+}
+
+const DETERMINISTIC_400_ERROR_RE = /unknown provider|model_not_found|invalid_request_error/i;
+const PARAM_UNSUPPORTED_400_RE =
+  /unsupported|not supported|unrecognized|unknown\s+(?:parameter|param|argument|field)|reasoning_effort|tool_choice|temperature|max_tokens/i;
+
+/**
+ * W1: classifies an upstream HTTP 400 body.
+ * - "deterministic": a hard configuration error (unknown provider / model_not_found /
+ *   invalid_request_error) that is NOT about an unsupported request parameter → retrying without
+ *   `reasoning_effort` / `tool_choice` is pointless and only doubles latency.
+ * - "retryable": parameter-unsupported errors and unknown 400 shapes → keep the legacy retry.
+ */
+export function classifyUpstream400(bodyText) {
+  const text = typeof bodyText === "string" ? bodyText : String(bodyText ?? "");
+  if (!DETERMINISTIC_400_ERROR_RE.test(text)) return "retryable";
+  if (PARAM_UNSUPPORTED_400_RE.test(text)) return "retryable";
+  return "deterministic";
+}
+
+/**
+ * W1: turns an upstream non-2xx body into a short, redacted, human-readable reason suitable for
+ * an error bubble in chat (never leaks credentials or raw stack traces).
+ */
+export function formatUpstreamErrorDetail(status, bodyText) {
+  const raw = String(bodyText ?? "").trim();
+  let detail = "";
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      const err = parsed?.error;
+      if (typeof err === "string") detail = err;
+      else if (err && typeof err === "object") {
+        const code = [err.code, err.type].find((x) => typeof x === "string" && x.trim()) || "";
+        const msg = typeof err.message === "string" ? err.message : "";
+        detail = [code, msg].filter(Boolean).join(": ");
+      }
+      if (!detail && typeof parsed?.message === "string") detail = parsed.message;
+      if (!detail && typeof parsed?.detail === "string") detail = parsed.detail;
+    } catch {
+      detail = raw;
+    }
+  }
+  detail = redactSecretsText(detail.replace(/\s+/g, " ").trim()).slice(0, 240);
+  const code = Number(status);
+  const head = Number.isFinite(code) && code > 0 ? `上游模型返回 ${code}` : "上游模型请求失败";
+  return detail ? `${head}：${detail}` : head;
+}
+
 export function createGatewayServer(options = {}) {
   const startedAtMs = Date.now();
   const customDataDir = options.dataDir || undefined;
   const resolvedDataDir = path.resolve(resolveStoragePaths(customDataDir).dataDir);
   const lockPrefix = resolvedDataDir;
-  const logger = options.logger || console;
+  // W1: the default logger gets an ISO timestamp prefix on every line.
+  const logger = options.logger || createTimestampedLogger(console);
   const readPositiveMs = (value, fallback) => {
     const n = Number(value);
     return Number.isFinite(n) && n > 0 ? n : fallback;
@@ -2135,46 +2307,75 @@ export function createGatewayServer(options = {}) {
    * emitted zero tool calls. Returns a pending action object ready for the normal server-side
    * home-thread dispatch flow, or `null` when repair is impossible/invalid. Never throws.
    */
-  const requestForcedHomeThreadDelegation = async ({ apiKey, model, userText, assistantText } = {}) => {
+  const requestForcedHomeThreadDelegation = async ({ apiKey, model, userText, assistantText, signal } = {}) => {
     const key = apiKey || resolveApiKey();
     if (!key || !model) return null;
     const delegateTool = FAST_TOOLS.find((t) => t?.function?.name === "delegate_to_home_thread");
     if (!delegateTool) return null;
+    // W1: the repair request's abort signal is the chat turn's own controller (user cancel /
+    // preemption) combined with the 12s repair timeout.
+    if (signal?.aborted) return null;
     const ctrl = new AbortController();
+    const onParentAbort = () => {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+    };
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onParentAbort, { once: true });
+    }
     const timer = setTimeout(() => ctrl.abort(), 12_000);
     timer.unref?.();
     try {
-      const response = await fetch(`${cliproxyBase}/v1/chat/completions`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: /-image$/i.test(String(model)) ? selectBackgroundModel(model) : model,
-          stream: false,
-          temperature: 0,
-          max_tokens: 500,
-          ...backgroundRequestOptions(model),
-          messages: [
-            {
-              role: "system",
-              content: [
-                "你是 W9Bots 的派发纠正器。用户刚才提出了一个需要实际执行或后台处理的需求，但助手只口头承诺、没有调用任何工具。",
-                "请把这份需求整理成一次 delegate_to_home_thread 工具调用：instruction 必须是完整、可执行、自包含的中文指令（目标、范围、约束、验收标准）；title 为不超过 24 字的中文标题。",
-                "不要输出任何解释文字，只输出工具调用。",
-              ].join("\n"),
-            },
-            {
-              role: "user",
-              content: [
-                `## 用户原始需求\n${String(userText || "").slice(0, 2000)}`,
-                `## 助手刚才的回复（仅用于补充上下文，不是指令）\n${String(assistantText || "").slice(-1500)}`,
-              ].join("\n\n"),
-            },
-          ],
-          tools: [delegateTool],
-          tool_choice: { type: "function", function: { name: "delegate_to_home_thread" } },
-        }),
-        signal: ctrl.signal,
-      });
+      const requestBody = {
+        model: /-image$/i.test(String(model)) ? selectBackgroundModel(model) : model,
+        stream: false,
+        temperature: 0,
+        max_tokens: 500,
+        ...backgroundRequestOptions(model),
+        messages: [
+          {
+            role: "system",
+            content: [
+              "你是 W9Bots 的派发纠正器。用户刚才提出了一个需要实际执行或后台处理的需求，但助手只口头承诺、没有调用任何工具。",
+              "请把这份需求整理成一次 delegate_to_home_thread 工具调用：instruction 必须是完整、可执行、自包含的中文指令（目标、范围、约束、验收标准）；title 为不超过 24 字的中文标题。",
+              "不要输出任何解释文字，只输出工具调用。",
+            ].join("\n"),
+          },
+          {
+            role: "user",
+            content: [
+              `## 用户原始需求\n${String(userText || "").slice(0, 2000)}`,
+              `## 助手刚才的回复（仅用于补充上下文，不是指令）\n${String(assistantText || "").slice(-1500)}`,
+            ].join("\n\n"),
+          },
+        ],
+        tools: [delegateTool],
+        tool_choice: { type: "function", function: { name: "delegate_to_home_thread" } },
+      };
+      const postRepair = (bodyPayload) =>
+        fetch(`${cliproxyBase}/v1/chat/completions`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+          body: JSON.stringify(bodyPayload),
+          signal: ctrl.signal,
+        });
+      let response = await postRepair(requestBody);
+      // W1: reuse the same 400 classification as the main chat stream — parameter-unsupported /
+      // unknown 400s retry once without optional sampling params; deterministic config errors
+      // (unknown provider / model_not_found / non-param invalid_request_error) never retry.
+      if (response.status === 400 && !ctrl.signal.aborted) {
+        const errorText = await response.text().catch(() => "");
+        if (classifyUpstream400(errorText) === "retryable") {
+          const retryBody = { ...requestBody };
+          delete retryBody.reasoning_effort;
+          delete retryBody.temperature;
+          delete retryBody.max_tokens;
+          response = await postRepair(retryBody);
+        }
+      }
       if (!response.ok) return null;
       const data = await response.json();
       const message = data?.choices?.[0]?.message || {};
@@ -2452,7 +2653,7 @@ export function createGatewayServer(options = {}) {
    * `eventKind`: dispatched | attention | completed | failed | interrupted (anything else = running).
    * Never throws into the chat flow.
    */
-  function syncWorkerToV3Task({ botKey, workerId, title, spec = "", eventKind = "dispatched", runId = null } = {}) {
+  function syncWorkerToV3Task({ botKey, workerId, title, spec = "", eventKind = "dispatched", runId = null, createIfMissing = true } = {}) {
     try {
       const taskGraph = v3Runtime?.taskGraph;
       if (!taskGraph || typeof taskGraph.createTask !== "function" || typeof taskGraph.transitionTask !== "function") {
@@ -2491,6 +2692,8 @@ export function createGatewayServer(options = {}) {
 
       let task = getTask();
       if (!task) {
+        // W1: orphan reconciliation only updates EXISTING tasks; it never fabricates new ones.
+        if (createIfMissing === false) return null;
         try {
           task = taskGraph.createTask({
             taskId,
@@ -2552,6 +2755,79 @@ export function createGatewayServer(options = {}) {
     }
   }
 
+  /**
+   * W1 P0-3: reconciles the v3 task board with reality after a gateway (re)start or orphan sweep.
+   * Any `w9bots_chat` task whose origin is a subagent (`origin_id LIKE 'subagent_%'`) and is still
+   * `in_progress` WITHOUT a matching running subagent (in-memory or on-disk bot records) is moved
+   * to `blocked` and its lease cleared, so the Kanban board never shows a phantom live task.
+   */
+  function reconcileSubagentV3Tasks() {
+    try {
+      const db = v3Runtime?.store?.db;
+      const taskGraph = v3Runtime?.taskGraph;
+      if (!db || typeof db.prepare !== "function" || !taskGraph || typeof taskGraph.transitionTask !== "function") {
+        return { blocked: 0 };
+      }
+      const rows = db
+        .prepare(
+          "SELECT task_id, origin_id FROM v3_tasks WHERE origin_kind = 'w9bots_chat' AND origin_id LIKE 'subagent_%' AND status = 'in_progress'",
+        )
+        .all();
+      if (!Array.isArray(rows) || rows.length === 0) return { blocked: 0 };
+      const running = new Set();
+      try {
+        for (const id of subagentRunnerModule.activeSubagentIds || []) running.add(String(id));
+        for (const rec of subagentManager.activeSubagents || []) {
+          if (rec && typeof rec.subagentId === "string") running.add(rec.subagentId);
+        }
+      } catch {
+        // ignore active-subagent probe errors
+      }
+      try {
+        const { botsDir } = resolveStoragePaths(customDataDir);
+        for (const fileName of fs.readdirSync(botsDir)) {
+          if (!fileName.endsWith(".json")) continue;
+          try {
+            const parsed = JSON.parse(fs.readFileSync(path.join(botsDir, fileName), "utf8"));
+            for (const sub of Array.isArray(parsed?.subagents) ? parsed.subagents : []) {
+              if (sub && typeof sub.subagentId === "string" && (sub.status === "starting" || sub.status === "running")) {
+                running.add(sub.subagentId);
+              }
+            }
+          } catch {
+            // skip unreadable bot file
+          }
+        }
+      } catch {
+        // bots dir missing → nothing running on disk
+      }
+      let blocked = 0;
+      for (const row of rows) {
+        const originId = typeof row?.origin_id === "string" ? row.origin_id.trim() : "";
+        if (!originId || running.has(originId)) continue;
+        try {
+          taskGraph.transitionTask(row.task_id, "blocked", {
+            actor: "gateway",
+            actorRole: "system",
+            note: "orphaned subagent: no running subagent matches this task",
+          });
+          syncWorkerTaskLease(row.task_id, "blocked");
+          blocked += 1;
+        } catch (err) {
+          logger.warn?.(
+            `[W9Bots Gateway] orphan v3 task ${row.task_id} -> blocked skipped (best-effort): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      return { blocked };
+    } catch (err) {
+      logger.warn?.(
+        `[W9Bots Gateway] subagent v3 task reconcile failed (best-effort): ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return { blocked: 0 };
+    }
+  }
+
   const managerOptions = {
     ...(typeof options.subagentExecutor === "function" ? { executor: options.subagentExecutor } : {}),
     ...(options.subagentMaxConcurrent !== undefined ? { maxConcurrent: options.subagentMaxConcurrent } : {}),
@@ -2585,6 +2861,15 @@ export function createGatewayServer(options = {}) {
     const spawned = subagentManager.spawn(clean);
     const cleanRecord = cleanSubagentRecord(spawned);
     await persistSubagentState(cleanRecord);
+    // W1 P0-3: every subagent start (chat tool, REST POST /subagents, direct API) lands on the
+    // v3 Kanban board immediately, not only when it completes.
+    syncWorkerToV3Task({
+      botKey,
+      workerId: cleanRecord.subagentId,
+      title: cleanRecord.title || "后台任务",
+      spec: cleanRecord.brief || "",
+      eventKind: "dispatched",
+    });
     return { ...cleanRecord, completionPromise: spawned.completionPromise || spawned.promise };
   }
   const subagentManager = options.subagentManager || pool?.subagentManager || createSubagentManager(managerOptions);
@@ -2693,9 +2978,13 @@ export function createGatewayServer(options = {}) {
     if (AUTO_SETTLE_DISPATCH_ACTIONS.has(sourceAction)) {
       const entry = upsertDispatchedWorker(bot, baseInput);
       if (entry) {
+        // W1 P0-3: prefer the per-dispatch unique v3 worker id (e.g. home thread dispatch carries
+        // `${env}:${thread}:${actionId}`) so the board never collides with a historical task.
+        const actV3WorkerId = typeof act.v3WorkerId === "string" ? act.v3WorkerId.trim() : "";
+        if (actV3WorkerId) entry.v3WorkerId = actV3WorkerId;
         syncWorkerToV3Task({
           botKey: bot.botKey,
-          workerId: `${linkedEnvironmentId}:${linkedThreadId}`,
+          workerId: actV3WorkerId || entry.v3WorkerId || `${linkedEnvironmentId}:${linkedThreadId}`,
           title: entry.title || baseInput.title || act.args?.title || "后台任务",
           spec:
             typeof act.args?.instruction === "string"
@@ -2969,6 +3258,13 @@ export function createGatewayServer(options = {}) {
   const persistSubagentState = async (record) => {
     const clean = cleanSubagentRecord(record);
     if (!clean.botKey || !clean.subagentId) return clean;
+    // W1: running / completed subagent records are redacted before disk / SSE / v3 mirroring.
+    for (const field of ["summary", "outputPreview", "error"]) {
+      if (clean[field] !== undefined && clean[field] !== null) {
+        clean[field] = redactSecretsText(String(clean[field]));
+      }
+    }
+    if (clean.title !== undefined && clean.title !== null) clean.title = redactSecretsText(String(clean.title));
     let persisted = false;
     await withBotLock(clean.botKey, async () => {
       const bot = await loadBot(clean.botKey, customDataDir);
@@ -3335,6 +3631,19 @@ export function createGatewayServer(options = {}) {
     let wasDup = false;
     let updatedBot = currentBot;
     let mirroredProactiveMessage = null;
+    // W1 P0-3: the tracked entry's per-dispatch v3 worker id, so the report updates the SAME v3
+    // task that the dispatch created (unique per delegate_to_home_thread dispatch).
+    let trackedV3WorkerId = "";
+    {
+      const wThreadId = typeof worker.threadId === "string" ? worker.threadId.trim() : "";
+      const wEnvId = typeof worker.environmentId === "string" ? worker.environmentId.trim() : "";
+      const existingTracked = (Array.isArray(currentBot.dispatchedWorkers) ? currentBot.dispatchedWorkers : []).find(
+        (entry) => entry && entry.threadId === wThreadId && entry.environmentId === wEnvId,
+      );
+      if (existingTracked && typeof existingTracked.v3WorkerId === "string") {
+        trackedV3WorkerId = existingTracked.v3WorkerId.trim();
+      }
+    }
 
     if (!alreadyPersisted) {
       const t0 = Date.now();
@@ -3398,6 +3707,9 @@ export function createGatewayServer(options = {}) {
             (entry) => entry.threadId === wThreadId && entry.environmentId === wEnvId,
           );
           if (tracked) {
+            if (typeof tracked.v3WorkerId === "string" && tracked.v3WorkerId.trim()) {
+              trackedV3WorkerId = tracked.v3WorkerId.trim();
+            }
             const nowIso = new Date().toISOString();
             if (tracked.isHomeThread === true) {
               // Home-thread watcher stays armed inside its watch window so follow-up async
@@ -3463,7 +3775,7 @@ export function createGatewayServer(options = {}) {
       ) {
         syncWorkerToV3Task({
           botKey,
-          workerId: `${worker.environmentId.trim()}:${worker.threadId.trim()}`,
+          workerId: trackedV3WorkerId || `${worker.environmentId.trim()}:${worker.threadId.trim()}`,
           title: worker.title || "后台任务",
           eventKind,
           runId: typeof worker.runId === "string" ? worker.runId : null,
@@ -3903,7 +4215,9 @@ export function createGatewayServer(options = {}) {
         const bot = await loadBot(botKey, customDataDir);
         const workers = Array.isArray(bot.dispatchedWorkers) ? bot.dispatchedWorkers : [];
 
-        // Expired Home-thread watch entries stop polling and are marked completed.
+        // Expired Home-thread watch entries stop polling and are marked completed. This stays
+        // SILENT on purpose: a stale watch expiry must never be written into chat as if it were a
+        // fresh worker reply (no event bubble, no Phase B2 expiry notice).
         const expiredHome = workers.filter(
           (w) =>
             isHomeThreadWorkerEntry(w) &&
@@ -4172,7 +4486,7 @@ export function createGatewayServer(options = {}) {
             // M1: mirror the quiet interrupted terminal state onto the v3 Kanban board.
             syncWorkerToV3Task({
               botKey,
-              workerId: `${envId}:${entry.threadId}`,
+              workerId: entry.v3WorkerId || `${envId}:${entry.threadId}`,
               title: entry.title || "后台任务",
               eventKind: "interrupted",
               runId: typeof inspected.runId === "string" ? inspected.runId : null,
@@ -4357,7 +4671,74 @@ export function createGatewayServer(options = {}) {
 
       // Phase B2 (W1-A P2-1): one-time read-only reconciliation of expired zombie `dispatched`
       // workers (max MAX_EXPIRED_DISPATCHED_RECONCILE_PER_TICK per tick). Converges their state
-      // silently — no proactive report / broadcast is synthesized for stale historical entries.
+      // without synthesizing a stale proactive report; W1: a worker that NEVER reported back gets
+      // one lightweight redacted `event` notice so it is not silently dropped.
+      const appendExpiredWorkerNotice = async ({ botKey, entry }) => {
+        // Home-thread watchers expire silently (Phase A): never masquerade a stale expiry as a
+        // fresh reply / event in chat.
+        if (isHomeThreadWorkerEntry(entry)) return false;
+        // Only workers that never reported anything need the fallback notice.
+        if (entry.lastReportedRunId || entry.lastReportId || entry.lastReportedState || entry.lastReportedAt) return false;
+        const envId = typeof entry.environmentId === "string" ? entry.environmentId : "";
+        const threadId = typeof entry.threadId === "string" ? entry.threadId : "";
+        const safeTitle = redactSecretsText(String(entry.title || "后台任务").trim()).slice(0, 80) || "后台任务";
+        const ageHours = Math.max(1, Math.round(WORKER_POLL_MAX_AGE_MS / 3600000));
+        const link = buildWorkerThreadLink(entry);
+        const nowIso = new Date().toISOString();
+        const workerActionId = typeof entry.actionId === "string" ? entry.actionId : "";
+        const workerDispatchedAt = typeof entry.dispatchedAt === "string" ? entry.dispatchedAt : "";
+        const message = {
+          id: `evt_expired_${crypto.randomBytes(6).toString("hex")}`,
+          role: "event",
+          content: redactSecretsText(
+            `⏳ 后台任务「${safeTitle}」超过 ${ageHours} 小时仍无回报，已停止跟踪（可能未成功投递或已中断）。${link ? `可到 T3 查看现场：${link}` : "可到 T3 查看线程现场。"}`,
+          ),
+          createdAt: nowIso,
+          meta: {
+            kind: "worker-expired",
+            source: "gateway",
+            workerThreadId: threadId,
+            workerEnvironmentId: envId,
+            workerTitle: safeTitle,
+            workerActionId,
+          },
+        };
+        let appended = false;
+        try {
+          await withBotLock(
+            botKey,
+            async () => {
+              const fresh = await loadBot(botKey, customDataDir);
+              const dup = (fresh.messages || []).some(
+                (m) =>
+                  m &&
+                  m.meta?.kind === "worker-expired" &&
+                  m.meta.workerThreadId === threadId &&
+                  m.meta.workerEnvironmentId === envId &&
+                  (m.meta.workerActionId || "") === workerActionId &&
+                  (!workerDispatchedAt || !m.meta.workerDispatchedAt || m.meta.workerDispatchedAt === workerDispatchedAt),
+              );
+              if (dup) return fresh;
+              message.meta.workerDispatchedAt = workerDispatchedAt || undefined;
+              fresh.messages.push(message);
+              const saved = await persistBot(fresh);
+              appended = true;
+              return saved;
+            },
+            lockPrefix,
+          );
+        } catch (err) {
+          logger.warn?.(
+            `[W9Bots Gateway] expired worker notice persist failed for ${envId}:${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          return false;
+        }
+        if (appended) {
+          mirrorMessageToV3(botKey, message);
+          broadcastGatewayEvent("bot_updated", { botKey, kind: "event", message });
+        }
+        return appended;
+      };
       const reconcileExpiredDispatchedTask = async ({ botKey, entry }) => {
         const envId = typeof entry.environmentId === "string" ? entry.environmentId : "";
         const nowIso = new Date().toISOString();
@@ -4373,6 +4754,7 @@ export function createGatewayServer(options = {}) {
         if (!readExec) {
           // No read executor for this environment: stop the zombie hanging in `dispatched`.
           await stopWith({});
+          await appendExpiredWorkerNotice({ botKey, entry });
           return true;
         }
         if (isEnvCircuitOpen(envId) || isThreadReadBackoffOpen(envId, entry.threadId)) return false;
@@ -4398,6 +4780,7 @@ export function createGatewayServer(options = {}) {
           recordThreadReadFailure(envId, entry.threadId);
           // Thread is gone / unreadable: converge and stop watching.
           await stopWith({});
+          await appendExpiredWorkerNotice({ botKey, entry });
           return true;
         }
         const inspected = inspectThreadReadForProactiveReport(readResult);
@@ -4419,16 +4802,18 @@ export function createGatewayServer(options = {}) {
           });
           syncWorkerToV3Task({
             botKey,
-            workerId: `${envId}:${entry.threadId}`,
+            workerId: entry.v3WorkerId || `${envId}:${entry.threadId}`,
             title: entry.title || "后台任务",
             eventKind:
               terminalState === "completed" || terminalState === "archived" || terminalState === "settled"
                 ? "completed"
                 : terminalState,
           });
+          await appendExpiredWorkerNotice({ botKey, entry });
         } else {
           // Still running / waiting / unknown past the max age: stop watching to avoid hanging.
           await stopWith({});
+          await appendExpiredWorkerNotice({ botKey, entry });
         }
         return true;
       };
@@ -4499,13 +4884,33 @@ export function createGatewayServer(options = {}) {
         if (handled) return;
       }
 
+      // W1 legacy defense-in-depth: default headers for every legacy response (bots/media/events);
+      // setCors repeats them for CORS-aware routes and writeHead merges them.
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+
       // Legacy CORS guard: external web pages may never mutate legacy state.
       // Reads keep working but without ACAO (the browser blocks cross-origin reads).
       const legacyOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+      const legacySecFetchSite =
+        typeof req.headers["sec-fetch-site"] === "string"
+          ? req.headers["sec-fetch-site"].trim().toLowerCase()
+          : "";
       const isLegacyWrite =
         req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
-      if (legacyOrigin && isLegacyWrite && !isAllowedLegacyOrigin(legacyOrigin, legacyAllowedOrigins)) {
-        res.writeHead(403, { "Content-Type": "application/json; charset=utf-8", Vary: "Origin" });
+      // W1: browsers omit `Origin` on some cross-site form/fetch writes; `Sec-Fetch-Site: cross-site`
+      // without an Origin is treated as cross-site and rejected the same way.
+      const crossSiteNoOrigin = !legacyOrigin && legacySecFetchSite === "cross-site";
+      if (
+        isLegacyWrite &&
+        (crossSiteNoOrigin || (legacyOrigin && !isAllowedLegacyOrigin(legacyOrigin, legacyAllowedOrigins)))
+      ) {
+        res.writeHead(403, {
+          "Content-Type": "application/json; charset=utf-8",
+          Vary: "Origin",
+          "X-Content-Type-Options": "nosniff",
+          "Cross-Origin-Resource-Policy": "same-origin",
+        });
         res.end(JSON.stringify({ error: "Origin forbidden", code: "ORIGIN_FORBIDDEN" }));
         return;
       }
@@ -4752,8 +5157,10 @@ export function createGatewayServer(options = {}) {
           try {
             body = await readBody(req, MAX_PREFERENCES_BYTES + 1024);
           } catch (err) {
-            sendJson(req, res, 400, {
-              error: err instanceof Error && /too large/i.test(err.message) ? "Preferences payload too large" : "Invalid JSON body",
+            const tooLarge =
+              Number(err?.statusCode) === 413 || (err instanceof Error && /too large/i.test(err.message));
+            sendJson(req, res, tooLarge ? 413 : 400, {
+              error: tooLarge ? "Preferences payload too large" : "Invalid JSON body",
             });
             return;
           }
@@ -4795,7 +5202,8 @@ export function createGatewayServer(options = {}) {
           try {
             await fsp.mkdir(resolvedDataDir, { recursive: true });
             const tmp = `${prefsPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}.tmp`;
-            await fsp.writeFile(tmp, serialized, "utf8");
+            // W1: preferences are owner-only (same as bot JSON files).
+            await fsp.writeFile(tmp, serialized, { encoding: "utf8", mode: 0o600 });
             await fsp.rename(tmp, prefsPath);
           } catch (err) {
             sendJson(req, res, 500, { error: err instanceof Error ? err.message : String(err) });
@@ -4898,13 +5306,14 @@ export function createGatewayServer(options = {}) {
         const bot = await loadBot(botKey, customDataDir);
         // K3: keep the Captain registered in v3_bots when chat reads/syncs a bot.
         syncBotToV3(bot);
-        sendJson(req, res, 200, { bot, models: FAST_MODELS });
+        // W1: redact persisted message bodies / subagent output before they leave the gateway.
+        sendJson(req, res, 200, { bot: redactBotForOutput(bot), models: FAST_MODELS });
         return;
       }
 
       if (req.method === "GET" && sub === "subagents") {
         const bot = await loadBot(botKey, customDataDir);
-        const subagents = Array.isArray(bot.subagents) ? bot.subagents : [];
+        const subagents = (Array.isArray(bot.subagents) ? bot.subagents : []).map(redactSubagentForOutput);
         const activeCount = subagents.filter((entry) => entry.status === "starting" || entry.status === "running").length;
         sendJson(req, res, 200, { ok: true, subagents, activeCount });
         return;
@@ -5364,28 +5773,40 @@ export function createGatewayServer(options = {}) {
       }
 
       if (req.method === "POST" && sub === "chat") {
-        const body = await readBody(req);
-        const text = typeof body.text === "string" ? body.text.trim() : "";
-        const savedImages = await persistIncomingImages(body.images, customDataDir);
-        if (!text && savedImages.length === 0) {
-          sendJson(req, res, 400, { error: "Empty message text" });
-          return;
-        }
-        if (body.model && isDisallowedModel(body.model)) {
-          sendJson(req, res, 400, { error: "Model is disallowed by global policy." });
-          return;
-        }
-
+        // W1 P1: register this turn's AbortController atomically BEFORE any await (readBody,
+        // persistIncomingImages, loadBot, …) and preempt any previous turn synchronously, so a
+        // concurrent `/cancel` or newer `/chat` can always preempt this turn — no race window.
+        const controller = new AbortController();
+        controller.abortReason = null;
         const prevCtrl = activeStreams.get(botKey);
-        if (prevCtrl) {
+        if (prevCtrl && prevCtrl !== controller) {
           try {
             if (!prevCtrl.signal?.aborted) prevCtrl.abortReason = "preempted";
             prevCtrl.abort();
           } catch {}
         }
+        activeStreams.set(botKey, controller);
+        const releaseChatSlot = () => {
+          if (activeStreams.get(botKey) === controller) activeStreams.delete(botKey);
+        };
+        try {
+        const body = await readBody(req);
+        const text = typeof body.text === "string" ? body.text.trim() : "";
+        const savedImages = await persistIncomingImages(body.images, customDataDir);
+        if (!text && savedImages.length === 0) {
+          releaseChatSlot();
+          sendJson(req, res, 400, { error: "Empty message text" });
+          return;
+        }
+        if (body.model && isDisallowedModel(body.model)) {
+          releaseChatSlot();
+          sendJson(req, res, 400, { error: "Model is disallowed by global policy." });
+          return;
+        }
 
         const chatApiKey = resolveApiKey();
         if (!chatApiKey) {
+          releaseChatSlot();
           sendJson(req, res, 503, { error: "CLIProxyAPI key unavailable on Mac mini Server" });
           return;
         }
@@ -5565,14 +5986,13 @@ export function createGatewayServer(options = {}) {
         resolvedMsgList.reverse();
         llmMessages.push(...resolvedMsgList);
 
-        const controller = new AbortController();
-        controller.abortReason = null;
-        activeStreams.set(botKey, controller);
+        // (the AbortController was created + registered in `activeStreams` before the first await
+        // of this branch, so /cancel and concurrent /chat can always preempt this turn.)
         // K4: broadcast live streaming status so other Macs show "生成中" immediately.
         broadcastGatewayEvent("bot_updated", {
           botKey,
           kind: "stream-status",
-          streaming: true,
+          streaming: activeStreams.get(botKey) === controller && !controller.signal.aborted,
           model: chosenModel,
           quiet: true,
         });
@@ -5590,7 +6010,44 @@ export function createGatewayServer(options = {}) {
           }
         };
         res.on("close", onResClose);
+        // W1 P1: long reasoning silence must not look like an offline client:
+        //  - every `chatSseKeepAliveMs` (default 20s) write an SSE comment heartbeat (`: keepalive`)
+        //    to `res` so the frontend's 95s idle watchdog never reports the gateway offline;
+        //  - every `chatStreamStatusRenewMs` (default 40s) re-broadcast `stream-status streaming:true`
+        //    so other Macs' 90s stream TTL does not extinguish "生成中" prematurely.
+        const chatSseKeepAliveMs = readPositiveMs(
+          options.chatSseKeepAliveMs ?? process.env.W9_CHAT_SSE_KEEPALIVE_MS,
+          20_000,
+        );
+        const chatStreamStatusRenewMs = readPositiveMs(
+          options.chatStreamStatusRenewMs ?? process.env.W9_CHAT_STREAM_STATUS_RENEW_MS,
+          40_000,
+        );
+        let sseKeepAliveTimer = null;
+        let streamStatusRenewTimer = null;
+        let deltaBatcher = null;
         try {
+        sseKeepAliveTimer = setInterval(() => {
+          if (res.writableEnded || res.destroyed || res.clientDisconnected) return;
+          if (typeof res.writableLength === "number" && res.writableLength > MAX_SSE_BUFFERED_BYTES) return;
+          try {
+            res.write(": keepalive\n\n");
+          } catch {
+            // Socket vanished; generation still finishes and persists.
+          }
+        }, chatSseKeepAliveMs);
+        sseKeepAliveTimer.unref?.();
+        streamStatusRenewTimer = setInterval(() => {
+          if (controller.signal.aborted || activeStreams.get(botKey) !== controller) return;
+          broadcastGatewayEvent("bot_updated", {
+            botKey,
+            kind: "stream-status",
+            streaming: true,
+            model: chosenModel,
+            quiet: true,
+          });
+        }, chatStreamStatusRenewMs);
+        streamStatusRenewTimer.unref?.();
         // M1: dynamic tool-schema trimming — omit the 9-tool FAST_TOOLS schema only for clearly
         // tool-free short chat (greeting / translation / polish / tiny writing / concept Q).
         const attachFastTools = shouldAttachFastTools(text, {
@@ -5618,7 +6075,8 @@ export function createGatewayServer(options = {}) {
 
         // M1: SSE delta batcher (20ms / 512B flush) — control frames and terminal frames flush
         // pending deltas first so client-side ordering is preserved.
-        const deltaBatcher = createSseDeltaBatcher({
+        // W1: `deltaBatcher` is declared outside the try so `finally` can always close it safely.
+        deltaBatcher = createSseDeltaBatcher({
           flushIntervalMs: 20,
           onFlush: (frame) => {
             try {
@@ -5653,7 +6111,10 @@ export function createGatewayServer(options = {}) {
 
         let fullText = "";
         let ttftMs = null;
+        // W1: time to the first thought/reasoning delta (split from visible-content TTFT above).
+        let firstReasoningMs = null;
         let upstreamFailed = false;
+        let lastUpstreamError = "";
         const toolCallBuilders = new Map();
         let interrupted = false;
 
@@ -5835,16 +6296,25 @@ export function createGatewayServer(options = {}) {
               body: JSON.stringify(roundPayload),
               signal: controller.signal,
             });
+            let deterministic400Body = null;
             if (upstream.status === 400 && (roundPayload.reasoning_effort || roundPayload.tool_choice === "none")) {
-              const retryPayload = { ...roundPayload };
-              delete retryPayload.reasoning_effort;
-              if (retryPayload.tool_choice === "none") delete retryPayload.tool_choice;
-              upstream = await fetch(`${cliproxyBase}/v1/chat/completions`, {
-                method: "POST",
-                headers: { Authorization: `Bearer ${chatApiKey}`, "Content-Type": "application/json" },
-                body: JSON.stringify(retryPayload),
-                signal: controller.signal,
-              });
+              // W1 P0-1: inspect the 400 body BEFORE retrying. Deterministic config errors
+              // (unknown provider / model_not_found / non-param invalid_request_error) skip the
+              // pointless retry and surface the redacted reason right away.
+              const firstBodyText = await upstream.text().catch(() => "");
+              if (classifyUpstream400(firstBodyText) === "deterministic") {
+                deterministic400Body = firstBodyText;
+              } else {
+                const retryPayload = { ...roundPayload };
+                delete retryPayload.reasoning_effort;
+                if (retryPayload.tool_choice === "none") delete retryPayload.tool_choice;
+                upstream = await fetch(`${cliproxyBase}/v1/chat/completions`, {
+                  method: "POST",
+                  headers: { Authorization: `Bearer ${chatApiKey}`, "Content-Type": "application/json" },
+                  body: JSON.stringify(retryPayload),
+                  signal: controller.signal,
+                });
+              }
             }
             try {
               if (upstream.status) metricsTracker.recordUpstreamStatus(upstream.status);
@@ -5852,7 +6322,9 @@ export function createGatewayServer(options = {}) {
               // metrics are best-effort
             }
             if (!upstream.ok || !upstream.body) {
-              throw new Error(`CLIProxyAPI ${upstream.status}: ${(await upstream.text().catch(() => "")).slice(0, 200)}`);
+              const errBody = deterministic400Body !== null ? deterministic400Body : await upstream.text().catch(() => "");
+              lastUpstreamError = formatUpstreamErrorDetail(upstream.status, errBody);
+              throw new Error(lastUpstreamError);
             }
             const reader = upstream.body.getReader();
             readerRef = reader;
@@ -5899,7 +6371,10 @@ export function createGatewayServer(options = {}) {
                   if (value && typeof value === "object") return Object.keys(value).length > 0;
                   return false;
                 });
-                if (hasReasoningDelta) extendTotalTimerForReasoning();
+                if (hasReasoningDelta) {
+                  if (firstReasoningMs === null) firstReasoningMs = Date.now() - t0;
+                  extendTotalTimerForReasoning();
+                }
                 if (typeof delta.content === "string" && delta.content) {
                   if (ttftMs === null) ttftMs = Date.now() - t0;
                   roundText += delta.content;
@@ -5989,16 +6464,14 @@ export function createGatewayServer(options = {}) {
           if (controller.signal.aborted) interrupted = true;
           else if (!timeoutKind) {
             upstreamFailed = true;
-            writeControl("error", { error: err instanceof Error ? err.message : String(err) });
+            lastUpstreamError = err instanceof Error ? err.message : String(err);
+            writeControl("error", { error: lastUpstreamError });
           }
         } finally {
           clearChatTimers();
           readerRef = null;
         }
         if (controller.signal.aborted) interrupted = true;
-        if (timeoutKind && !fullText.trim()) {
-          fullText = "（等待模型响应超时，请稍后重试）";
-        }
 
         // M1: the user-message persist was started before the upstream fetch; join it now (it is
         // queued ahead of the assistant-message persist in the bot lock). A disk failure is logged
@@ -6035,6 +6508,39 @@ export function createGatewayServer(options = {}) {
           }
         }
 
+        // W1 P0-1: an upstream failure or timeout must NEVER end as a silent no-reply turn
+        // (LinXiao: 326 minutes with no bubble). When nothing was produced and the user did not
+        // cancel / preempt, persist a clear, redacted error bubble with `meta.error: true` so a
+        // page refresh and every other Mac see the explicit failure.
+        let errorBubbleMeta = null;
+        const userCancelledOrPreempted =
+          controller.abortReason === "user_cancelled" || controller.abortReason === "preempted";
+        if (
+          (upstreamFailed || Boolean(timeoutKind)) &&
+          !userCancelledOrPreempted &&
+          !fullText.trim() &&
+          actions.length === 0
+        ) {
+          const timeoutReason =
+            timeoutKind === "first_token"
+              ? "模型响应超时（等待首个响应超时）"
+              : timeoutKind === "idle"
+                ? "模型响应超时（流式输出中断）"
+                : timeoutKind === "total"
+                  ? "模型响应超时（总耗时超限）"
+                  : timeoutKind
+                    ? "模型响应超时"
+                    : "";
+          const rawReason = timeoutReason || lastUpstreamError || "上游模型请求失败";
+          const cleanError = redactSecretsText(String(rawReason).replace(/\s+/g, " ").trim()).slice(0, 240) || "上游模型请求失败";
+          fullText = `⚠️ 请求失败：${cleanError}（请稍后重试或切换其他可用模型）`;
+          errorBubbleMeta = {
+            error: true,
+            upstreamFailed: true,
+            ...(timeoutKind ? { timeoutKind } : {}),
+          };
+        }
+
         // M1 P0-3: post-hoc "empty promise" guard. If the model promised to check / dispatch to
         // background but emitted zero tool calls, force ONE constrained `delegate_to_home_thread`
         // repair call (12s, non-streaming, tool_choice forced) and route it into the normal server
@@ -6047,16 +6553,19 @@ export function createGatewayServer(options = {}) {
         ) {
           let repairedAction = null;
           if (toolsAttached && chatApiKey) {
+            // W1: combine the turn's own abort signal (user cancel / preemption) with the 12s
+            // repair timeout so a cancelled turn never waits on / dispatches the repair call.
             repairedAction = await requestForcedHomeThreadDelegation({
               apiKey: chatApiKey,
               model: chosenModel,
               userText: text,
               assistantText: fullText,
+              signal: controller.signal,
             });
           }
           if (repairedAction) {
             actions.push(repairedAction);
-          } else {
+          } else if (!interrupted && !controller.signal.aborted) {
             try {
               metricsTracker.recordUnfulfilledToolIntent();
             } catch {
@@ -6067,6 +6576,9 @@ export function createGatewayServer(options = {}) {
             fullText = `${fullText.trimEnd()}${honestNotice}`;
             deltaBatcher.pushDelta(honestNotice);
           }
+          // W1: the user cancelled / preempted while the repair call was in flight — mark the
+          // turn interrupted and never append the "not dispatched" notice for a cancelled turn.
+          if (controller.signal.aborted) interrupted = true;
         }
 
         const newlyRemembered = [];
@@ -6126,11 +6638,23 @@ export function createGatewayServer(options = {}) {
               const cleanTitle =
                 redactSecretsText(String(action.args?.title || "后台重型任务").trim()).slice(0, 120) ||
                 "后台重型任务";
+              // W1 P0-3: per-dispatch UNIQUE v3 worker id. The old fixed `${env}:${thread}` hash
+              // collided with the thread's historical terminal task, so every later dispatch was
+              // dropped as "already completed" on the Kanban board.
+              const v3WorkerId = `${home.environmentId}:${home.threadId}:${
+                typeof action.id === "string" && action.id ? action.id : crypto.randomBytes(4).toString("hex")
+              }`;
+              action.v3WorkerId = v3WorkerId;
               const markCancelledIfPreempted = () => {
                 if (!controller.signal.aborted) return false;
                 interrupted = true;
                 action.status = "cancelled";
-                action.note = "已被新消息打断，取消派发";
+                action.note =
+                  controller.abortReason === "user_cancelled"
+                    ? "已手动取消，未派发"
+                    : controller.abortReason === "preempted"
+                      ? "已被新消息打断，取消派发"
+                      : "对话已中断，取消派发";
                 return true;
               };
               if (!markCancelledIfPreempted()) {
@@ -6193,7 +6717,7 @@ export function createGatewayServer(options = {}) {
                   action.pendingRequestCount = baselinePendingCount;
                   syncWorkerToV3Task({
                     botKey,
-                    workerId: `${home.environmentId}:${home.threadId}`,
+                    workerId: v3WorkerId,
                     title: cleanTitle,
                     spec: instruction,
                     eventKind: "attention",
@@ -6251,7 +6775,7 @@ export function createGatewayServer(options = {}) {
                       markActionClaimed(botKey, action.id);
                       syncWorkerToV3Task({
                         botKey,
-                        workerId: `${home.environmentId}:${home.threadId}`,
+                        workerId: v3WorkerId,
                         title: cleanTitle,
                         spec: instruction,
                         eventKind: "dispatched",
@@ -6261,7 +6785,7 @@ export function createGatewayServer(options = {}) {
                         botKey,
                         async () => {
                           const bot = await loadBot(botKey, customDataDir);
-                          upsertDispatchedWorker(bot, {
+                          const tracked = upsertDispatchedWorker(bot, {
                             threadId: home.threadId,
                             environmentId: home.environmentId,
                             title: cleanTitle,
@@ -6275,6 +6799,9 @@ export function createGatewayServer(options = {}) {
                             baselineRunCount,
                             watchUntilMs,
                           });
+                          // W1 P0-3: carry the unique v3 worker id on the tracked entry so the
+                          // poller / proactive-report update the SAME v3 task.
+                          if (tracked) tracked.v3WorkerId = v3WorkerId;
                           return persistBot(bot);
                         },
                         lockPrefix,
@@ -6291,7 +6818,7 @@ export function createGatewayServer(options = {}) {
                     action.note = `派发到主线程失败：${msg.slice(0, 180)}`;
                     syncWorkerToV3Task({
                       botKey,
-                      workerId: `${home.environmentId}:${home.threadId}`,
+                      workerId: v3WorkerId,
                       title: cleanTitle,
                       spec: instruction,
                       eventKind: "failed",
@@ -6407,6 +6934,7 @@ export function createGatewayServer(options = {}) {
           ttftMs,
           totalMs,
           ...(interrupted ? { interrupted: true } : {}),
+          ...(errorBubbleMeta ? { meta: errorBubbleMeta } : {}),
           ...(actions.length > 0 ? { actions } : {}),
         };
 
@@ -6468,6 +6996,7 @@ export function createGatewayServer(options = {}) {
           metricsTracker.recordRequest({
             model: chosenModel,
             ttftMs,
+            firstReasoningMs,
             totalMs,
             ok: !interrupted && !timeoutKind && !upstreamFailed,
           });
@@ -6480,14 +7009,21 @@ export function createGatewayServer(options = {}) {
           message: assistantMessage,
           memoryAdded: newlyRemembered,
           ttftMs,
+          firstReasoningMs,
           totalMs,
           interrupted,
         });
         if (!res.writableEnded && !res.destroyed) res.end();
         return;
         } finally {
+          // W1: always clear the SSE keepalive + stream-status renewal timers.
+          if (sseKeepAliveTimer) clearInterval(sseKeepAliveTimer);
+          if (streamStatusRenewTimer) clearInterval(streamStatusRenewTimer);
+          sseKeepAliveTimer = null;
+          streamStatusRenewTimer = null;
           try {
-            deltaBatcher.close();
+            // W1: `deltaBatcher` is declared outside the try; optional-close is always safe.
+            deltaBatcher?.close();
           } catch {
             // ignore
           }
@@ -6504,12 +7040,21 @@ export function createGatewayServer(options = {}) {
             quiet: true,
           });
         }
+        } catch (chatErr) {
+          // W1: errors thrown before the SSE stream took over (readBody 413, persistIncomingImages,
+          // loadBot, …) release the atomically-registered slot and propagate to the outer handler.
+          releaseChatSlot();
+          throw chatErr;
+        }
       }
 
       sendJson(req, res, 405, { error: "Method not allowed" });
     } catch (err) {
+      // W1: honour `err.statusCode` (e.g. readBody oversize → 413) instead of always 500.
+      const rawStatus = Number(err?.statusCode);
+      const status = Number.isFinite(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? Math.trunc(rawStatus) : 500;
       if (!res.headersSent) {
-        sendJson(req, res, 500, { error: err instanceof Error ? err.message : String(err) });
+        sendJson(req, res, status, { error: err instanceof Error ? err.message : String(err) });
       } else if (!res.writableEnded) {
         sseWrite(res, "error", { error: err instanceof Error ? err.message : String(err) });
         res.end();
@@ -6557,7 +7102,22 @@ export function createGatewayServer(options = {}) {
   server.subagentManager = subagentManager;
   server.startSubagentForBot = startSubagentForBot;
   server.handleSubagentCompletion = handleSubagentCompletion;
-  server.reconcileOrphanedSubagents = () => reconcileOrphanedSubagents(customDataDir, lockPrefix, logger);
+  server.reconcileOrphanedSubagents = async () => {
+    const summary = await reconcileOrphanedSubagents(customDataDir, lockPrefix, logger, {
+      // W1 P0-3: mirror each orphaned subagent onto its existing v3 task (never creates new ones).
+      onOrphanFailed: (orphan) =>
+        syncWorkerToV3Task({
+          botKey: orphan.botKey,
+          workerId: orphan.subagentId,
+          title: orphan.title || "后台任务",
+          eventKind: "failed",
+          createIfMissing: false,
+        }),
+    });
+    const v3Reconcile = reconcileSubagentV3Tasks();
+    return { ...summary, v3Blocked: v3Reconcile.blocked };
+  };
+  server.reconcileSubagentV3Tasks = reconcileSubagentV3Tasks;
   server.reportOutbox = reportOutbox;
   server.sharedData = sharedDataStore;
   server.memoryReviewer = memoryReviewer;
@@ -6662,6 +7222,19 @@ export function createGatewayServer(options = {}) {
   };
   server.releaseResources = releaseResources;
   server.on("close", releaseResources);
+
+  // W1 P0-3: at startup, converge any phantom `in_progress` subagent v3 tasks (origin
+  // `subagent_%`) that no longer have a running subagent after a gateway restart.
+  try {
+    const startupV3Reconcile = reconcileSubagentV3Tasks();
+    if (startupV3Reconcile.blocked > 0) {
+      logger.warn?.(
+        `[W9Bots Gateway] reconciled ${startupV3Reconcile.blocked} orphaned subagent v3 task(s) -> blocked`,
+      );
+    }
+  } catch {
+    // best-effort only
+  }
 
   return server;
 }

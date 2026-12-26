@@ -1474,3 +1474,42 @@ test("buildBudgetedChatWindow never emits a pinned block when the older budget i
   assert.equal(tiny.olderContextBlock.includes("【Pinned State / 固定约束】"), false);
   assert.ok(tiny.olderContextBlock.includes("id=u0") || tiny.olderContextBlock.includes("id=m1"));
 });
+
+// ---------------------------------------------------------------------------
+// Wave 2 / Slice W2 — older context block truncation near the 400-char window
+// ---------------------------------------------------------------------------
+
+test("W2 buildOlderContextBlock truncates within small remaining budgets without dropping older context prematurely", () => {
+  const messages = [];
+  for (let i = 0; i < 8; i++) {
+    messages.push({
+      id: `m${i}`,
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: i === 6
+        ? `LONG-${i} ` + "x".repeat(900) + ` TAIL-${i}`
+        : `short older message ${i}`,
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(),
+    });
+  }
+  messages.push({ id: "cur", role: "user", content: "latest question", createdAt: new Date(Date.UTC(2026, 0, 1, 1)).toISOString() });
+
+  for (const olderBudgetChars of [300, 420, 500, 760]) {
+    const res = buildBudgetedChatWindow(messages, {
+      currentUserMsgId: "cur",
+      recentBudgetChars: 20,
+      olderBudgetChars,
+      maxRecentMessages: 1,
+    });
+    assert.ok(res.olderContextBlock.length <= olderBudgetChars, `budget ${olderBudgetChars}: ${res.olderContextBlock.length}`);
+    assert.equal(res.stats.olderChars, res.olderContextBlock.length);
+    assert.ok(res.olderContextBlock.includes("id=m6"), `budget ${olderBudgetChars} should include truncated newest older item`);
+    assert.match(res.olderContextBlock, /id=m6\]/, "prefix with message id remains searchable");
+    if (olderBudgetChars >= 420) {
+      assert.ok(res.olderContextBlock.includes("TAIL-6") || res.olderContextBlock.includes("…") || res.olderContextBlock.includes("省略"));
+    }
+    // Every rendered older line must respect the per-line budget and no line may exceed total budget.
+    for (const line of res.olderContextBlock.split("\n").slice(1)) {
+      assert.ok(line.length <= Math.max(400, olderBudgetChars), `line too long: ${line.length}`);
+    }
+  }
+});

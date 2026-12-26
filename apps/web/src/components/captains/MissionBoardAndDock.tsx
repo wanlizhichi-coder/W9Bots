@@ -42,6 +42,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 
 import { cn } from "~/lib/utils";
 import { ApprovalBannerTray } from "./ApprovalBannerCard";
@@ -52,6 +53,7 @@ import {
   fetchV3KanbanBoard,
   reviewV3Task,
   shouldAutoDismissDockTask,
+  submitV3Task,
   transitionV3Task,
   unfreezeV3Task,
   updateV3Task,
@@ -153,10 +155,48 @@ const TASK_NEXT_TRANSITIONS: Readonly<Record<string, readonly TaskTransitionOpti
     { status: "cancelled", label: "取消任务", tone: "danger" },
   ],
   completed: [],
-  revision: [],
+  revision: [
+    { status: "in_progress", label: "重新开始", tone: "success" },
+    { status: "submitted", label: "提交验收", tone: "success" },
+    { status: "cancelled", label: "归档取消", tone: "danger" },
+  ],
   blocked: [],
   cancelled: [],
 };
+
+const TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set([
+  "completed",
+  "cancelled",
+  "blocked",
+]);
+
+function isTerminalTaskStatus(status: string): boolean {
+  return TERMINAL_TASK_STATUSES.has(status);
+}
+
+const NON_THREAD_ORIGIN_PREFIXES: ReadonlySet<string> = new Set([
+  "board",
+  "room",
+  "bot",
+  "subagent",
+  "worker",
+  "http",
+  "https",
+]);
+
+function extractOriginThreadKey(originId: string | null | undefined): string | null {
+  const raw = typeof originId === "string" ? originId.trim() : "";
+  if (!raw || /\s/u.test(raw)) return null;
+  const candidate = raw.startsWith("thread:") ? raw.slice("thread:".length).trim() : raw;
+  const sep = candidate.indexOf(":");
+  if (sep <= 0 || sep >= candidate.length - 1) return null;
+  const envId = candidate.slice(0, sep).trim();
+  const threadId = candidate.slice(sep + 1).trim();
+  if (!envId || !threadId || threadId.includes(":")) return null;
+  if (NON_THREAD_ORIGIN_PREFIXES.has(envId.toLowerCase())) return null;
+  if (envId.includes("/") || threadId.includes("/")) return null;
+  return `${envId}:${threadId}`;
+}
 
 /** 看板可选的 Bot 选项（由宿主 Dock 注入）。 */
 export interface KanbanBotOption {
@@ -446,7 +486,7 @@ function TaskCard(props: {
 }) {
   const { task, busy, claimable, onSelect, selected, assigneeLabel, rejecting, rejectReason } = props;
   const isSubmitted = task.status === "submitted";
-  const isFrozen = task.decisionStatus === "frozen";
+  const isFrozen = task.decisionStatus === "frozen" || task.decisionStatus === "blocked";
   const showClaim = claimable && !effectiveAssignee(task);
 
   return (
@@ -811,7 +851,10 @@ export function MissionKanbanBoard(props: {
           actionType: "task.unfreeze",
           targetId: task.taskId,
           taskId: task.taskId,
-          summary: "该任务因连续停滞被冻结，需要人工确认后解冻继续执行。",
+          summary:
+            task.decisionStatus === "blocked"
+              ? "该任务当前处于阻塞状态，需要人工确认后解冻继续执行。"
+              : "该任务因连续停滞被冻结，需要人工确认后解冻继续执行。",
           riskLevel: "high",
           actionPayload: { taskId: task.taskId },
           presentation: { title: `解冻任务「${task.title}」` },
@@ -916,7 +959,7 @@ export function MissionKanbanBoard(props: {
   );
 
   const saveTaskEdits = useCallback(() => {
-    if (!selectedTask || drawerBusy) return;
+    if (!selectedTask || drawerBusy || isTerminalTaskStatus(selectedTask.status)) return;
     const title = editTitle.trim();
     if (!title) {
       setDrawerError("任务标题不能为空");
@@ -935,16 +978,27 @@ export function MissionKanbanBoard(props: {
 
   const runTransition = useCallback(
     (toStatus: string) => {
-      if (!selectedTask || drawerBusy) return;
+      if (!selectedTask || drawerBusy || isTerminalTaskStatus(selectedTask.status)) return;
+      if (toStatus === "submitted") {
+        const summary =
+          editSpec.trim() || selectedTask.spec.trim() || selectedTask.title || "提交验收";
+        void runDrawerAction(selectedTask.taskId, () =>
+          submitV3Task(selectedTask.taskId, {
+            workerId: operatorId,
+            summary,
+          }),
+        );
+        return;
+      }
       void runDrawerAction(selectedTask.taskId, () =>
         transitionV3Task(selectedTask.taskId, { toStatus, actor: operatorId }),
       );
     },
-    [drawerBusy, operatorId, runDrawerAction, selectedTask],
+    [drawerBusy, editSpec, operatorId, runDrawerAction, selectedTask],
   );
 
   const removeSelectedTask = useCallback(async () => {
-    if (!selectedTask || drawerBusy) return;
+    if (!selectedTask || drawerBusy || isTerminalTaskStatus(selectedTask.status)) return;
     const taskId = selectedTask.taskId;
     setDrawerBusy(true);
     setDrawerError(null);
@@ -960,6 +1014,24 @@ export function MissionKanbanBoard(props: {
       if (mountedRef.current) setDrawerBusy(false);
     }
   }, [drawerBusy, load, selectedTask]);
+
+  const handleJumpToApprovalSource = useCallback(
+    (sourceSessionKey: string) => {
+      if (!onJumpToBot) return;
+      const trimmed = sourceSessionKey.trim();
+      if (!trimmed || trimmed === "board:global" || trimmed.startsWith("board:")) return;
+      if (trimmed.startsWith("bot:")) {
+        onJumpToBot(trimmed.slice("bot:".length));
+        return;
+      }
+      if (trimmed.startsWith("thread:")) {
+        onJumpToBot(trimmed.slice("thread:".length));
+        return;
+      }
+      onJumpToBot(trimmed);
+    },
+    [onJumpToBot],
+  );
 
   const filteredCount = useMemo(() => {
     if (!board) return 0;
@@ -980,16 +1052,19 @@ export function MissionKanbanBoard(props: {
       (editAssignee.trim() || null) !== (effectiveAssignee(selectedTask) || null) ||
       editPriority !== nearestPriorityOption(selectedTask.priority));
 
-  const selectedTransitions = selectedTask ? (TASK_NEXT_TRANSITIONS[selectedTask.status] ?? []) : [];
+  const selectedIsTerminal = selectedTask !== null && isTerminalTaskStatus(selectedTask.status);
+  const selectedTransitions =
+    selectedTask && !selectedIsTerminal ? (TASK_NEXT_TRANSITIONS[selectedTask.status] ?? []) : [];
   const selectedAssignee = selectedTask ? effectiveAssignee(selectedTask) : "";
   const selectedAssigneeLabel = formatAssigneeLabel(selectedAssignee, botNameById);
+  const selectedOriginThreadKey = selectedTask ? extractOriginThreadKey(selectedTask.originId) : null;
   const canJumpToAssignee = Boolean(
     selectedAssignee && onJumpToBot && (selectedAssignee !== "operator-ui" || botNameById.has(selectedAssignee)),
   );
 
   return (
     <div className={cn("flex h-full min-h-0 flex-col", className)}>
-      <header className="flex items-center gap-2 border-b border-border/60 px-3 py-2">
+      <header className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-2">
         <h2 className="text-sm font-semibold text-foreground">幕僚长看板</h2>
         {counts ? (
           <span className="text-xs text-muted-foreground">
@@ -1035,7 +1110,7 @@ export function MissionKanbanBoard(props: {
       </header>
 
       {botOptions.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-1 border-b border-border/50 px-3 py-1.5">
+        <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border/50 px-3 py-1.5">
           <span className="mr-0.5 text-[11px] text-muted-foreground">按 Bot 筛选</span>
           <button
             type="button"
@@ -1154,18 +1229,22 @@ export function MissionKanbanBoard(props: {
         </form>
       ) : null}
 
-      <div className="px-3 pt-2">
+      <div className="shrink-0 px-3 pt-2">
         <ApprovalBannerTray
           sessionKey="board:global"
           botNameMap={Object.fromEntries(botNameById)}
+          onJumpToSource={onJumpToBot ? handleJumpToApprovalSource : undefined}
           onDecided={() => {
+            void load("refresh");
+          }}
+          onExpired={() => {
             void load("refresh");
           }}
         />
       </div>
 
       {error || actionError ? (
-        <div className="mx-3 mt-2 flex items-start gap-1.5 rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-xs text-red-600 dark:text-red-400">
+        <div className="mx-3 mt-2 flex shrink-0 items-start gap-1.5 rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-xs text-red-600 dark:text-red-400">
           <CircleAlertIcon className="mt-0.5 size-3.5 shrink-0" />
           <span className="min-w-0">{actionError ?? error}</span>
         </div>
@@ -1264,6 +1343,11 @@ export function MissionKanbanBoard(props: {
                 <StatusBadge status={selectedTask.status} />
                 <DecisionBadge decisionStatus={selectedTask.decisionStatus} />
                 <PriorityBadge priority={selectedTask.priority} />
+                {selectedIsTerminal ? (
+                  <span className="inline-flex items-center rounded-full border border-border/60 bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                    只读
+                  </span>
+                ) : null}
                 {canJumpToAssignee && onJumpToBot ? (
                   <button
                     type="button"
@@ -1274,149 +1358,205 @@ export function MissionKanbanBoard(props: {
                     <span>跳到 {selectedAssigneeLabel} 的线程</span>
                   </button>
                 ) : null}
-              </div>
-
-              <label className="block space-y-1">
-                <span className="text-[11px] text-muted-foreground">标题</span>
-                <input
-                  type="text"
-                  value={editTitle}
-                  disabled={drawerBusy}
-                  onChange={(event) => setEditTitle(event.target.value)}
-                  aria-label="任务标题"
-                  className="h-7 w-full rounded-md border border-border/70 bg-background px-2 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="text-[11px] text-muted-foreground">描述 / 验收要求</span>
-                <textarea
-                  rows={6}
-                  value={editSpec}
-                  disabled={drawerBusy}
-                  onChange={(event) => setEditSpec(event.target.value)}
-                  placeholder="补充任务描述或验收要求"
-                  aria-label="任务描述"
-                  className="w-full resize-y rounded-md border border-border/70 bg-background px-2 py-1.5 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
-                />
-              </label>
-
-              <div className="grid grid-cols-2 gap-2">
-                <label className="block space-y-1">
-                  <span className="text-[11px] text-muted-foreground">负责 Bot</span>
-                  <select
-                    aria-label="负责 Bot"
-                    value={editAssignee}
-                    disabled={drawerBusy}
-                    onChange={(event) => setEditAssignee(event.target.value)}
-                    className="h-7 w-full rounded-md border border-border/70 bg-background px-1.5 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
+                {selectedOriginThreadKey && onJumpToBot ? (
+                  <button
+                    type="button"
+                    data-open-origin-thread="true"
+                    onClick={() => onJumpToBot(selectedOriginThreadKey)}
+                    className="inline-flex h-5 cursor-pointer items-center gap-1 rounded-full border border-border/70 bg-background px-2 text-[10px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                   >
-                    <option value="">未指派</option>
-                    {botOptions.map((bot) => (
-                      <option key={bot.botId} value={bot.botId}>
-                        {bot.displayName}
-                      </option>
-                    ))}
-                    {editAssignee &&
-                    !botOptions.some((bot) => bot.botId === editAssignee) ? (
-                      <option value={editAssignee}>
-                        {editAssignee === "operator-ui" ? "我" : editAssignee}
-                      </option>
-                    ) : null}
-                  </select>
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[11px] text-muted-foreground">优先级</span>
-                  <select
-                    aria-label="优先级"
-                    value={String(editPriority)}
-                    disabled={drawerBusy}
-                    onChange={(event) => setEditPriority(Number(event.target.value))}
-                    className="h-7 w-full rounded-md border border-border/70 bg-background px-1.5 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
-                  >
-                    {PRIORITY_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={drawerBusy || !editTitle.trim()}
-                  onClick={saveTaskEdits}
-                  className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {drawerBusy ? <LoaderCircleIcon className="size-3 animate-spin" /> : <CheckIcon className="size-3" />}
-                  <span>保存修改</span>
-                </button>
-                {editDirty ? (
-                  <span className="text-[11px] text-muted-foreground">有未保存修改</span>
+                    <ExternalLinkIcon className="size-2.5" />
+                    <span>打开执行线程</span>
+                  </button>
                 ) : null}
               </div>
 
-              <div className="border-t border-border/50 pt-3">
-                <p className="mb-1.5 text-[11px] font-medium text-muted-foreground">推进 / 变更状态</p>
-                {selectedTransitions.length === 0 ? (
-                  <p className="text-[11px] text-muted-foreground/70">当前状态没有可变更的下一阶段</p>
-                ) : (
-                  <div className="flex flex-wrap gap-1">
-                    {selectedTransitions.map((option) => (
-                      <TransitionButton
-                        key={option.status}
-                        option={option}
-                        busy={drawerBusy}
-                        onClick={() => runTransition(option.status)}
-                      />
-                    ))}
+              {selectedIsTerminal ? (
+                <>
+                  <div className="space-y-1">
+                    <span className="text-[11px] text-muted-foreground">标题</span>
+                    <p
+                      className="rounded-md border border-border/50 bg-muted/30 px-2 py-1.5 text-xs text-foreground"
+                      dir="auto"
+                    >
+                      {selectedTask.title}
+                    </p>
                   </div>
-                )}
-              </div>
 
-              {drawerError ? (
-                <p
-                  role="alert"
-                  className="rounded-md border border-red-500/30 bg-red-500/10 px-2 py-1 text-[11px] text-red-600 dark:text-red-400"
-                >
-                  {drawerError}
-                </p>
-              ) : null}
+                  <div className="space-y-1">
+                    <span className="text-[11px] text-muted-foreground">描述 / 验收要求</span>
+                    <div
+                      className="min-h-16 whitespace-pre-wrap break-words rounded-md border border-border/50 bg-muted/30 px-2 py-1.5 text-xs text-foreground/90"
+                      dir="auto"
+                    >
+                      {selectedTask.spec?.trim() ? selectedTask.spec : "无描述"}
+                    </div>
+                  </div>
 
-              <div className="border-t border-border/50 pt-3">
-                {confirmDeleteSelected ? (
-                  <div className="flex items-center gap-1.5 text-xs">
-                    <span className="min-w-0 flex-1 text-muted-foreground">确认归档删除此任务？</span>
-                    <button
-                      type="button"
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <span className="text-[11px] text-muted-foreground">负责 Bot</span>
+                      <p className="rounded-md border border-border/50 bg-muted/30 px-2 py-1 text-xs text-foreground">
+                        {selectedAssigneeLabel}
+                      </p>
+                    </div>
+                    <div className="space-y-1">
+                      <span className="text-[11px] text-muted-foreground">优先级</span>
+                      <p className="rounded-md border border-border/50 bg-muted/30 px-2 py-1 text-xs text-foreground">
+                        {taskPriorityLabel(selectedTask.priority)}
+                      </p>
+                    </div>
+                  </div>
+
+                  <p className="border-t border-border/50 pt-3 text-[11px] text-muted-foreground">
+                    该任务已处于终态（{taskStatusLabel(selectedTask.status)}），仅支持只读查看。
+                  </p>
+                </>
+              ) : (
+                <>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-muted-foreground">标题</span>
+                    <input
+                      type="text"
+                      value={editTitle}
                       disabled={drawerBusy}
-                      onClick={() => void removeSelectedTask()}
-                      className="inline-flex h-6 cursor-pointer items-center rounded-md bg-destructive px-2 text-[11px] font-medium text-destructive-foreground disabled:opacity-50"
-                    >
-                      确认归档
-                    </button>
+                      onChange={(event) => setEditTitle(event.target.value)}
+                      aria-label="任务标题"
+                      className="h-7 w-full rounded-md border border-border/70 bg-background px-2 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-muted-foreground">描述 / 验收要求</span>
+                    <textarea
+                      rows={6}
+                      value={editSpec}
+                      disabled={drawerBusy}
+                      onChange={(event) => setEditSpec(event.target.value)}
+                      placeholder="补充任务描述或验收要求"
+                      aria-label="任务描述"
+                      className="w-full resize-y rounded-md border border-border/70 bg-background px-2 py-1.5 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-muted-foreground">负责 Bot</span>
+                      <select
+                        aria-label="负责 Bot"
+                        value={editAssignee}
+                        disabled={drawerBusy}
+                        onChange={(event) => setEditAssignee(event.target.value)}
+                        className="h-7 w-full rounded-md border border-border/70 bg-background px-1.5 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
+                      >
+                        <option value="">未指派</option>
+                        {botOptions.map((bot) => (
+                          <option key={bot.botId} value={bot.botId}>
+                            {bot.displayName}
+                          </option>
+                        ))}
+                        {editAssignee &&
+                        !botOptions.some((bot) => bot.botId === editAssignee) ? (
+                          <option value={editAssignee}>
+                            {editAssignee === "operator-ui" ? "我" : editAssignee}
+                          </option>
+                        ) : null}
+                      </select>
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-muted-foreground">优先级</span>
+                      <select
+                        aria-label="优先级"
+                        value={String(editPriority)}
+                        disabled={drawerBusy}
+                        onChange={(event) => setEditPriority(Number(event.target.value))}
+                        className="h-7 w-full rounded-md border border-border/70 bg-background px-1.5 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
+                      >
+                        {PRIORITY_OPTIONS.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setConfirmDeleteSelected(false)}
-                      className="inline-flex h-6 cursor-pointer items-center rounded-md px-1.5 text-[11px] text-muted-foreground hover:bg-accent"
+                      disabled={drawerBusy || !editTitle.trim()}
+                      onClick={saveTaskEdits}
+                      className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      取消
+                      {drawerBusy ? <LoaderCircleIcon className="size-3 animate-spin" /> : <CheckIcon className="size-3" />}
+                      <span>保存修改</span>
                     </button>
+                    {editDirty ? (
+                      <span className="text-[11px] text-muted-foreground">有未保存修改</span>
+                    ) : null}
                   </div>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={drawerBusy}
-                    onClick={() => setConfirmDeleteSelected(true)}
-                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-destructive/40 px-2 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/10 disabled:opacity-50"
-                  >
-                    <Trash2Icon className="size-3" />
-                    <span>取消归档</span>
-                  </button>
-                )}
-              </div>
+
+                  <div className="border-t border-border/50 pt-3">
+                    <p className="mb-1.5 text-[11px] font-medium text-muted-foreground">推进 / 变更状态</p>
+                    {selectedTransitions.length === 0 ? (
+                      <p className="text-[11px] text-muted-foreground/70">当前状态没有可变更的下一阶段</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1">
+                        {selectedTransitions.map((option) => (
+                          <TransitionButton
+                            key={option.status}
+                            option={option}
+                            busy={drawerBusy}
+                            onClick={() => runTransition(option.status)}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {drawerError ? (
+                    <p
+                      role="alert"
+                      className="rounded-md border border-red-500/30 bg-red-500/10 px-2 py-1 text-[11px] text-red-600 dark:text-red-400"
+                    >
+                      {drawerError}
+                    </p>
+                  ) : null}
+
+                  <div className="border-t border-border/50 pt-3">
+                    {confirmDeleteSelected ? (
+                      <div className="flex items-center gap-1.5 text-xs">
+                        <span className="min-w-0 flex-1 text-muted-foreground">确认归档取消此任务？</span>
+                        <button
+                          type="button"
+                          disabled={drawerBusy}
+                          onClick={() => void removeSelectedTask()}
+                          className="inline-flex h-6 cursor-pointer items-center rounded-md bg-destructive px-2 text-[11px] font-medium text-destructive-foreground disabled:opacity-50"
+                        >
+                          确认归档
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteSelected(false)}
+                          className="inline-flex h-6 cursor-pointer items-center rounded-md px-1.5 text-[11px] text-muted-foreground hover:bg-accent"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={drawerBusy}
+                        onClick={() => setConfirmDeleteSelected(true)}
+                        className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-destructive/40 px-2 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/10 disabled:opacity-50"
+                      >
+                        <Trash2Icon className="size-3" />
+                        <span>归档取消</span>
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           </aside>
         ) : null}
@@ -1630,29 +1770,29 @@ export function FloatingTaskDock(props: {
     });
   };
 
-  if (!open) {
-    return (
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        className="fixed right-4 bottom-4 z-50 flex cursor-pointer items-center gap-2 rounded-full border border-border/70 bg-card/95 px-3 py-2 text-xs shadow-lg backdrop-blur-sm transition-colors hover:bg-card"
-      >
-        <span
-          className={cn(
-            "size-2 rounded-full",
-            runningCount > 0 ? "animate-pulse bg-emerald-500" : "bg-muted-foreground/50",
-          )}
-        />
-        <span className="font-medium text-foreground">任务坞</span>
-        <span className="text-muted-foreground">
-          {visible.length} 项{runningCount > 0 ? ` · ${runningCount} 运行中` : ""}
-        </span>
-      </button>
-    );
-  }
-
-  return (
-    <div className="fixed right-4 bottom-4 z-50 flex max-h-[70vh] w-[340px] flex-col overflow-hidden rounded-xl border border-border/70 bg-card/95 shadow-xl backdrop-blur-sm">
+  const dockContent = !open ? (
+    <button
+      type="button"
+      data-floating-task-dock="true"
+      onClick={() => setOpen(true)}
+      className="fixed right-4 bottom-20 z-50 flex cursor-pointer items-center gap-2 rounded-full border border-border/70 bg-card/95 px-3 py-2 text-xs shadow-lg backdrop-blur-sm transition-colors hover:bg-card"
+    >
+      <span
+        className={cn(
+          "size-2 rounded-full",
+          runningCount > 0 ? "animate-pulse bg-emerald-500" : "bg-muted-foreground/50",
+        )}
+      />
+      <span className="font-medium text-foreground">任务坞</span>
+      <span className="text-muted-foreground">
+        {visible.length} 项{runningCount > 0 ? ` · ${runningCount} 运行中` : ""}
+      </span>
+    </button>
+  ) : (
+    <div
+      data-floating-task-dock="true"
+      className="fixed right-4 bottom-20 z-50 flex max-h-[70vh] w-[340px] flex-col overflow-hidden rounded-xl border border-border/70 bg-card/95 shadow-xl backdrop-blur-sm"
+    >
       <header className="flex items-center gap-1.5 border-b border-border/60 px-3 py-2">
         <span className="text-sm font-semibold text-foreground">任务坞</span>
         {runningCount > 0 ? (
@@ -1688,4 +1828,9 @@ export function FloatingTaskDock(props: {
       </div>
     </div>
   );
+
+  if (typeof document !== "undefined" && document.body) {
+    return createPortal(dockContent, document.body);
+  }
+  return dockContent;
 }

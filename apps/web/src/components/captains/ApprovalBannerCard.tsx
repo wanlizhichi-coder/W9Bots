@@ -96,6 +96,8 @@ const TICK_INTERVAL_MS = 1000;
 const LOCAL_EXPIRY_GRACE_MS = 6000;
 /** 剩余时间进入该阈值后倒计时切换为醒目色。 */
 const URGENT_TTL_THRESHOLD_MS = 60_000;
+/** SSE 断开或出错期间的低频降级轮询间隔。 */
+const DEGRADED_POLL_INTERVAL_MS = 15_000;
 
 // ============================================================================
 // Pure helpers（导出便于单测）
@@ -230,6 +232,36 @@ export function mergeApprovalCards(
   return changed ? [...byId.values()] : (current as ApprovalCardWithOptimistic[]);
 }
 
+/**
+ * 以服务端权威 pending 快照执行差集收敛：
+ * - 清除本地不在快照里的旧 pending 僵尸卡；
+ * - 合并快照中的待处理卡片（遵循 runtimeEpoch / revision 单调约束）。
+ */
+export function reconcileApprovalSnapshot(
+  current: readonly ApprovalCardWithOptimistic[],
+  snapshot: readonly V3ApprovalCard[],
+): ApprovalCardWithOptimistic[] {
+  const snapshotIds = new Set<string>();
+  const validSnapshot: V3ApprovalCard[] = [];
+  for (const card of snapshot ?? []) {
+    if (card && typeof card.approvalId === "string" && card.approvalId) {
+      snapshotIds.add(card.approvalId);
+      validSnapshot.push(card);
+    }
+  }
+  let removedAny = false;
+  const surviving = (current ?? []).filter((card) => {
+    const isZombiePending = card.status === "pending" && !snapshotIds.has(card.approvalId);
+    if (isZombiePending) removedAny = true;
+    return !isZombiePending;
+  });
+  const merged = mergeApprovalCards(surviving, validSnapshot);
+  if (!removedAny && merged === surviving) {
+    return current as ApprovalCardWithOptimistic[];
+  }
+  return merged;
+}
+
 function pruneStaleCards(
   cards: readonly ApprovalCardWithOptimistic[],
   nowMs: number,
@@ -280,6 +312,35 @@ function extractApprovalCards(payload: unknown): V3ApprovalCard[] {
     if (isApprovalCardLike(record.card)) return [record.card];
   }
   return [];
+}
+
+function extractResyncSnapshot(payload: unknown): {
+  readonly hasSnapshot: boolean;
+  readonly cards: V3ApprovalCard[];
+} {
+  if (Array.isArray(payload)) {
+    return { hasSnapshot: true, cards: payload.filter(isApprovalCardLike) };
+  }
+  if (payload && typeof payload === "object") {
+    const record = payload as Record<string, unknown>;
+    for (const key of ["pending", "approvals", "cards", "items"] as const) {
+      const candidate = record[key];
+      if (Array.isArray(candidate)) {
+        return { hasSnapshot: true, cards: candidate.filter(isApprovalCardLike) };
+      }
+    }
+  }
+  return { hasSnapshot: false, cards: [] };
+}
+
+function extractConflictApprovalFromError(error: unknown): V3ApprovalCard | null {
+  if (!error || typeof error !== "object") return null;
+  const record = error as { status?: unknown; details?: unknown };
+  if (record.status !== 409 && record.status !== 410) return null;
+  const details = record.details;
+  if (!details || typeof details !== "object") return null;
+  const approval = (details as Record<string, unknown>).approval;
+  return extractApprovalCards(approval)[0] ?? null;
 }
 
 function optimisticTerminalCard(
@@ -713,6 +774,8 @@ export interface ApprovalBannerTrayProps {
   className?: string | undefined;
   onJumpToSource?: ((sourceSessionKey: string) => void) | undefined;
   readonly onDecided?: ((approvalId: string, decision: string) => void) | undefined;
+  /** 本地过期卡片被清理时的回调（未提供时回退触发 onDecided(id, "expired")）。 */
+  readonly onExpired?: ((approvalIds: readonly string[]) => void) | undefined;
   /** 初始卡片快照（纯展示与测试用）；后续仍以实时订阅为准。 */
   initialCards?: readonly V3ApprovalCard[] | undefined;
   /** 可选：把原始 `card.botKey` 映射为 Bot 昵称。 */
@@ -732,17 +795,25 @@ interface ApprovalCardError {
  * - 决策请求携带 `expectedRequestBinding` 与 `resolvedRole: "operator-ui"`，乐观禁用防双击。
  */
 export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
-  const { sessionKey, className, onJumpToSource, onDecided, initialCards, botNameMap } = props;
+  const { sessionKey, className, onJumpToSource, onDecided, onExpired, initialCards, botNameMap } =
+    props;
 
   const initialCardsRef = useRef<readonly V3ApprovalCard[] | undefined>(initialCards);
   initialCardsRef.current = initialCards;
+  const onDecidedRef = useRef(onDecided);
+  onDecidedRef.current = onDecided;
+  const onExpiredRef = useRef(onExpired);
+  onExpiredRef.current = onExpired;
 
   const mountedRef = useRef(true);
   const busyRef = useRef<Set<string>>(new Set());
+  const notifiedExpiredRef = useRef<Set<string>>(new Set());
 
   const [cards, setCards] = useState<ApprovalCardWithOptimistic[]>(() =>
     mergeApprovalCards([], initialCards ?? []),
   );
+  const cardsRef = useRef<readonly ApprovalCardWithOptimistic[]>(cards);
+  cardsRef.current = cards;
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [expanded, setExpanded] = useState(true);
   const [busyDecisions, setBusyDecisions] = useState<Record<string, string>>({});
@@ -755,16 +826,19 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
     };
   }, []);
 
-  // —— 初始快照 + 实时订阅（三台 Mac 通过网关 SSE 同步同一份审批状态） ——
+  // —— 初始快照 + 实时订阅（三台 Mac 通过网关 SSE 同步同一份审批状态；断线期间 15s 降级轮询） ——
   useEffect(() => {
     setCards(mergeApprovalCards([], initialCardsRef.current ?? []));
     setBusyDecisions({});
     setCardErrors({});
     busyRef.current.clear();
+    notifiedExpiredRef.current.clear();
     setNowMs(Date.now());
     if (!sessionKey) return;
 
     let disposed = false;
+    let degradedPollTimer: number | null = null;
+
     const applyIncoming = (payload: unknown) => {
       if (disposed) return;
       const incoming = extractApprovalCards(payload);
@@ -772,9 +846,32 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
       setCards((previous) => mergeApprovalCards(previous, incoming));
       setNowMs(Date.now());
     };
+    const applySnapshot = (snapshot: readonly V3ApprovalCard[]) => {
+      if (disposed) return;
+      setCards((previous) => reconcileApprovalSnapshot(previous, snapshot));
+      setNowMs(Date.now());
+    };
     const refreshPending = () => {
       if (disposed) return;
-      void listPendingApprovals(sessionKey).then(applyIncoming, () => undefined);
+      void listPendingApprovals(sessionKey).then(
+        (list) => {
+          applySnapshot(list);
+        },
+        () => undefined,
+      );
+    };
+    const stopDegradedPolling = () => {
+      if (degradedPollTimer === null) return;
+      window.clearInterval(degradedPollTimer);
+      degradedPollTimer = null;
+    };
+    const startDegradedPolling = () => {
+      if (disposed || degradedPollTimer !== null) return;
+      degradedPollTimer = window.setInterval(() => {
+        if (disposed) return;
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        refreshPending();
+      }, DEGRADED_POLL_INTERVAL_MS);
     };
 
     refreshPending();
@@ -784,21 +881,35 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
       unsubscribe = subscribeApprovalCards(
         sessionKey,
         (event) => {
+          stopDegradedPolling();
           applyIncoming(event.approval);
         },
         {
-          onResync: () => {
-            refreshPending();
+          onOpen: () => {
+            stopDegradedPolling();
           },
-          onError: () => undefined,
+          onResync: (info) => {
+            stopDegradedPolling();
+            const parsed = extractResyncSnapshot(info);
+            if (parsed.hasSnapshot) {
+              applySnapshot(parsed.cards);
+            } else {
+              refreshPending();
+            }
+          },
+          onError: () => {
+            startDegradedPolling();
+          },
         },
       );
     } catch {
       unsubscribe = null;
+      startDegradedPolling();
     }
 
     return () => {
       disposed = true;
+      stopDegradedPolling();
       try {
         unsubscribe?.();
       } catch {
@@ -812,14 +923,35 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
     [cards],
   );
 
-  // —— 1s 心跳：驱动倒计时；本地到期后保留短暂「已过期」态再清理 ——
+  // —— 1s 心跳：驱动倒计时；本地到期后保留短暂「已过期」态再清理并通知外部刷新 ——
   useEffect(() => {
     if (!hasRawPending) return;
     setNowMs(Date.now());
     const timer = window.setInterval(() => {
       const tickNow = Date.now();
       setNowMs(tickNow);
+      const newlyExpired: string[] = [];
+      for (const card of cardsRef.current) {
+        if (
+          card.status === "pending" &&
+          Number.isFinite(card.expiresAtMs) &&
+          tickNow >= card.expiresAtMs + LOCAL_EXPIRY_GRACE_MS &&
+          !notifiedExpiredRef.current.has(card.approvalId)
+        ) {
+          notifiedExpiredRef.current.add(card.approvalId);
+          newlyExpired.push(card.approvalId);
+        }
+      }
       setCards((previous) => pruneStaleCards(previous, tickNow));
+      if (newlyExpired.length > 0) {
+        if (onExpiredRef.current) {
+          onExpiredRef.current(newlyExpired);
+        } else if (onDecidedRef.current) {
+          for (const id of newlyExpired) {
+            onDecidedRef.current(id, "expired");
+          }
+        }
+      }
     }, TICK_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [hasRawPending]);
@@ -870,6 +1002,16 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
         }
       } catch (error) {
         if (!mountedRef.current) return;
+        const conflictApproval = extractConflictApprovalFromError(error);
+        if (conflictApproval) {
+          setCards((previous) => mergeApprovalCards(previous, [conflictApproval]));
+          setNowMs(Date.now());
+          if (conflictApproval.status !== "pending") {
+            setCardErrors((previous) => omitRecordKey(previous, approvalId));
+            onDecided?.(approvalId, conflictApproval.decision ?? conflictApproval.status);
+            return;
+          }
+        }
         setCardErrors((previous) => ({
           ...previous,
           [approvalId]: { message: describeDecisionError(error), decision },

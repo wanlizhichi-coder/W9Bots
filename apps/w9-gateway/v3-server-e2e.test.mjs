@@ -354,25 +354,36 @@ test("e2e: approvals chain via v3Client — list alias, live SSE replay→resolv
   const unrelated = await listPendingApprovals("sess_stranger", opts);
   assert.equal(unrelated.length, 0);
 
-  // Subscribe SSE through the real client; pending card is replayed on connect.
+  // Subscribe SSE through the real client; pending card is delivered in the authoritative `resync` snapshot.
   const sseAbort = new AbortController();
   const events = [];
+  const resyncs = [];
   const errors = [];
   const unsubscribe = subscribeApprovalCards(
     "sess_e2e",
     (ev) => events.push(ev),
-    { ...opts, signal: sseAbort.signal, onError: (e) => errors.push(e), initialBackoffMs: 20, maxBackoffMs: 200 },
+    {
+      ...opts,
+      signal: sseAbort.signal,
+      onResync: (info) => resyncs.push(info),
+      onError: (e) => errors.push(e),
+      initialBackoffMs: 20,
+      maxBackoffMs: 200,
+    },
   );
   t.after(() => {
     unsubscribe();
     sseAbort.abort();
   });
 
-  await waitFor(() => events.some((e) => e.approval.approvalId === approvalId), { label: "approval replay SSE" });
-  const replay = events.find((e) => e.approval.approvalId === approvalId);
-  assert.equal(replay.action, "replay");
-  assert.equal(replay.approval.status, "pending");
-  assert.equal(replay.approval.presentation.title, "Deploy to prod");
+  await waitFor(
+    () => resyncs.some((r) => Array.isArray(r?.approvals) && r.approvals.some((a) => a.approvalId === approvalId)),
+    { label: "approval resync SSE" },
+  );
+  const resynced = resyncs.flatMap((r) => r?.approvals || []).find((a) => a.approvalId === approvalId);
+  assert.ok(resynced, "resync snapshot must include the pending approval");
+  assert.equal(resynced.status, "pending");
+  assert.equal(resynced.presentation.title, "Deploy to prod");
 
   // Decide approve via client → resolved card + live SSE convergence.
   const decided = await decideV3Approval(

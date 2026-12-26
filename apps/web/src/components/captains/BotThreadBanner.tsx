@@ -62,7 +62,7 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
   );
   const isRemoteStreamingOnly = remoteStreaming && !directChat.isStreaming;
 
-  const { workers, subagents, dispatchingToolName } = directChat;
+  const { workers, subagents, dispatchingToolName, awaitingFirstToken } = directChat;
 
   const activeWorkers = useMemo(() => workers.filter((w) => w.running), [workers]);
   const attentionWorkerCount = useMemo(
@@ -75,6 +75,7 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
   );
   const activeTaskCount = activeWorkers.length + activeSubagents.length;
   const isDispatching = Boolean(dispatchingToolName);
+  const isThinking = awaitingFirstToken && !isDispatching;
 
   // Reset transient drawer state when switching Bots.
   useEffect(() => {
@@ -165,13 +166,14 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
       .filter((p) => p !== "unread"),
   ]);
   const mood = presence === "working" || presence === "attention" ? presence : "awake";
-  const approvalSessionKey = directChat.botKey ?? thread.id;
+  const approvalSessionKey = directChat.botKey ?? threadKeyOf(thread);
 
   const hasStatusPills =
     isRemoteStreamingOnly ||
     directChat.canRetryLastFailed ||
     directChat.gatewayState === "offline" ||
     isDispatching ||
+    isThinking ||
     activeTaskCount > 0;
 
   return (
@@ -237,6 +239,14 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
                 <LoaderCircleIcon className="size-3 animate-spin" />
                 <span>正在派发任务…</span>
               </span>
+            ) : isThinking && activeTaskCount === 0 ? (
+              <span
+                data-w9-thinking-pill="true"
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-border/70 bg-muted/40 px-2.5 text-[11px] font-medium text-muted-foreground"
+              >
+                <LoaderCircleIcon className="size-3 animate-spin" />
+                <span>思考中…</span>
+              </span>
             ) : null}
 
             {activeTaskCount > 0 ? (
@@ -279,6 +289,14 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
               >
                 <LoaderCircleIcon className="size-3 animate-spin" />
                 <span>正在派发任务…</span>
+              </span>
+            ) : isThinking && activeTaskCount > 0 ? (
+              <span
+                data-w9-thinking-pill="true"
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-border/70 bg-muted/40 px-2.5 text-[11px] font-medium text-muted-foreground"
+              >
+                <LoaderCircleIcon className="size-3 animate-spin" />
+                <span>思考中…</span>
               </span>
             ) : null}
           </div>

@@ -1,5 +1,6 @@
 import type { ScheduledTaskSchedule } from "@t3tools/contracts";
 import { useMessages } from "gt-react";
+import { useEffect, useRef, useState } from "react";
 
 import { useClientSettings } from "../../hooks/useSettings";
 import { scheduleLabel } from "../settings/scheduledTasksSettings.logic";
@@ -43,6 +44,22 @@ export function RoutineFields(props: {
   readonly onChange: (next: RoutineDraft | null) => void;
 }) {
   const { id, value, onChange } = props;
+  const [hoursText, setHoursText] = useState<string>(() =>
+    String((value ?? props.fallback).everyHours),
+  );
+  const lastPushedHoursRef = useRef<number | null>(null);
+  const currentHours = value?.everyHours;
+  const isCleared = value === null;
+
+  useEffect(() => {
+    if (isCleared || currentHours === undefined) return;
+    if (lastPushedHoursRef.current === currentHours) {
+      lastPushedHoursRef.current = null;
+      return;
+    }
+    setHoursText(currentHours >= 1 ? String(currentHours) : "");
+  }, [currentHours, isCleared]);
+
   const patch = (change: Partial<RoutineDraft>) =>
     onChange({ ...(value ?? props.fallback), ...change });
   return (
@@ -92,8 +109,22 @@ export function RoutineFields(props: {
             min={1}
             max={168}
             className="w-24"
-            value={String(value.everyHours)}
-            onChange={(event) => patch({ everyHours: Number(event.target.value) })}
+            value={hoursText}
+            onChange={(event) => {
+              const raw = event.target.value;
+              setHoursText(raw);
+              const trimmed = raw.trim();
+              if (!trimmed) {
+                lastPushedHoursRef.current = 0;
+                patch({ everyHours: 0 });
+                return;
+              }
+              const parsed = Number(trimmed);
+              const nextHours =
+                Number.isFinite(parsed) && parsed >= 1 && parsed <= 168 ? parsed : 0;
+              lastPushedHoursRef.current = nextHours;
+              patch({ everyHours: nextHours });
+            }}
           />
         ) : (
           <Input
@@ -121,4 +152,6 @@ export function RoutineFields(props: {
 
 export const isRoutineValid = (draft: RoutineDraft) =>
   draft.prompt.trim().length > 0 &&
-  (draft.cadence === "hourly" ? draft.everyHours >= 1 : /^\d{2}:\d{2}$/u.test(draft.timeOfDay));
+  (draft.cadence === "hourly"
+    ? Number.isFinite(draft.everyHours) && draft.everyHours >= 1 && draft.everyHours <= 168
+    : /^\d{2}:\d{2}$/u.test(draft.timeOfDay));

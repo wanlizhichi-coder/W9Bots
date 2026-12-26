@@ -1065,11 +1065,12 @@ export function createApprovalManager({
    * pushes live increments in strictly increasing per-approval revision order.
    * Returns an unsubscribe() function.
    */
-  function subscribeApprovals(sessionKey, listener) {
+  function subscribeApprovals(sessionKey, listener, options = {}) {
     requireNonEmptyString(sessionKey, "sessionKey");
     if (typeof listener !== "function") {
       throw new W9Error("INVALID_ARGUMENT", "listener must be a function", 400);
     }
+    const replayPending = options?.replay !== false;
     const sub = { listener, lastRevision: new Map() };
     let set = subscribers.get(sessionKey);
     if (!set) {
@@ -1078,18 +1079,30 @@ export function createApprovalManager({
     }
     set.add(sub);
 
-    let pending = [];
-    try {
-      pending = listPendingForSession(sessionKey);
-    } catch {
-      pending = [];
-    }
-    for (const approval of pending) {
-      sub.lastRevision.set(approval.approvalId, approval.revision);
+    if (replayPending) {
+      let pending = [];
       try {
-        listener(buildApprovalEvent("replay", approval, sessionKey));
+        pending = listPendingForSession(sessionKey);
       } catch {
-        // ignore listener failure during replay
+        pending = [];
+      }
+      for (const approval of pending) {
+        sub.lastRevision.set(approval.approvalId, approval.revision);
+        try {
+          listener(buildApprovalEvent("replay", approval, sessionKey));
+        } catch {
+          // ignore listener failure during replay
+        }
+      }
+    } else {
+      // Seed revisions from the current pending snapshot so the first live
+      // update is not dropped, while the caller delivers its own resync frame.
+      try {
+        for (const approval of listPendingForSession(sessionKey)) {
+          sub.lastRevision.set(approval.approvalId, approval.revision);
+        }
+      } catch {
+        // best-effort
       }
     }
 

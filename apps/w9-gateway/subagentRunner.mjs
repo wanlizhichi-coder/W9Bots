@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { spawn as spawnProcess, execFileSync, execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { isDisallowedModel } from "./backgroundRuntime.mjs";
+import { isDisallowedModel, redactSecretsText } from "./backgroundRuntime.mjs";
 
 export { isDisallowedModel };
 
@@ -79,15 +79,76 @@ function routeOverrides() {
   try { const parsed = JSON.parse(process.env.W9_SUBAGENT_SSH_MAP || "{}"); return parsed && typeof parsed === "object" ? parsed : {}; } catch { return {}; }
 }
 
+function existingDir(dir) {
+  try {
+    return fs.existsSync(dir);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * W1: local PATH for spawned agents — includes the npm-global / pnpm / bun bin dirs (kept only
+ * when they exist on this host) alongside the classic Homebrew / local-bin locations.
+ */
+export function buildSubagentLocalPath(baseEnv = process.env) {
+  const home = baseEnv?.HOME || os.homedir();
+  const candidates = [
+    `${home}/.npm-global/bin`,
+    `${home}/.local/share/pnpm`,
+    `${home}/.bun/bin`,
+    `${home}/.local/bin`,
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+  ].filter(existingDir);
+  const basePath = typeof baseEnv?.PATH === "string" ? baseEnv.PATH : "";
+  return [...candidates, ...(basePath ? [basePath] : [])].join(":");
+}
+
+/**
+ * W1: tail-truncate a UTF-8 string to at most `maxBytes` bytes WITHOUT cutting a multi-byte
+ * character in half (leading continuation bytes `10xxxxxx` are skipped).
+ */
+export function truncateUtf8Tail(text, maxBytes) {
+  const str = typeof text === "string" ? text : String(text ?? "");
+  const limit = Number(maxBytes);
+  if (!Number.isFinite(limit) || limit <= 0) return "";
+  const buf = Buffer.from(str, "utf8");
+  if (buf.length <= limit) return str;
+  let start = buf.length - Math.floor(limit);
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
+  return buf.subarray(start).toString("utf8");
+}
+
 function routesWithOverrides() {
   const overrides = routeOverrides();
-  return DEFAULT_ROUTES.map((route) => {
-    const candidates = [route.machineLabel, route.environmentId, route.sshHost, ...route.aliases];
-    const override = candidates.map((key) => overrides[key]).find((x) => x && (typeof x === "object" || typeof x === "string"));
-    if (!override) return { ...route, aliases: [...route.aliases] };
+  const matchedKeys = new Set();
+  const list = DEFAULT_ROUTES.map((route) => {
+    const candidates = [route.machineLabel, route.environmentId, route.sshHost, ...route.aliases].filter(Boolean);
+    const matchedKey = candidates.find((key) => overrides[key] && (typeof overrides[key] === "object" || typeof overrides[key] === "string"));
+    if (!matchedKey) return { ...route, aliases: [...route.aliases] };
+    matchedKeys.add(matchedKey);
+    const override = overrides[matchedKey];
     if (typeof override === "string") return { ...route, sshHost: override, mode: "ssh", aliases: [...route.aliases] };
     return { ...route, ...override, aliases: [...new Set([...route.aliases, ...(Array.isArray(override.aliases) ? override.aliases : [])])] };
   });
+  for (const [key, value] of Object.entries(overrides)) {
+    if (matchedKeys.has(key) || !value) continue;
+    if (typeof value === "string") {
+      list.push({ aliases: [key, value], mode: "ssh", sshHost: value, machineLabel: key, environmentId: key, defaultHome: "/home/dev" });
+    } else if (typeof value === "object") {
+      list.push({
+        aliases: [...new Set([key, ...(Array.isArray(value.aliases) ? value.aliases : [])])],
+        mode: value.mode || (value.sshHost ? "ssh" : "local"),
+        sshHost: value.sshHost || key,
+        machineLabel: value.machineLabel || key,
+        environmentId: value.environmentId || key,
+        defaultHome: value.defaultHome || "/home/dev",
+        ...value,
+      });
+    }
+  }
+  return list;
 }
 
 function parseBotEnvironment(botKey) {
@@ -158,7 +219,7 @@ export function resolveSubagentTarget(input = {}) {
 
 function commandExists(command) {
   if (path.isAbsolute(command)) return fs.existsSync(command);
-  const env = sanitizeSubagentEnv(process.env, { PATH: `${process.env.HOME || os.homedir()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ""}` });
+  const env = sanitizeSubagentEnv(process.env, { PATH: buildSubagentLocalPath(process.env) });
   try { execFileSync("which", [command], { stdio: "ignore", env }); return true; } catch { return false; }
 }
 
@@ -186,14 +247,19 @@ function shellQuote(value) { return `'${String(value).replace(/'/g, "'\\''")}'`;
 function safeId(value) { return String(value || "subagent").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80) || "subagent"; }
 export function buildRemoteShellCommand({ bin, args, cwd, pidfile }) {
   const quotedArgs = args.map((arg) => shellQuote(arg)).join(" ");
+  const binCmd = `${shellQuote(bin)} ${quotedArgs}`;
   return [
-    'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"',
+    // W1: PATH covers ~/.npm-global/bin, pnpm and bun global bins (only directories that exist).
+    'for _w9d in "$HOME/.npm-global/bin" "$HOME/.local/share/pnpm" "$HOME/.bun/bin" "$HOME/.local/bin" "/opt/homebrew/bin" "/usr/local/bin"; do [ -d "$_w9d" ] && PATH="$_w9d:$PATH"; done; export PATH',
     `pidfile=${shellQuote(pidfile)}`,
     `cd ${shellQuote(cwd)} || exit 1`,
     "exec 3<&0",
-    `${shellQuote(bin)} ${quotedArgs} <&3 & child=$!`,
+    // W1: run the agent in its OWN process group (perl setpgid + exec, fallback to a plain
+    // sub-shell) so timeout/cancel can reap the whole remote process tree via `kill -- -$child`.
+    `if command -v perl >/dev/null 2>&1; then perl -e 'use POSIX (); POSIX::setpgid(0,0); exec @ARGV; exit 127' ${binCmd} <&3 & child=$!; else ${binCmd} <&3 & child=$!; fi`,
     'printf \'%s\\n\' "$child" > "$pidfile"',
-    `trap 'kill -TERM "$child" 2>/dev/null || true; rm -f "$pidfile"' INT TERM HUP`,
+    // Kill the entire process group on INT/TERM/HUP, falling back to the direct child.
+    `trap 'kill -TERM -- -"$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null || true; rm -f "$pidfile"' INT TERM HUP`,
     'wait "$child"',
     'rc=$?',
     'exec 3<&-',
@@ -230,7 +296,13 @@ export function buildSubagentCommandSpec(input = {}) {
           const keys = [target.environmentId, target.sshHost, target.machineLabel, ...(target.aliases || [])];
           provider = keys.map((key) => mapped[key]).find((value) => typeof value === "string") || provider;
         }
-      } catch {}
+      } catch (err) {
+        // W1: never swallow a malformed provider map silently — the subagent then runs on the
+        // wrong provider (or none), which is very hard to diagnose from a chat-only error.
+        console.warn(
+          `[W9 subagent] W9_SUBAGENT_CODEX_PROVIDER_BY_HOST is not valid JSON and was ignored: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
     if (provider && /^[a-zA-Z0-9_-]{1,40}$/.test(provider)) args.push("-c", `model_provider=${provider}`);
     args.push("--json", "-");
@@ -248,7 +320,7 @@ export function buildSubagentCommandSpec(input = {}) {
       args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3", "--", target.sshHost, remote];
     }
   }
-  const env = sanitizeSubagentEnv(process.env, { PATH: `${process.env.HOME || os.homedir()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ""}` });
+  const env = sanitizeSubagentEnv(process.env, { PATH: buildSubagentLocalPath(process.env) });
   return { command, args, cwd: target.mode === "local" ? target.cwd : undefined, env, prompt, agent, model, target, readOnly, title: input.title || "后台任务", remotePidfile };
 }
 
@@ -298,7 +370,9 @@ export async function reapOrphanedSubagentProcess(record, options = {}) {
   try {
     const expectedPattern = expected === "claude" ? "*claude*" : expected === "codex" ? "*codex*" : "";
     if (!expectedPattern) return { ok: false, reason: "invalid_expected_command" };
-    const cmd = `if [ -s ${shellQuote(pidFile)} ]; then pid=$(cat ${shellQuote(pidFile)}); case "$pid" in (*[!0-9]*|'') exit 2;; esac; line=$(ps -o command= -p "$pid" 2>/dev/null || true); case "$line" in ${expectedPattern}) kill -TERM "$pid" 2>/dev/null || true; sleep 0.2; kill -KILL "$pid" 2>/dev/null || true;; (*) exit 3;; esac; rm -f ${shellQuote(pidFile)}; fi`;
+    const termKill = `kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true`;
+    const forceKill = `kill -KILL -- -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true`;
+    const cmd = `if [ -s ${shellQuote(pidFile)} ]; then pid=$(cat ${shellQuote(pidFile)}); case "$pid" in (*[!0-9]*|'') exit 2;; esac; line=$(ps -o command= -p "$pid" 2>/dev/null || true); case "$line" in ${expectedPattern}) ${termKill}; sleep 0.2; ${forceKill};; (*) exit 3;; esac; rm -f ${shellQuote(pidFile)}; fi`;
     await execFileFn("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", record.sshTarget, cmd], { encoding: "utf8" });
     return { ok: true, remote: true, sshTarget: record.sshTarget };
   } catch (error) { return { ok: false, reason: "remote_reap_failed", error: error?.message || String(error) }; }
@@ -313,31 +387,80 @@ export function createSubagentManager(options = {}) {
   const requestedMinTimeoutMs = Number(options.minTimeoutMs ?? 15000);
   const minTimeoutMs = Number.isFinite(requestedMinTimeoutMs) && requestedMinTimeoutMs > 0 ? requestedMinTimeoutMs : 15000;
   const executor = options.executor;
+  const reapFn = typeof options.reapFn === "function" ? options.reapFn : reapOrphanedSubagentProcess;
+  const warnFn =
+    typeof options.warn === "function"
+      ? options.warn
+      : (...args) => {
+          try {
+            console.warn(...args);
+          } catch {
+            // ignore
+          }
+        };
   let onComplete = typeof options.onComplete === "function" ? options.onComplete : null;
   let disposed = false;
 
   function appendCapture(ctx, stream, value) {
     const decoder = stream === "stdout" ? ctx.stdoutDecoder : ctx.stderrDecoder;
     const text = Buffer.isBuffer(value) ? decoder.write(value) : String(value ?? ""); if (!text) return;
-    const current = ctx[stream]; const combined = current + text; const bytes = Buffer.byteLength(combined, "utf8");
-    ctx[stream] = bytes <= MAX_CAPTURE_BYTES ? combined : Buffer.from(combined, "utf8").subarray(-MAX_CAPTURE_BYTES).toString("utf8");
+    const current = ctx[stream]; const combined = current + text;
+    // W1: tail truncation skips UTF-8 continuation bytes so Chinese text is never cut in half.
+    ctx[stream] = truncateUtf8Tail(combined, MAX_CAPTURE_BYTES);
     if (stream === "stdout") {
-      ctx.stdoutLines += text; if (Buffer.byteLength(ctx.stdoutLines, "utf8") > MAX_CAPTURE_BYTES) ctx.stdoutLines = Buffer.from(ctx.stdoutLines, "utf8").subarray(-MAX_CAPTURE_BYTES).toString("utf8"); const lines = ctx.stdoutLines.split(/\r?\n/); ctx.stdoutLines = lines.pop() || "";
+      ctx.stdoutLines += text; if (Buffer.byteLength(ctx.stdoutLines, "utf8") > MAX_CAPTURE_BYTES) ctx.stdoutLines = truncateUtf8Tail(ctx.stdoutLines, MAX_CAPTURE_BYTES); const lines = ctx.stdoutLines.split(/\r?\n/); ctx.stdoutLines = lines.pop() || "";
       for (const line of lines) { try { const ev = JSON.parse(line); const item = ev?.item || ev?.msg || ev; const candidate = item?.type === "agent_message" ? (item.text || item.message) : ev?.type === "response.output_text.done" ? (ev.text || ev.output_text) : ev?.type === "item.completed" ? ev.item?.text : null; if (typeof candidate === "string" && candidate.trim()) ctx.latestStructuredText = candidate.trim(); } catch {} }
     }
   }
   function killProcess(ctx, signal) { const pid = ctx.child?.pid; if (!pid) return; let sent = false; if (ctx.spec.target?.mode === "local") { try { process.kill(-pid, signal); sent = true; } catch {} } if (!sent) { try { ctx.child.kill(signal); } catch {} } }
   function scheduleKill(ctx, finishTimeout = false) { if (ctx.killTimer || ctx.settled) return; if (graceMs <= 0) { killProcess(ctx, "SIGKILL"); if (finishTimeout && executor) finish(ctx, "timeout", { error: "子代理超时" }); return; } ctx.killTimer = setTimeout(() => { ctx.killTimer = null; if (!ctx.settled) { killProcess(ctx, "SIGKILL"); if (finishTimeout && executor) finish(ctx, "timeout", { error: "子代理超时" }); } }, graceMs); ctx.killTimer.unref?.(); }
+  /**
+   * W1: remote cleanup for SSH subagents. Waits `graceMs` after the local SIGTERM so the remote
+   * process can exit on its own (ssh HUP -> trap kills its process group) before we reap; the
+   * reap itself kills the whole remote process group and logs a warning on failure.
+   */
   function remoteCleanup(ctx) {
-    if (executor || ctx.spec.target?.mode !== "ssh" || !ctx.spec.target?.sshHost || !ctx.spec.remotePidfile) return;
-    void reapOrphanedSubagentProcess({ expectedCmd: ctx.spec.agent, remotePidFile: ctx.spec.remotePidfile, sshTarget: ctx.spec.target.sshHost }).catch(() => {});
+    const injectable = typeof options.reapFn === "function";
+    if ((executor && !injectable) || ctx.spec.target?.mode !== "ssh" || !ctx.spec.target?.sshHost || !ctx.spec.remotePidfile) return;
+    if (ctx.remoteCleanupTimer) return;
+    const run = () => {
+      ctx.remoteCleanupTimer = null;
+      if (ctx.settled && !ctx.timedOut && !ctx.cancelled) return;
+      Promise.resolve()
+        .then(() =>
+          reapFn({
+            expectedCmd: ctx.spec.agent,
+            remotePidFile: ctx.spec.remotePidfile,
+            sshTarget: ctx.spec.target.sshHost,
+          }),
+        )
+        .then((res) => {
+          if (res && res.ok === false && res.reason && res.reason !== "not_running" && res.reason !== "command_mismatch") {
+            warnFn(
+              `[W9 subagent] remote cleanup incomplete for ${ctx.record.subagentId}: ${res.reason}${res.error ? ` (${res.error})` : ""}`,
+            );
+          }
+        })
+        .catch((err) => {
+          warnFn(
+            `[W9 subagent] remote cleanup failed for ${ctx.record.subagentId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+    };
+    if (graceMs <= 0) {
+      run();
+      return;
+    }
+    ctx.remoteCleanupTimer = setTimeout(run, graceMs);
+    ctx.remoteCleanupTimer.unref?.();
   }
 
   function finish(ctx, status, data = {}) {
     if (ctx.settled) return; ctx.settled = true; if (ctx.timer) clearTimeout(ctx.timer); if (ctx.killTimer) clearTimeout(ctx.killTimer);
     active.delete(ctx.record.subagentId); activeSubagentIds.delete(ctx.record.subagentId);
     const finishedAt = new Date().toISOString(); const durationMs = Date.now() - ctx.startedMs; const output = (typeof data.output === "string" && data.output.trim() ? data.output : "") || (ctx.latestStructuredText && ctx.latestStructuredText.trim() ? ctx.latestStructuredText : "") || extractSubagentOutput({ agent: ctx.spec.agent, stdout: ctx.stdout }); const error = data.error ? String(data.error) : (status === "failed" ? String(ctx.stderr || "子代理执行失败").trim() : "");
-    Object.assign(ctx.record, { status, finishedAt, durationMs, exitCode: data.exitCode ?? (status === "completed" ? 0 : null), summary: output.slice(0, 4000), outputPreview: output.slice(-2000), error: error || undefined, updatedAt: finishedAt });
+    // W1: summary / outputPreview / error are always redacted before they leave the runner.
+    Object.assign(ctx.record, { status, finishedAt, durationMs, exitCode: data.exitCode ?? (status === "completed" ? 0 : null), summary: redactSecretsText(output.slice(0, 4000)), outputPreview: redactSecretsText(output.slice(-2000)), error: error ? redactSecretsText(error) || undefined : undefined, updatedAt: finishedAt });
     ctx.completionPromise = onComplete && !disposed ? Promise.resolve(onComplete({ ...ctx.record }, data)).catch(() => {}) : Promise.resolve(); ctx.resolve?.({ ...ctx.record });
   }
   async function run(ctx) {
@@ -355,7 +478,7 @@ export function createSubagentManager(options = {}) {
       const exitCode = result?.exitCode ?? result?.code; if (result?.stdout && result.stdout !== ctx.stdout) appendCapture(ctx, "stdout", result.stdout); if (result?.stderr && result.stderr !== ctx.stderr) appendCapture(ctx, "stderr", result.stderr); const output = result?.output || ctx.latestStructuredText || extractSubagentOutput({ agent: ctx.spec.agent, stdout: ctx.stdout }); const signal = result?.signal; const failed = result?.status === "failed" || result?.status === "error" || result?.ok === false || signal || exitCode === null || (exitCode !== undefined && Number(exitCode) !== 0); const signalError = signal ? `子代理被信号 ${signal} 终止` : ""; finish(ctx, failed ? "failed" : "completed", { ...result, output, exitCode: exitCode ?? (failed ? null : 0), error: result?.error || signalError || (failed ? ctx.stderr : "") });
     } catch (err) { if (ctx.settled) return; if (ctx.timedOut || ctx.abortController.signal.reason?.message === "timeout") return finish(ctx, "timeout", { error: `子代理超时（${Math.round(timeout.sec)} 秒）`, output: ctx.latestStructuredText || extractSubagentOutput({ agent: ctx.spec.agent, stdout: ctx.stdout }) }); if (ctx.cancelled) return finish(ctx, "cancelled", { error: "子代理已取消" }); finish(ctx, "failed", { error: err instanceof Error ? err.message : String(err), output: ctx.latestStructuredText || extractSubagentOutput({ agent: ctx.spec.agent, stdout: ctx.stdout }) }); }
   }
-  function spawn(input = {}) { if (disposed) throw new Error("子代理管理器已关闭"); if (active.size >= maxConcurrent) throw new Error(`子代理并发数已达上限（${maxConcurrent}）`); const subagentId = `subagent_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`; const target = resolveSubagentTarget(input); const spec = buildSubagentCommandSpec({ ...input, subagentId, target }); const now = new Date().toISOString(); const timeout = normalizedTimeout(input, minTimeoutMs); const record = { subagentId, botKey: input.botKey || "", sourceMessageId: input.sourceMessageId || "", sourceActionId: input.sourceActionId || "", title: String(input.title || "后台任务"), brief: String(input.brief || input.task || ""), status: "starting", startedAt: now, updatedAt: now, agent: spec.agent, model: spec.model, targetMachine: target.machineLabel, machineLabel: target.machineLabel, environmentId: target.environmentId, projectName: input.projectName || "", cwd: target.cwd, readOnly: input.readOnly === true, timeoutSec: timeout.sec, expectedCmd: spec.agent, remotePidFile: target.mode === "ssh" ? spec.remotePidfile : undefined, sshTarget: target.mode === "ssh" ? target.sshHost : undefined }; const ctx = { input, spec, record, startedMs: Date.now(), abortController: new AbortController(), stdout: "", stderr: "", stdoutLines: "", latestStructuredText: "", stdoutDecoder: new StringDecoder("utf8"), stderrDecoder: new StringDecoder("utf8"), child: null, settled: false, timedOut: false, cancelled: false, timer: null, killTimer: null, completionPromise: Promise.resolve(), resolve: null }; ctx.promise = new Promise((resolve) => { ctx.resolve = resolve; }); active.set(subagentId, ctx); activeSubagentIds.add(subagentId); void run(ctx); return { ...record, promise: ctx.promise, completionPromise: ctx.promise.then(() => ctx.completionPromise) }; }
+  function spawn(input = {}) { if (disposed) throw new Error("子代理管理器已关闭"); if (active.size >= maxConcurrent) throw new Error(`子代理并发数已达上限（${maxConcurrent}）`); const subagentId = `subagent_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`; const target = resolveSubagentTarget(input); const spec = buildSubagentCommandSpec({ ...input, subagentId, target }); const now = new Date().toISOString(); const timeout = normalizedTimeout(input, minTimeoutMs); const record = { subagentId, botKey: input.botKey || "", sourceMessageId: input.sourceMessageId || "", sourceActionId: input.sourceActionId || "", title: String(input.title || "后台任务"), brief: String(input.brief || input.task || ""), status: "starting", startedAt: now, updatedAt: now, agent: spec.agent, model: spec.model, targetMachine: target.machineLabel, machineLabel: target.machineLabel, environmentId: target.environmentId, projectName: input.projectName || "", cwd: target.cwd, readOnly: input.readOnly === true, timeoutSec: timeout.sec, expectedCmd: spec.agent, remotePidFile: target.mode === "ssh" ? spec.remotePidfile : undefined, sshTarget: target.mode === "ssh" ? target.sshHost : undefined }; const ctx = { input, spec, record, startedMs: Date.now(), abortController: new AbortController(), stdout: "", stderr: "", stdoutLines: "", latestStructuredText: "", stdoutDecoder: new StringDecoder("utf8"), stderrDecoder: new StringDecoder("utf8"), child: null, settled: false, timedOut: false, cancelled: false, timer: null, killTimer: null, remoteCleanupTimer: null, completionPromise: Promise.resolve(), resolve: null }; ctx.promise = new Promise((resolve) => { ctx.resolve = resolve; }); active.set(subagentId, ctx); activeSubagentIds.add(subagentId); void run(ctx); return { ...record, promise: ctx.promise, completionPromise: ctx.promise.then(() => ctx.completionPromise) }; }
   function cancel(subagentId) { const ctx = active.get(subagentId); if (!ctx) return { cancelled: false, record: null, completionPromise: Promise.resolve() }; ctx.cancelled = true; killProcess(ctx, "SIGTERM"); remoteCleanup(ctx); scheduleKill(ctx); try { ctx.abortController.abort(new Error("cancelled")); } catch { ctx.abortController.abort(); } if (executor || !ctx.child) finish(ctx, "cancelled", { error: "子代理已取消" }); const completionPromise = ctx.settled ? ctx.completionPromise : ctx.promise.then(() => ctx.completionPromise); return { cancelled: true, record: { ...ctx.record, status: "cancelled" }, completionPromise }; }
   function dispose() { disposed = true; for (const id of [...active.keys()]) cancel(id); }
   return { spawn, cancel, dispose, get activeCount() { return active.size; }, get activeSubagents() { return [...active.values()].map((x) => ({ ...x.record })); }, has: (id) => active.has(id), set _onComplete(handler) { onComplete = typeof handler === "function" ? handler : null; }, set _onState(handler) { options.onState = typeof handler === "function" ? handler : null; } };

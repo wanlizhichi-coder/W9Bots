@@ -606,23 +606,24 @@ function buildOlderContextBlock(olderItems, budgetChars, pinnedState = null) {
     if (avail <= prefix.length + SEARCH_MIN_EXCERPT_CHARS) break;
 
     const text = collapseWhitespace(item.content);
+    const remainingForText = avail - prefix.length;
     const perLineBudget =
-      olderItems.length > 1 ? Math.min(avail - prefix.length, 400) : avail - prefix.length;
+      olderItems.length > 1 ? Math.min(remainingForText, 400) : remainingForText;
     let line;
-    let partial = false;
     if (text.length <= perLineBudget) {
       line = prefix + text;
     } else {
       const excerpt = headTailExcerpt(text, perLineBudget, { msgId: item.id });
       // Flatten the omission marker's newlines so the one-line-per-message format holds.
       line = `${prefix}${excerpt.replace(/\s*\n\s*/g, " ")}`;
-      partial = perLineBudget === avail - prefix.length;
     }
     if (line.length > avail) line = safeSliceUtf16(line, 0, avail);
     if (!text) line = line.trimEnd();
     lines.push(line);
     used += sep + line.length;
-    if (partial) break;
+    // Do not force an early break when `remainingForText <= 400`: the next loop
+    // iteration's own budget check stops only after the real remaining space is
+    // exhausted (previously `partial` was set purely from the <=400 window).
   }
 
   if (lines.length === 0) return "";

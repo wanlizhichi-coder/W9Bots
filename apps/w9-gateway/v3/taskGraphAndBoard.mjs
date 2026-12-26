@@ -24,6 +24,7 @@ import {
   KANBAN_COLUMN,
   sha256Hex,
   canonicalJson,
+  randomId,
   W9Error,
 } from "./contracts.mjs";
 
@@ -71,6 +72,7 @@ const CLAIMABLE_STATUSES = new Set([
   TASK_STATUS.PREPARED,
   TASK_STATUS.ASSIGNED,
   TASK_STATUS.IN_PROGRESS,
+  TASK_STATUS.REVISION,
 ]);
 
 function fail(code, message, status = 400, details = undefined) {
@@ -296,7 +298,20 @@ export function createTaskGraphEngine({
       }
       const normalizedAssignee = typeof assigneeRaw === "string" && assigneeRaw.trim() ? assigneeRaw.trim() : null;
       const effectiveSpec = spec === undefined || spec === null || spec === "" ? description ?? "" : spec;
+      const dedupeOriginId =
+        originKind === "group_room" && typeof originId === "string" && originId.trim() ? originId.trim() : null;
+      const effectiveOriginId = dedupeOriginId ?? originId;
       return store.withWriteTx(() => {
+        if (dedupeOriginId) {
+          const existingByOrigin = db
+            .prepare(
+              "SELECT * FROM v3_tasks WHERE origin_kind = 'group_room' AND origin_id = ? ORDER BY created_at_ms ASC, task_id ASC LIMIT 1",
+            )
+            .get(dedupeOriginId);
+          if (existingByOrigin) {
+            return { ...existingByOrigin, deduplicated: true };
+          }
+        }
         if (getTask(taskId)) {
           throw fail("TASK_EXISTS", `task ${taskId} already exists`, 409);
         }
@@ -316,7 +331,7 @@ export function createTaskGraphEngine({
           parentTaskId,
           roomId,
           originKind,
-          originId,
+          effectiveOriginId,
           title,
           effectiveSpec ?? "",
           TASK_STATUS.PLANNED,
@@ -516,7 +531,7 @@ export function createTaskGraphEngine({
         rows = db
           .prepare(
             `SELECT * FROM v3_tasks
-             WHERE status IN ('planned','prepared','assigned')
+             WHERE status IN ('planned','prepared','assigned','revision')
                AND pinned = 0 AND decision_status = 'open' AND assignee = ?
              ORDER BY priority ASC, created_at_ms ASC`,
           )
@@ -525,7 +540,7 @@ export function createTaskGraphEngine({
         rows = db
           .prepare(
             `SELECT * FROM v3_tasks
-             WHERE status IN ('planned','prepared','assigned')
+             WHERE status IN ('planned','prepared','assigned','revision')
                AND pinned = 0 AND decision_status = 'open'
              ORDER BY priority ASC, created_at_ms ASC`,
           )
@@ -573,6 +588,9 @@ export function createTaskGraphEngine({
           updated_at_ms: ts,
           history_json: pushHistory(task.history_json, entry),
         };
+        if (nextStatus === TASK_STATUS.SUBMITTED && (task.submission_id == null || task.submission_id === "")) {
+          fields.submission_id = randomId("sub");
+        }
         for (const key of Object.keys(patch)) {
           if (PATCHABLE_COLUMNS.has(key)) fields[key] = patch[key];
         }
@@ -704,6 +722,31 @@ export function createTaskGraphEngine({
           const task = getTask(id);
           if (!task || task.status !== TASK_STATUS.IN_PROGRESS) continue;
           if (task.lease_expires_at_ms == null || task.lease_expires_at_ms >= cutoff) continue;
+          if (task.origin_kind === "w9bots_chat") {
+            // Chat-originated tasks cannot safely fall back to an unassigned
+            // `prepared` state (no bot owns the reply thread); park them in
+            // `blocked` so a human can re-dispatch or archive them.
+            const entry = {
+              at_ms: ts,
+              from: task.status,
+              to: TASK_STATUS.BLOCKED,
+              actor: null,
+              actorRole: "system",
+              note: "expired_lease_chat_task",
+              patch: { reason: "expired_lease_chat_task" },
+            };
+            applyUpdates(id, {
+              status: TASK_STATUS.BLOCKED,
+              assignee: null,
+              lease_expires_at_ms: null,
+              heartbeat_at_ms: null,
+              claim_epoch: (task.claim_epoch ?? 0) + 1,
+              row_version: task.row_version + 1,
+              updated_at_ms: ts,
+              history_json: pushHistory(task.history_json, entry),
+            });
+            continue;
+          }
           applyUpdates(id, {
             status: TASK_STATUS.PREPARED,
             assignee: null,
@@ -804,7 +847,10 @@ export function createTaskGraphEngine({
       return store.withWriteTx(() => {
         const task = getTask(taskId);
         if (!task) throw fail("NOT_FOUND", `task ${taskId} not found`, 404);
-        if (task.assignee && reviewerId === task.assignee) {
+        // Humans who manually claimed a task from the operator UI may review
+        // it themselves; ordinary bot/worker self-review stays strictly banned.
+        const humanOperatorReview = reviewerRole === "operator-ui" || reviewerId === "operator-ui";
+        if (task.assignee && reviewerId === task.assignee && !humanOperatorReview) {
           throw fail("SELF_REVIEW", "a task assignee cannot review their own submission", 400);
         }
         if (task.status !== TASK_STATUS.SUBMITTED) {
@@ -824,12 +870,22 @@ export function createTaskGraphEngine({
           note: reason,
           patch: { approve: !!approve },
         };
-        applyUpdates(taskId, {
+        const fields = {
           status: nextStatus,
           row_version: task.row_version + 1,
           updated_at_ms: ts,
           history_json: pushHistory(task.history_json, entry),
-        });
+        };
+        if (!approve) {
+          // Revision returns to the editable "building" lane: release the old
+          // claim/lease and clear the submission fence so a new worker can
+          // reclaim and submit a fresh submission_id.
+          fields.assignee = null;
+          fields.lease_expires_at_ms = null;
+          fields.heartbeat_at_ms = null;
+          fields.submission_id = null;
+        }
+        applyUpdates(taskId, fields);
         const newlyUnblocked = approve ? computeNewlyUnblocked(taskId) : [];
         return { task: getTask(taskId), newlyUnblockedTaskIds: newlyUnblocked };
       });

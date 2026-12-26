@@ -19,17 +19,52 @@ const EMPTY_BROWSER_CONTEXT: LiveOpenBrowserContextResult = {
   contextImages: [],
 };
 
-interface CachedLiveBrowserEntry {
+export interface CachedLiveBrowserEntry {
   readonly openBrowser: BotChatOpenBrowserContext | undefined;
   readonly contextImages: ReadonlyArray<BotChatOutgoingImage>;
   readonly cachedAtMs: number;
+  readonly imagesCachedAtMs: number | null;
   readonly runtimeTabId: string | null;
   readonly snapshotUrl: string;
   readonly screenshotAttempted: boolean;
 }
 
+interface InFlightReadEntry {
+  readonly promise: Promise<LiveOpenBrowserContextResult>;
+  readonly forceScreenshot: boolean | undefined;
+  readonly promptNeedsVisualHint: boolean;
+  readonly runtimeTabId: string | null;
+  readonly snapshotUrl: string;
+}
+
+interface InFlightWarmEntry {
+  readonly promise: Promise<LiveOpenBrowserContextResult>;
+  readonly includeScreenshot: boolean;
+  readonly runtimeTabId: string | null;
+  readonly snapshotUrl: string;
+}
+
 const liveBrowserContextCache = new Map<string, CachedLiveBrowserEntry>();
-const inFlightWarmByKey = new Map<string, Promise<LiveOpenBrowserContextResult>>();
+const inFlightWarmByKey = new Map<string, InFlightWarmEntry>();
+const inFlightReadByKey = new Map<string, InFlightReadEntry>();
+const latestWriteSeqByKey = new Map<string, number>();
+
+export function claimNextCacheWriteSeq(
+  seqByKey: Map<string, number>,
+  key: string,
+): number {
+  const next = (seqByKey.get(key) ?? 0) + 1;
+  seqByKey.set(key, next);
+  return next;
+}
+
+export function shouldCommitCacheWriteSeq(
+  seqByKey: ReadonlyMap<string, number>,
+  key: string,
+  writeSeq: number,
+): boolean {
+  return seqByKey.get(key) === writeSeq;
+}
 
 function cacheKeyForThread(threadRef: ScopedThreadRef): string {
   return scopedThreadKey(threadRef);
@@ -254,7 +289,7 @@ function inspectVisiblePreview(threadRef: ScopedThreadRef): VisiblePreviewInspec
   };
 }
 
-function shouldAttachVisualScreenshot(
+export function shouldAttachVisualScreenshot(
   runtimeTabId: string | null,
   textLength: number,
   userPromptText: string,
@@ -268,9 +303,140 @@ function shouldAttachVisualScreenshot(
 }
 
 /**
+ * Tri-state visual screenshot decision:
+ * - `forceScreenshot === false`: never capture a screenshot (explicitly disabled)
+ * - `forceScreenshot === true`: capture whenever `runtimeTabId` is present
+ * - `forceScreenshot === undefined`: auto-decide via text length & prompt hints
+ */
+export function resolveLiveScreenshotNeed(input: {
+  readonly forceScreenshot?: boolean | undefined;
+  readonly runtimeTabId: string | null;
+  readonly textLength: number;
+  readonly userPromptText: string;
+}): boolean {
+  if (!input.runtimeTabId) return false;
+  if (input.forceScreenshot === false) return false;
+  if (input.forceScreenshot === true) return true;
+  return shouldAttachVisualScreenshot(
+    input.runtimeTabId,
+    input.textLength,
+    input.userPromptText,
+  );
+}
+
+/**
+ * Reuses cached screenshots ONLY when they belong to the same tab/URL and their
+ * original capture timestamp (`imagesCachedAtMs`) is still within TTL.
+ * Preserves the original `imagesCachedAtMs` instead of re-stamping `Date.now()`.
+ */
+export function pickReusableCachedImages(
+  prevEntry: CachedLiveBrowserEntry | undefined,
+  input: {
+    readonly runtimeTabId: string | null;
+    readonly activeUrl: string;
+    readonly nowMs: number;
+    readonly ttlMs?: number | undefined;
+  },
+): {
+  readonly contextImages: ReadonlyArray<BotChatOutgoingImage>;
+  readonly imagesCachedAtMs: number | null;
+  readonly screenshotAttempted: boolean;
+} {
+  if (!prevEntry) {
+    return { contextImages: [], imagesCachedAtMs: null, screenshotAttempted: false };
+  }
+  const sameTab =
+    prevEntry.runtimeTabId === input.runtimeTabId &&
+    (!input.activeUrl || !prevEntry.snapshotUrl || input.activeUrl === prevEntry.snapshotUrl);
+  if (!sameTab || prevEntry.contextImages.length === 0 || prevEntry.imagesCachedAtMs === null) {
+    return { contextImages: [], imagesCachedAtMs: null, screenshotAttempted: false };
+  }
+  const effectiveTtl =
+    input.ttlMs !== undefined && Number.isFinite(input.ttlMs)
+      ? Math.max(0, input.ttlMs)
+      : LIVE_BROWSER_CONTEXT_TTL_MS;
+  if (input.nowMs - prevEntry.imagesCachedAtMs > effectiveTtl) {
+    return { contextImages: [], imagesCachedAtMs: null, screenshotAttempted: false };
+  }
+  return {
+    contextImages: prevEntry.contextImages,
+    imagesCachedAtMs: prevEntry.imagesCachedAtMs,
+    screenshotAttempted: true,
+  };
+}
+
+export function isCachedLiveBrowserEntryFresh(
+  entry: CachedLiveBrowserEntry,
+  input: {
+    readonly runtimeTabId: string | null;
+    readonly activeUrl: string;
+    readonly userPromptText?: string | undefined;
+    readonly nowMs: number;
+    readonly ttlMs?: number | undefined;
+  },
+): { readonly fresh: boolean; readonly needsVisual: boolean } {
+  const effectiveTtl =
+    input.ttlMs !== undefined && Number.isFinite(input.ttlMs)
+      ? Math.max(0, input.ttlMs)
+      : LIVE_BROWSER_CONTEXT_TTL_MS;
+  if (input.nowMs - entry.cachedAtMs > effectiveTtl) {
+    return { fresh: false, needsVisual: false };
+  }
+  if (entry.runtimeTabId !== input.runtimeTabId) {
+    return { fresh: false, needsVisual: false };
+  }
+  if (input.activeUrl && entry.snapshotUrl && input.activeUrl !== entry.snapshotUrl) {
+    return { fresh: false, needsVisual: false };
+  }
+  const textLen = entry.openBrowser?.text?.length ?? 0;
+  const needsVisual = shouldAttachVisualScreenshot(
+    input.runtimeTabId,
+    textLen,
+    input.userPromptText ?? "",
+  );
+  if (needsVisual) {
+    if (!entry.screenshotAttempted) {
+      return { fresh: false, needsVisual: true };
+    }
+    if (
+      entry.contextImages.length > 0 &&
+      (entry.imagesCachedAtMs === null || input.nowMs - entry.imagesCachedAtMs > effectiveTtl)
+    ) {
+      return { fresh: false, needsVisual: true };
+    }
+  }
+  return { fresh: true, needsVisual };
+}
+
+export function canReuseInFlightBrowserRead(
+  existing: Pick<
+    InFlightReadEntry,
+    "runtimeTabId" | "snapshotUrl" | "promptNeedsVisualHint" | "forceScreenshot"
+  >,
+  next: {
+    readonly runtimeTabId: string | null;
+    readonly snapshotUrl: string;
+    readonly promptNeedsVisualHint: boolean;
+  },
+): boolean {
+  if (existing.runtimeTabId !== next.runtimeTabId) return false;
+  if (next.snapshotUrl && existing.snapshotUrl && next.snapshotUrl !== existing.snapshotUrl) {
+    return false;
+  }
+  if (
+    next.promptNeedsVisualHint &&
+    !existing.promptNeedsVisualHint &&
+    existing.forceScreenshot !== true
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Zero-latency synchronous reader for the cached live browser context snapshot (default TTL 20s).
  * Returns an empty result immediately when no preview browser is visibly open, the fresh cached
- * snapshot on hit, or `null` on a cache miss / tab change so callers can decide whether to fetch.
+ * snapshot on hit, or `null` on a cache miss / tab change / expired screenshot so callers can fetch.
  */
 export function getCachedLiveBrowserContext(
   threadRef: ScopedThreadRef,
@@ -290,19 +456,17 @@ export function getCachedLiveBrowserContext(
   const entry = liveBrowserContextCache.get(key);
   if (!entry) return null;
 
-  const effectiveTtl = Number.isFinite(ttlMs) ? Math.max(0, ttlMs) : LIVE_BROWSER_CONTEXT_TTL_MS;
-  if (Date.now() - entry.cachedAtMs > effectiveTtl) {
-    return null;
-  }
-  if (entry.runtimeTabId !== info.runtimeTabId) {
-    return null;
-  }
-  if (info.activeMeta.url && entry.snapshotUrl && info.activeMeta.url !== entry.snapshotUrl) {
+  const { fresh, needsVisual } = isCachedLiveBrowserEntryFresh(entry, {
+    runtimeTabId: info.runtimeTabId,
+    activeUrl: info.activeMeta.url,
+    userPromptText,
+    nowMs: Date.now(),
+    ttlMs,
+  });
+  if (!fresh) {
     return null;
   }
 
-  const textLen = entry.openBrowser?.text?.length ?? 0;
-  const needsVisual = shouldAttachVisualScreenshot(info.runtimeTabId, textLen, userPromptText);
   return {
     openBrowser: entry.openBrowser,
     contextImages: needsVisual ? entry.contextImages : [],
@@ -312,19 +476,27 @@ export function getCachedLiveBrowserContext(
 async function readAndCacheLiveBrowserContext(
   threadRef: ScopedThreadRef,
   userPromptText: string,
-  options?: { readonly forceScreenshot?: boolean },
+  options?: { readonly forceScreenshot?: boolean | undefined },
 ): Promise<LiveOpenBrowserContextResult> {
   if (typeof document === "undefined") {
     return EMPTY_BROWSER_CONTEXT;
   }
 
   const key = cacheKeyForThread(threadRef);
+  const writeSeq = claimNextCacheWriteSeq(latestWriteSeqByKey, key);
+  const commitEntry = (entry: CachedLiveBrowserEntry) => {
+    if (shouldCommitCacheWriteSeq(latestWriteSeqByKey, key, writeSeq)) {
+      storeLiveBrowserCacheEntry(key, entry);
+    }
+  };
+
   const info = inspectVisiblePreview(threadRef);
   if (!info.isPreviewVisible) {
-    storeLiveBrowserCacheEntry(key, {
+    commitEntry({
       openBrowser: undefined,
       contextImages: [],
       cachedAtMs: Date.now(),
+      imagesCachedAtMs: null,
       runtimeTabId: null,
       snapshotUrl: "",
       screenshotAttempted: true,
@@ -334,13 +506,11 @@ async function readAndCacheLiveBrowserContext(
 
   const { panelSide, activePreviewTabId, runtimeTabId, webview, sessions, activeMeta } = info;
   const prevEntry = liveBrowserContextCache.get(key);
-  const sameTabPrevImages =
-    prevEntry &&
-    prevEntry.runtimeTabId === runtimeTabId &&
-    (!activeMeta.url || !prevEntry.snapshotUrl || activeMeta.url === prevEntry.snapshotUrl) &&
-    Date.now() - prevEntry.cachedAtMs <= LIVE_BROWSER_CONTEXT_TTL_MS
-      ? prevEntry.contextImages
-      : [];
+  const reusedImages = pickReusableCachedImages(prevEntry, {
+    runtimeTabId,
+    activeUrl: activeMeta.url,
+    nowMs: Date.now(),
+  });
 
   let extracted: ExtractedPageData | null = null;
   if (webview && typeof webview.executeJavaScript === "function") {
@@ -374,10 +544,11 @@ async function readAndCacheLiveBrowserContext(
     }));
 
   if (!url && !title && !text && openTabs.length === 0) {
-    storeLiveBrowserCacheEntry(key, {
+    commitEntry({
       openBrowser: undefined,
       contextImages: [],
       cachedAtMs: Date.now(),
+      imagesCachedAtMs: null,
       runtimeTabId,
       snapshotUrl: activeMeta.url,
       screenshotAttempted: true,
@@ -396,31 +567,37 @@ async function readAndCacheLiveBrowserContext(
   };
 
   // Persist DOM snapshot immediately (~15ms) so a send racing a tight preflight budget
-  // can already pick up the fresh DOM context even if screenshot capture finishes later.
-  storeLiveBrowserCacheEntry(key, {
+  // can already pick up the fresh DOM context while preserving any reused screenshot's
+  // original capture timestamp (never re-stamping stale screenshots with Date.now()).
+  commitEntry({
     openBrowser,
-    contextImages: sameTabPrevImages,
+    contextImages: reusedImages.contextImages,
     cachedAtMs: Date.now(),
+    imagesCachedAtMs: reusedImages.imagesCachedAtMs,
     runtimeTabId,
     snapshotUrl: activeMeta.url || url,
-    screenshotAttempted: sameTabPrevImages.length > 0,
+    screenshotAttempted: reusedImages.screenshotAttempted,
   });
 
-  // Capture a transient live viewport screenshot when warming or when the user references
-  // the open page/visuals or DOM text is sparse (images, charts, PDFs, canvas, etc.).
-  const needsVisual =
-    options?.forceScreenshot === true
-      ? Boolean(runtimeTabId)
-      : shouldAttachVisualScreenshot(runtimeTabId, text.length, userPromptText);
+  // Capture a transient live viewport screenshot when warming (unless explicitly disabled)
+  // or when the user references the open page/visuals or DOM text is sparse.
+  const needsVisual = resolveLiveScreenshotNeed({
+    forceScreenshot: options?.forceScreenshot,
+    runtimeTabId,
+    textLength: text.length,
+    userPromptText,
+  });
 
   const contextImages: BotChatOutgoingImage[] = [];
   if (needsVisual && runtimeTabId) {
     const shot = await captureLiveBrowserScreenshot(runtimeTabId);
     if (shot) contextImages.push(shot);
-    storeLiveBrowserCacheEntry(key, {
+    const shotCapturedAtMs = shot ? Date.now() : null;
+    commitEntry({
       openBrowser,
       contextImages,
       cachedAtMs: Date.now(),
+      imagesCachedAtMs: shotCapturedAtMs,
       runtimeTabId,
       snapshotUrl: activeMeta.url || url,
       screenshotAttempted: true,
@@ -450,36 +627,59 @@ export function warmLiveBrowserContextCache(
   const key = cacheKeyForThread(threadRef);
   const force = options?.force === true;
   const includeScreenshot = options?.includeScreenshot !== false;
+  const nowMs = Date.now();
 
   if (!force) {
     const existing = liveBrowserContextCache.get(key);
+    if (existing) {
+      const domFresh = nowMs - existing.cachedAtMs <= LIVE_BROWSER_CONTEXT_TTL_MS;
+      const sameTab =
+        existing.runtimeTabId === info.runtimeTabId &&
+        (!info.activeMeta.url ||
+          !existing.snapshotUrl ||
+          info.activeMeta.url === existing.snapshotUrl);
+      const imagesFresh =
+        !includeScreenshot ||
+        (existing.screenshotAttempted &&
+          (existing.contextImages.length === 0 ||
+            (existing.imagesCachedAtMs !== null &&
+              nowMs - existing.imagesCachedAtMs <= LIVE_BROWSER_CONTEXT_TTL_MS)));
+      if (domFresh && sameTab && imagesFresh) {
+        return Promise.resolve({
+          openBrowser: existing.openBrowser,
+          contextImages: existing.contextImages,
+        });
+      }
+    }
+
+    const existingInFlight = inFlightWarmByKey.get(key);
     if (
-      existing &&
-      Date.now() - existing.cachedAtMs <= LIVE_BROWSER_CONTEXT_TTL_MS &&
-      existing.runtimeTabId === info.runtimeTabId &&
-      (!info.activeMeta.url || !existing.snapshotUrl || info.activeMeta.url === existing.snapshotUrl) &&
-      (!includeScreenshot || existing.screenshotAttempted)
+      existingInFlight &&
+      (!includeScreenshot || existingInFlight.includeScreenshot) &&
+      existingInFlight.runtimeTabId === info.runtimeTabId &&
+      (!info.activeMeta.url ||
+        !existingInFlight.snapshotUrl ||
+        info.activeMeta.url === existingInFlight.snapshotUrl)
     ) {
-      return Promise.resolve({
-        openBrowser: existing.openBrowser,
-        contextImages: existing.contextImages,
-      });
+      return existingInFlight.promise;
     }
   }
-
-  const existingInFlight = inFlightWarmByKey.get(key);
-  if (existingInFlight) return existingInFlight;
 
   const task = readAndCacheLiveBrowserContext(threadRef, "", {
     forceScreenshot: includeScreenshot,
   })
     .catch(() => EMPTY_BROWSER_CONTEXT)
     .finally(() => {
-      if (inFlightWarmByKey.get(key) === task) {
+      if (inFlightWarmByKey.get(key)?.promise === task) {
         inFlightWarmByKey.delete(key);
       }
     });
-  inFlightWarmByKey.set(key, task);
+  inFlightWarmByKey.set(key, {
+    promise: task,
+    includeScreenshot,
+    runtimeTabId: info.runtimeTabId,
+    snapshotUrl: info.activeMeta.url,
+  });
   return task;
 }
 
@@ -488,11 +688,43 @@ export function warmLiveBrowserContextCache(
  * - Instant DOM text, URL, title, selected text, and open tabs (~15ms, read-only)
  * - Optional transient viewport screenshot (~120ms) when the user asks about the open page/visuals
  *   or when the page has minimal text (image/meme/chart/PDF/app).
- * Always refreshes the 20s module cache for subsequent 0ms reads.
+ * Deduplicates concurrent reads per thread and guards cache write-backs with sequence numbers.
  */
-export async function readLiveOpenBrowserContext(
+export function readLiveOpenBrowserContext(
   threadRef: ScopedThreadRef,
   userPromptText: string,
 ): Promise<LiveOpenBrowserContextResult> {
-  return readAndCacheLiveBrowserContext(threadRef, userPromptText);
+  if (typeof document === "undefined") {
+    return Promise.resolve(EMPTY_BROWSER_CONTEXT);
+  }
+  const key = cacheKeyForThread(threadRef);
+  const info = inspectVisiblePreview(threadRef);
+  const promptNeedsVisualHint =
+    VISUAL_OR_PAGE_HINT_RE.test(userPromptText) || userPromptText.trim().length <= 16;
+
+  const existing = inFlightReadByKey.get(key);
+  if (
+    existing &&
+    canReuseInFlightBrowserRead(existing, {
+      runtimeTabId: info.runtimeTabId,
+      snapshotUrl: info.activeMeta.url,
+      promptNeedsVisualHint,
+    })
+  ) {
+    return existing.promise;
+  }
+
+  const task = readAndCacheLiveBrowserContext(threadRef, userPromptText).finally(() => {
+    if (inFlightReadByKey.get(key)?.promise === task) {
+      inFlightReadByKey.delete(key);
+    }
+  });
+  inFlightReadByKey.set(key, {
+    promise: task,
+    forceScreenshot: undefined,
+    promptNeedsVisualHint,
+    runtimeTabId: info.runtimeTabId,
+    snapshotUrl: info.activeMeta.url,
+  });
+  return task;
 }

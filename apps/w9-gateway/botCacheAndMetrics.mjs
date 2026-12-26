@@ -215,23 +215,36 @@ function percentile(sortedAsc, p) {
 
 function summarizeLatency(samples) {
   const ttft = [];
+  const reasoningTtft = [];
   const total = [];
   let errors = 0;
   for (const s of samples) {
     if (!s.ok) errors += 1;
     if (typeof s.ttftMs === "number" && Number.isFinite(s.ttftMs) && s.ttftMs >= 0) ttft.push(s.ttftMs);
+    if (
+      typeof s.firstReasoningMs === "number" &&
+      Number.isFinite(s.firstReasoningMs) &&
+      s.firstReasoningMs >= 0
+    ) {
+      reasoningTtft.push(s.firstReasoningMs);
+    }
     if (typeof s.totalMs === "number" && Number.isFinite(s.totalMs) && s.totalMs >= 0) total.push(s.totalMs);
   }
   ttft.sort((a, b) => a - b);
+  reasoningTtft.sort((a, b) => a - b);
   total.sort((a, b) => a - b);
   return {
     samples: samples.length,
     errors,
     ttftP50Ms: percentile(ttft, 50),
     ttftP95Ms: percentile(ttft, 95),
+    // W1: thought/reasoning first-token latency split from visible-content TTFT (`ttftMs`).
+    reasoningTtftP50Ms: percentile(reasoningTtft, 50),
+    reasoningTtftP95Ms: percentile(reasoningTtft, 95),
     totalP50Ms: percentile(total, 50),
     totalP95Ms: percentile(total, 95),
     ttft: { p50: percentile(ttft, 50), p95: percentile(ttft, 95) },
+    reasoningTtft: { p50: percentile(reasoningTtft, 50), p95: percentile(reasoningTtft, 95), samples: reasoningTtft.length },
     total: { p50: percentile(total, 50), p95: percentile(total, 95) },
   };
 }
@@ -273,15 +286,26 @@ export function createGatewayMetricsTracker({ windowSize = DEFAULT_METRICS_WINDO
   }
 
   /**
-   * Records one upstream model request. `ttftMs` is optional (non-streaming calls omit it);
-   * `statusCode` is the upstream HTTP status (or null when the request never got a response).
+   * Records one upstream model request. `ttftMs` is the time to the first visible content /
+   * tool-call delta (optional; non-streaming calls omit it); `firstReasoningMs` is the time to
+   * the first thought/reasoning delta (reasoning models only); `statusCode` is the upstream
+   * HTTP status (or null when the request never got a response).
    */
-  function recordRequest({ model, ttftMs = null, totalMs = null, statusCode = null, ok = true, error = null } = {}) {
+  function recordRequest({
+    model,
+    ttftMs = null,
+    firstReasoningMs = null,
+    totalMs = null,
+    statusCode = null,
+    ok = true,
+    error = null,
+  } = {}) {
     const key = typeof model === "string" && model.trim() ? model.trim().slice(0, 120) : "unknown";
     const code = toFiniteNumber(statusCode);
     const entry = {
       ts: Number(nowFn()) || Date.now(),
       ttftMs: toFiniteNumber(ttftMs),
+      firstReasoningMs: toFiniteNumber(firstReasoningMs),
       totalMs: toFiniteNumber(totalMs),
       statusCode: code === null ? null : Math.trunc(code),
       ok: ok !== false && !error,
@@ -341,9 +365,12 @@ export function createGatewayMetricsTracker({ windowSize = DEFAULT_METRICS_WINDO
       models,
       ttftP50Ms: globalSummary.ttftP50Ms,
       ttftP95Ms: globalSummary.ttftP95Ms,
+      reasoningTtftP50Ms: globalSummary.reasoningTtftP50Ms,
+      reasoningTtftP95Ms: globalSummary.reasoningTtftP95Ms,
       totalP50Ms: globalSummary.totalP50Ms,
       totalP95Ms: globalSummary.totalP95Ms,
       ttft: globalSummary.ttft,
+      reasoningTtft: globalSummary.reasoningTtft,
       total: globalSummary.total,
       samples: globalSummary.samples,
     };

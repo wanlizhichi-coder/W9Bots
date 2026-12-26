@@ -1,11 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { openV3Database } from "./db.mjs";
 import {
   parseRoomMentions,
   createBotLoopGuard,
   createGroupRoomManager,
   createDeliveryLedger,
+  isNoReplyOnly,
 } from "./groupRoomsAndLoopGuard.mjs";
 
 function fixture(options = {}) {
@@ -288,4 +293,183 @@ test("room manager updateRoom / archiveRoom / deleteRoom manage title, reply pol
   assert.equal(manager.getRoom("r"), null);
   assert.equal(store.db.prepare("SELECT COUNT(*) AS c FROM group_room_members WHERE room_id='r'").get().c, 0);
   assert.equal(manager.deleteRoom("r"), false);
+});
+
+// ---------------------------------------------------------------------------
+// Wave 2 / Slice W2 — soft archive, loose NO_REPLY, handle reuse, maxHops
+// ---------------------------------------------------------------------------
+
+test("P0-4 rooms: soft-archive filter, ROOM_ARCHIVED guard, loose NO_REPLY, and active-only handle uniqueness", () => {
+  const { store } = fixture();
+  try {
+    const manager = createGroupRoomManager({ store });
+    manager.createRoom({ roomId: "r-active", title: "Active" });
+    manager.createRoom({ roomId: "r-arch", title: "Archive me" });
+    const archived = manager.archiveRoom("r-arch");
+    assert.equal(archived.relayPaused, true);
+    assert.equal(archived.relayPauseReason, "archived");
+
+    // Default list hides archived rooms; includeArchived restores them.
+    assert.deepEqual(manager.listRooms().map((r) => r.roomId), ["r-active"]);
+    assert.deepEqual(manager.listRooms({ includeArchived: true }).map((r) => r.roomId).sort(), ["r-active", "r-arch"]);
+
+    // Human messages can no longer silently unarchive the room.
+    assert.throws(
+      () => manager.postMessage("r-arch", { senderType: "human", senderName: "Alice", content: "hi" }),
+      (e) => e.code === "ROOM_ARCHIVED" && e.status === 409,
+    );
+    const stillArchived = manager.getRoom("r-arch");
+    assert.equal(stillArchived.relayPaused, true);
+    assert.equal(stillArchived.relayPauseReason, "archived");
+    assert.equal(stillArchived.humanEpoch, 1, "rejected human message must not bump human_epoch");
+
+    // Handle is unique only among active members; removed members free it up.
+    manager.addMember("r-active", { memberId: "m1", threadId: "t1", botId: "bot:1", displayName: "One", handle: "@dup" });
+    assert.throws(
+      () => manager.addMember("r-active", { memberId: "m2", threadId: "t2", botId: "bot:2", displayName: "Two", handle: "dup" }),
+      (e) => e.code === "HANDLE_CONFLICT" && e.status === 409,
+    );
+    assert.equal(manager.removeMember("r-active", "m1"), true);
+    const reused = manager.addMember("r-active", {
+      memberId: "m2",
+      threadId: "t2",
+      botId: "bot:2",
+      displayName: "Two",
+      handle: "dup",
+    });
+    assert.equal(reused.handle, "dup");
+    assert.equal(reused.status, "active");
+    assert.ok(store.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='uq_room_active_handle'").get());
+    const tableSql = store.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='group_room_members'")
+      .get().sql;
+    assert.ok(!/UNIQUE\s*\(\s*room_id\s*,\s*handle\s*\)/i.test(tableSql), "whole-table UNIQUE(room_id, handle) is gone");
+
+    // Loose [[NO_REPLY]] (backticks/punctuation/whitespace wrappers) is suppressed and never inserted.
+    manager.addMember("r-active", { memberId: "m3", threadId: "t3", botId: "bot:3", displayName: "Three", handle: "three" });
+    manager.createRoom({ roomId: "r-no-reply", title: "NR", leaderMemberId: "lead" });
+    manager.addMember("r-no-reply", { memberId: "lead", threadId: "tl", botId: "bot:lead", displayName: "Lead", handle: "lead" });
+    manager.addMember("r-no-reply", { memberId: "w", threadId: "tw", botId: "bot:w", displayName: "W", handle: "w" });
+    const beforeSeq = manager.getRoom("r-no-reply").lastSeq;
+    const silent = manager.postMessage("r-no-reply", {
+      senderType: "agent",
+      senderMemberId: "w",
+      senderName: "W",
+      content: "  `[[NO_REPLY]]`。 ",
+    });
+    assert.equal(silent.suppressed, true);
+    assert.equal(silent.noReply, true);
+    assert.equal(manager.getRoom("r-no-reply").lastSeq, beforeSeq);
+    const spoken = manager.postMessage("r-no-reply", {
+      senderType: "agent",
+      senderMemberId: "w",
+      senderName: "W",
+      content: "I will say [[NO_REPLY]] in prose",
+    });
+    assert.equal(spoken.suppressed, undefined);
+    assert.equal(manager.getRoom("r-no-reply").lastSeq, beforeSeq + 1);
+
+    for (const t of ["[[NO_REPLY]]", " `[[NO_REPLY]]` ", "**[[NO_REPLY]]**", "[[NO_REPLY]]。", "「[[NO_REPLY]]」"]) {
+      assert.equal(isNoReplyOnly(t), true, t);
+    }
+    for (const t of ["[[NO_REPLY]] thanks", "done [[NO_REPLY]]", "", "NO_REPLY"]) {
+      assert.equal(isNoReplyOnly(t), false, t);
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test("P0-4 loop guard honours per-call maxHops and room maxAgentHops > 4 instead of hard-capping at 4", () => {
+  const { store } = fixture();
+  try {
+    const guard = createBotLoopGuard({ store, maxHops: 4 });
+    assert.equal(
+      guard.admitMessage({ scopeKey: "s1", senderId: "a", recipientId: "b", body: "alpha beta step five", hops: 4 }).reason,
+      "max_hops",
+    );
+    assert.equal(
+      guard.admitMessage({ scopeKey: "s2", senderId: "a", recipientId: "b", body: "alpha beta step five", hops: 4, maxHops: 10 }).allowed,
+      true,
+    );
+    assert.equal(
+      guard.admitMessage({ scopeKey: "s3", senderId: "a", recipientId: "b", body: "alpha beta step ten", hops: 10, maxHops: 10 }).reason,
+      "max_hops",
+    );
+
+    const manager = createGroupRoomManager({ store, loopGuard: guard });
+    manager.createRoom({ roomId: "r-room-hops", maxAgentHops: 8, leaderMemberId: "lead", allowAgentMentions: true });
+    manager.addMember("r-room-hops", { memberId: "lead", threadId: "tl", botId: "bot:lead", displayName: "Lead", handle: "lead" });
+    manager.addMember("r-room-hops", { memberId: "w", threadId: "tw", botId: "bot:w", displayName: "W", handle: "w" });
+    const hop5 = manager.postMessage("r-room-hops", {
+      senderType: "agent",
+      senderMemberId: "w",
+      senderName: "W",
+      content: "@Lead unique fifth hop payload",
+      hopCount: 5,
+      chainId: "chain-room-hops",
+    });
+    assert.equal(hop5.relayPaused, false, "room max_agent_hops=8 must not prematurely pause at hop 5");
+    assert.deepEqual(hop5.wakeTargets, ["lead"], "loopGuard must use room maxAgentHops=8 instead of hardcoded 4");
+  } finally {
+    store.close();
+  }
+});
+
+test("P0-4 migration: legacy UNIQUE(room_id, handle) table is rebuilt losslessly for partial active uniqueness", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "w9-room-migrate-"));
+  const dbPath = path.join(dir, "v3.sqlite");
+  try {
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE group_room_members (
+        room_id TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        host_id TEXT NOT NULL DEFAULT 'local',
+        thread_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        handle TEXT NOT NULL,
+        role_snapshot TEXT NOT NULL DEFAULT '',
+        power_level INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'muted', 'removed')),
+        joined_at_seq INTEGER NOT NULL DEFAULT 0,
+        last_delivered_seq INTEGER NOT NULL DEFAULT 0,
+        last_roster_version INTEGER NOT NULL DEFAULT 0,
+        last_memory_version INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (room_id, member_id),
+        UNIQUE (room_id, handle)
+      );
+      INSERT INTO group_room_members (room_id, member_id, thread_id, bot_id, display_name, handle, status, created_at_ms, updated_at_ms)
+      VALUES ('r', 'old', 't-old', 'bot:old', 'Old', 'shared', 'removed', 1, 1);
+    `);
+    raw.close();
+
+    const store = openV3Database(dbPath);
+    try {
+      const row = store.db.prepare("SELECT * FROM group_room_members WHERE member_id='old'").get();
+      assert.equal(row.handle, "shared");
+      assert.equal(row.status, "removed");
+      const tableSql = store.db
+        .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='group_room_members'")
+        .get().sql;
+      assert.ok(!/UNIQUE\s*\(\s*room_id\s*,\s*handle\s*\)/i.test(tableSql));
+      assert.ok(store.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='uq_room_active_handle'").get());
+
+      const manager = createGroupRoomManager({ store });
+      manager.createRoom({ roomId: "r", title: "R" });
+      const fresh = manager.addMember("r", { memberId: "new", threadId: "t-new", botId: "bot:new", displayName: "New", handle: "shared" });
+      assert.equal(fresh.status, "active");
+      assert.throws(
+        () => manager.addMember("r", { memberId: "new2", threadId: "t-new2", botId: "bot:new2", displayName: "New2", handle: "shared" }),
+        (e) => e.code === "HANDLE_CONFLICT" && e.status === 409,
+      );
+    } finally {
+      store.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

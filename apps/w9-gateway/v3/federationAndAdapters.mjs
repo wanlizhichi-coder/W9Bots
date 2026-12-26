@@ -10,6 +10,7 @@
 
 import os from "node:os";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { spawn as defaultSpawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
@@ -479,6 +480,137 @@ function normalizeA2aMessage(message, ts) {
   };
 }
 
+function normalizeWebhookHost(hostname) {
+  return String(hostname ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+}
+
+function isBlockedIpv4(octets) {
+  const [a, b, c] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // Tailscale CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 88 && c === 99) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true; // multicast, reserved, broadcast
+  return false;
+}
+
+function isBlockedIpv6(host) {
+  const groups = parseIpv6Hextets(host);
+  if (!groups) return false;
+  // IPv4-mapped ::ffff:a.b.c.d
+  if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {
+    return isBlockedIpv4([
+      (groups[6] >> 8) & 0xff,
+      groups[6] & 0xff,
+      (groups[7] >> 8) & 0xff,
+      groups[7] & 0xff,
+    ]);
+  }
+  // Unspecified ::, loopback ::1 and the deprecated IPv4-compatible ::/96.
+  if (groups.slice(0, 6).every((g) => g === 0)) return true;
+  // Unique-local fc00::/7, link-local fe80::/10, site-local fec0::/10, multicast ff00::/8.
+  if ((groups[0] & 0xfe00) === 0xfc00) return true;
+  if ((groups[0] & 0xffc0) === 0xfe80) return true;
+  if ((groups[0] & 0xffc0) === 0xfec0) return true;
+  if ((groups[0] & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+function isBlockedWebhookHost(host) {
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "localhost.localdomain" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "metadata" ||
+    host === "instance-data"
+  ) {
+    return true;
+  }
+  if (net.isIP(host) === 4) {
+    return isBlockedIpv4(host.split(".").map(Number));
+  }
+  if (net.isIP(host) === 6) return isBlockedIpv6(host);
+  return false;
+}
+
+function normalizeTrustedPeerList(trustedPeers) {
+  const out = [];
+  const list = Array.isArray(trustedPeers) ? trustedPeers : trustedPeers ? [trustedPeers] : [];
+  for (const peer of list) {
+    const raw =
+      typeof peer === "string"
+        ? peer
+        : peer?.endpointUrl ?? peer?.endpoint_url ?? peer?.url ?? peer?.webhookUrl ?? peer?.webhook_url;
+    if (!raw) continue;
+    try {
+      const parsed = new URL(String(raw));
+      out.push(parsed.origin.toLowerCase());
+    } catch {
+      // Ignore malformed trusted-peer hints; explicit URL validation still applies.
+    }
+  }
+  return out;
+}
+
+/**
+ * Validate an A2A webhook target against SSRF.
+ *
+ * - Only `https:` is accepted by default; plain `http:` requires an explicitly
+ *   configured trusted peer (or `allowPrivateWebhooks` for tests).
+ * - Loopback, link-local, RFC1918, Tailscale CGNAT, IPv6 ULA/link-local and
+ *   reserved/metadata targets are rejected unless they belong to a trusted peer
+ *   or `allowPrivateWebhooks` is enabled for loopback unit tests.
+ */
+export function validateWebhookUrl(webhookUrl, { allowPrivateWebhooks = false, trustedPeers = [] } = {}) {
+  if (webhookUrl === null || webhookUrl === undefined || webhookUrl === "") return null;
+  if (typeof webhookUrl !== "string") {
+    throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl must be a string", 400);
+  }
+  let parsed;
+  try {
+    parsed = new URL(webhookUrl.trim());
+  } catch {
+    throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl must be a valid absolute URL", 400);
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== "https:" && protocol !== "http:") {
+    throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl must use https", 400);
+  }
+  if (parsed.username || parsed.password) {
+    throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl must not contain embedded credentials", 400);
+  }
+  const trusted = normalizeTrustedPeerList(trustedPeers).includes(parsed.origin.toLowerCase());
+  if (!allowPrivateWebhooks && !trusted) {
+    if (protocol !== "https:") {
+      throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl must use https unless it targets a configured trusted peer", 400);
+    }
+    const host = normalizeWebhookHost(parsed.hostname);
+    if (isBlockedWebhookHost(host)) {
+      throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl targets a private, loopback, or reserved address", 400);
+    }
+    // Single-label hosts are ambiguous internal names (no public DNS suffix).
+    if (!host.includes(":") && !host.includes(".") && net.isIP(host) === 0) {
+      throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl must use a fully-qualified public hostname", 400);
+    }
+  } else if (allowPrivateWebhooks || trusted) {
+    // Trusted peers may use private hosts / explicit http, but a trustworthy
+    // URL still must be parseable and use http(s).
+    if (!parsed.hostname) {
+      throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl hostname is required", 400);
+    }
+  }
+  return parsed.toString();
+}
+
 function mapA2aTaskRow(row, includeSecrets = false) {
   if (!row) return null;
   const mapped = {
@@ -509,9 +641,35 @@ export function createA2aTaskEngine({
   onWebhookError = null,
   onAfterListenerAttach = null,
   now = () => Date.now(),
+  allowPrivateWebhooks = false,
+  trustedPeers = [],
+  trustedWebhookPeers = [],
+  webhookTimeoutMs = 10_000,
 }) {
   if (!store || !store.db || typeof store.withWriteTx !== "function") {
     throw new W9Error("INVALID_STORE", "createA2aTaskEngine requires a v3 SQLite store", 400);
+  }
+  const webhookTimeout = Number.isFinite(Number(webhookTimeoutMs)) && Number(webhookTimeoutMs) > 0
+    ? Number(webhookTimeoutMs)
+    : 10_000;
+  const staticTrustedPeers = [
+    ...(Array.isArray(trustedPeers) ? trustedPeers : trustedPeers ? [trustedPeers] : []),
+    ...(Array.isArray(trustedWebhookPeers) ? trustedWebhookPeers : trustedWebhookPeers ? [trustedWebhookPeers] : []),
+  ];
+  function activeTrustedPeers() {
+    const list = [...staticTrustedPeers];
+    try {
+      const rows = store.db.prepare("SELECT endpoint_url FROM peer_links WHERE status = 'active'").all();
+      for (const row of rows) {
+        if (row?.endpoint_url) list.push(row.endpoint_url);
+      }
+    } catch {
+      // peer_links may be absent in minimal test stores; static peers still apply.
+    }
+    return list;
+  }
+  function checkWebhookUrl(url) {
+    return validateWebhookUrl(url, { allowPrivateWebhooks, trustedPeers: activeTrustedPeers() });
   }
 
   /** @type {Map<string, Promise<unknown>>} */
@@ -537,6 +695,14 @@ export function createA2aTaskEngine({
 
   function enqueueWebhook(internalTask, frame) {
     if (!internalTask.webhookUrl || typeof webhookFetch !== "function") return;
+    let safeWebhookUrl;
+    try {
+      safeWebhookUrl = checkWebhookUrl(internalTask.webhookUrl);
+    } catch (err) {
+      if (typeof onWebhookError === "function") onWebhookError(err, frame);
+      return;
+    }
+    if (!safeWebhookUrl) return;
     const payload = {
       event: frame.type,
       taskId: internalTask.taskId,
@@ -566,10 +732,11 @@ export function createA2aTaskEngine({
       .catch(() => {})
       .then(async () => {
         try {
-          await webhookFetch(internalTask.webhookUrl, {
+          await webhookFetch(safeWebhookUrl, {
             method: "POST",
             headers,
             body: canonicalBody,
+            signal: AbortSignal.timeout(webhookTimeout),
           });
         } catch (err) {
           if (typeof onWebhookError === "function") {
@@ -611,6 +778,10 @@ export function createA2aTaskEngine({
     if (!normalizedMsg) {
       throw new W9Error("MESSAGE_REQUIRED", "sendMessage requires a non-empty message", 400);
     }
+    const validatedWebhookUrl =
+      webhookUrl !== null && webhookUrl !== undefined && webhookUrl !== ""
+        ? checkWebhookUrl(webhookUrl)
+        : null;
 
     const { publicTask, internalTask, frame } = store.withWriteTx((db) => {
       const existing = db.prepare("SELECT * FROM a2a_tasks WHERE task_id = ?").get(id);
@@ -635,7 +806,7 @@ export function createA2aTaskEngine({
           sourcePeerId,
           A2A_TASK_STATE.SUBMITTED,
           JSON.stringify(messages),
-          webhookUrl,
+          validatedWebhookUrl,
           webhookSecret,
           ts,
           ts,
@@ -676,7 +847,7 @@ export function createA2aTaskEngine({
           : existing.state;
       const nextGeneration = existing.generation + 1;
       const messages = [...JSON.parse(existing.messages_json || "[]"), normalizedMsg];
-      const resolvedWebhookUrl = webhookUrl ?? existing.webhook_url;
+      const resolvedWebhookUrl = validatedWebhookUrl ?? existing.webhook_url;
       const resolvedWebhookSecret = webhookSecret ?? existing.webhook_secret;
 
       db.prepare(

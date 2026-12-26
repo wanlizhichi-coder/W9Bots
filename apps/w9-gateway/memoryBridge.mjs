@@ -424,9 +424,10 @@ export function getUnifiedMemoryForPrompt(botKey, { query = "", v3Memory = null,
 const USER_NEGATED_ACTION_RE =
   /(不用|不要|别|无需|不必|不需要)\s*(帮我|你|您)?\s*(去|来)?\s*(查|看|改|写|跑|运行|执行|派|动手|操作|处理|弄|搞)/;
 
-// Pure non-action asks (translation / polish / naming / explaining a word) never require tools.
+// Pure non-action asks (translation / polish / naming / explaining a word / tidying up one's own
+// thoughts) never require tools. W1: "帮我整理一下思路" style concept asks must never trip the guard.
 const PURE_NON_ACTION_USER_RE =
-  /^(请|麻烦你?|帮我|给我)?\s*(把|将)?\s*(翻译|译成|翻译成|润色|改写|扩写|缩写|精简一下|校对|起个名|取个名|解释一下(这个)?(词|概念|成语|术语)|这个词是什么意思)/;
+  /^(请|麻烦你?|帮我|给我|帮忙)?\s*(把|将)?\s*(翻译|译成|翻译成|润色|改写|扩写|缩写|精简一下|校对|起个名|取个名|解释一下(这个)?(词|概念|成语|术语)|这个词是什么意思|(整理|梳理|归纳|总结|概括)(一下)?\s*(我的)?\s*(思路|想法|提纲|笔记|逻辑|要点|观点|这段话|这段文字|这篇文章))/;
 
 const USER_ACTION_INTENT_RE = new RegExp(
   [
@@ -487,18 +488,16 @@ const USER_ACTION_INTENT_RE = new RegExp(
     "提交代码",
     "推送",
     "拉取",
-    "检查一下",
-    "检查下",
+    "检查日志",
     "调研",
     "分析日志",
     "统计一下",
     "生成报告",
-    "整理一下",
+    "整理文件",
+    "整理仓库",
     "清理",
     "安装",
     "更新依赖",
-    "更新一下",
-    "看一下仓库",
     "查看仓库",
     "看下仓库",
     "帮我看",
@@ -518,17 +517,15 @@ const USER_ACTION_INTENT_RE = new RegExp(
     "派发",
     "派个后台",
     "启动服务",
-    "启动一下",
-    "执行一下",
-    "执行这个",
+    "启动一下后台",
     "跑起来",
     "看下代码",
     "看下文件",
     "看下日志",
     "读一下",
-    "处理一下",
-    "处理下",
-    "跟进一下",
+    "处理这个文件",
+    "处理这个报错",
+    "处理这个任务",
     "去查",
     "去改",
     "去跑",
@@ -546,11 +543,14 @@ const ASSISTANT_INABILITY_RE =
 const ASSISTANT_MANUAL_HINT_RE = /(请|需要|麻烦)\s*(你|您)\s*(自己|手动|亲自|在本地|在终端|到\s*T3)/;
 const ASSISTANT_SELF_INABILITY_RE = /^(抱歉|对不起|很抱歉)?[，,\s]*(我)?(现在|暂时)?(无法|不能|没法|做不到)/;
 
-const ACTION_VERB = "查|改|写|跑|运行|测|修|排查|定位|重启|创建|新建|建|提|开|派|启动|处理|检查|搜|找|拉取|推送|提交|部署|更新|安装|清理|统计|生成|整理|调研|确认";
+// W1: strong, concrete execution verbs only. Broad verbs ("整理/处理/检查/确认/更新") were removed
+// because replies like "我这边先整理一下：…" / "现在检查一下：…" are ordinary explanations, not
+// promises to run a tool.
+const ACTION_VERB = "查|改|写|跑|运行|测|修|排查|定位|重启|创建|新建|建|提|开|派|启动|搜|找|拉取|推送|提交|部署|安装|清理|统计|生成|调研";
 const LOOK_TARGET = "文件|代码|日志|状态|仓库|机器|本机|目录|配置|服务|进程|端口|报错|错误|测试|页面|结果|进度";
 
 const ASSISTANT_PROMISE_PATTERNS = [
-  // "我先去查…" / "我这就改代码" / "我现在去跑测试" / "我稍后处理"
+  // "我先去查…" / "我这就改代码" / "我现在去跑测试" (concrete execution verbs only)
   new RegExp(
     `(我|这边)\\s*(先|马上|立刻|这就|现在|现在就|稍后|待会|待会儿|先去|这就去|马上来|先来)\\s*(去|来)?\\s*(帮你|给你|替你|为你)?\\s*(${ACTION_VERB})`,
   ),
@@ -561,10 +561,10 @@ const ASSISTANT_PROMISE_PATTERNS = [
   ),
   // "我去查…" / "我来改…" / "我去定位仓库" / "我去看下日志"
   new RegExp(
-    `(我|这边)\\s*(去|来)\\s*(查|搜|找|翻|读|跑|改|修|排查|定位|重启|部署|建|创建|提|派|启动|处理|看(一下|下)?\\s*(${LOOK_TARGET}))`,
+    `(我|这边)\\s*(去|来)\\s*(查|搜|找|翻|读|跑|改|修|排查|定位|重启|部署|建|创建|提|派|启动|看(一下|下)?\\s*(${LOOK_TARGET}))`,
   ),
   // "我帮你查一下" / "我给你跑一下测试" / "替你排查一下"
-  /(我|这边)\s*(帮你|给你|替你|为你)\s*(查|跑|改|修|排查|定位|重启|建|创建|提|派|启动|搜|找|拉取|推送|提交|部署|安装|清理|处理)/,
+  /(我|这边)\s*(帮你|给你|替你|为你)\s*(查|跑|改|修|排查|定位|重启|建|创建|提|派|启动|搜|找|拉取|推送|提交|部署|安装|清理)/,
   // "我先让后台…" / "这边马上安排主线程…"
   /(我|这边)\s*(先|马上|立刻|这就|现在|现在就)?\s*(让|叫|安排|交给|派给|发给|转给)\s*(后台|主线程|子代理|子智能体)/,
   // "已经派给后台" / "已交给主线程"
@@ -573,8 +573,8 @@ const ASSISTANT_PROMISE_PATTERNS = [
   /(正在|已|已经)\s*(在)?\s*后台\s*(帮你|给你|为你|替你)?\s*(查|看|改|跑|运行|修|排查|定位|处理|执行|分析)/,
   // "后台正在帮你查" / "主线程已经在跑"
   /(后台|主线程)\s*(正在|已经在|已)\s*(帮你|给你|为你|替她|替你)?\s*(查|看|改|跑|运行|修|排查|定位|处理|执行)/,
-  // "这就查" / "马上跑" / "立刻处理" (imperative-commitment without leading 我)
-  /(这就|马上|立刻|现在)\s*(去|来)?\s*(查|改|跑|运行|修|排查|定位|重启|建|提|派|启动|处理|检查)/,
+  // "这就查" / "马上跑" (imperative-commitment without leading 我; broad "处理/检查" removed)
+  /(这就|马上|立刻|现在)\s*(去|来)?\s*(查|改|跑|运行|修|排查|定位|重启|建|提|派|启动)/,
   // "让我查一下" / "我先跑一下" / "我来改一下" (concrete action verbs only — "我来看一下…" excluded)
   new RegExp(`(让我|我先|我来)\\s*(去|来)?\\s*(${ACTION_VERB})(一下|下|看看|看下|一查|查下|改下|跑下)`),
   /\b(i'?ll|i will|i'?m going to|let me)\s+(check|look|inspect|run|fix|debug|investigate|search|find|dispatch|restart|deploy|create|update|open)\b/i,
@@ -583,12 +583,26 @@ const ASSISTANT_PROMISE_PATTERNS = [
 ];
 
 /**
+ * W1: an assistant reply that already contains a fenced code block, a multi-item step list, or
+ * explicit step markers is a real answer — not an empty promise — even if it also says "我先看…".
+ */
+function assistantAlreadyAnswered(assistant) {
+  if (assistant.includes("```")) return true;
+  const listItems = assistant.match(/(^|\n)\s*(?:[-*•]|\d+[.、)]|[①②③④⑤⑥⑦⑧⑨])\s+\S/g);
+  if (listItems && listItems.length >= 2) return true;
+  if (/(^|\n)\s*(?:第[一二三四1-4]步|步骤\s*[一二三四1-4]|Step\s*[1-4]\b)/i.test(assistant)) return true;
+  if (/首先[，,：:\s][\s\S]*其次[，,：:\s][\s\S]*最后/.test(assistant)) return true;
+  return false;
+}
+
+/**
  * Detects the "empty promise" failure mode: the user clearly asked for a real action (check a
  * file, edit code, run tests, read logs, dispatch to background, …), the model emitted ZERO tool
  * calls, yet its reply promised "我去查 / 我先让后台 / 已经派给后台 / 正在后台帮你 …".
  *
- * Strictly conservative: pure chit-chat, concept Q&A, translation / writing, negated requests
- * ("不用查"), and honest "无法执行" replies all return `false`.
+ * Strictly conservative: pure chit-chat, concept Q&A (incl. "帮我整理一下思路"), translation /
+ * writing, replies that already contain a substantive answer / steps / code block, negated
+ * requests ("不用查"), and honest "无法执行" replies all return `false`.
  */
 export function detectUnfulfilledToolPromise({ userText, assistantText, toolCallCount = 0 } = {}) {
   if (Number(toolCallCount) > 0) return false;
@@ -612,6 +626,9 @@ export function detectUnfulfilledToolPromise({ userText, assistantText, toolCall
   ) {
     return false;
   }
+
+  // --- assistant side: a substantive answer / steps / code block is not an empty promise ---
+  if (assistantAlreadyAnswered(assistant)) return false;
 
   // Only inspect the first ~1200 chars (where promises live) plus the last line to stay strict.
   const promiseSurface = assistant.length > 1200 ? `${assistant.slice(0, 1200)}\n${assistant.slice(-300)}` : assistant;

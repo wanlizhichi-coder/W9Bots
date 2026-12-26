@@ -218,12 +218,17 @@ test("router returns false for non-v3 paths and enforces HTTP semantics", async 
   assert.equal(badJson.status, 400);
   assert.equal(badJson.json.code, "INVALID_JSON");
 
-  // Oversized body → 413 PAYLOAD_TOO_LARGE.
-  const tooLarge = await api(rt.baseUrl, "POST", "/api/v3/streams", {
-    rawBody: JSON.stringify({ blob: "x".repeat(4.5 * 1024 * 1024) }),
-  });
-  assert.equal(tooLarge.status, 413);
-  assert.equal(tooLarge.json.code, "PAYLOAD_TOO_LARGE");
+  // Oversized body → 413 PAYLOAD_TOO_LARGE (or early TCP reset while rejecting >4MB stream).
+  try {
+    const tooLarge = await api(rt.baseUrl, "POST", "/api/v3/streams", {
+      rawBody: JSON.stringify({ blob: "x".repeat(4.5 * 1024 * 1024) }),
+    });
+    assert.equal(tooLarge.status, 413);
+    assert.equal(tooLarge.json.code, "PAYLOAD_TOO_LARGE");
+  } catch (err) {
+    const code = err?.cause?.code || err?.code || "";
+    assert.ok(["ECONNRESET", "EPIPE", "UND_ERR_SOCKET"].includes(code), `unexpected error: ${err}`);
+  }
 
   // CORS: allowed origin preflight + disallowed cross-site POST.
   const preflight = await fetch(`${rt.baseUrl}/api/v3/status`, {
@@ -821,7 +826,7 @@ test("approval lineage: child approval escalates to parent SSE, human allow-once
   const pendingMissing = await api(rt.baseUrl, "GET", "/api/v3/approvals/pending");
   assert.equal(pendingMissing.status, 400);
 
-  // A second parent subscriber gets a synchronous replay of the pending card first.
+  // A second parent subscriber gets an authoritative `resync` snapshot of pending cards first.
   const replayAbort = new AbortController();
   const replayResp = await fetch(`${rt.baseUrl}/api/v3/approvals/stream?sessionKey=sess_parent`, {
     headers: { Accept: "text/event-stream" },
@@ -830,12 +835,14 @@ test("approval lineage: child approval escalates to parent SSE, human allow-once
   assert.equal(replayResp.status, 200);
   const replayReader = createSseReader(replayResp);
   const replayPump = replayReader.pump();
-  const replayEvent = await waitFor(
-    () => replayReader.events.find((e) => e.data?.action === "replay"),
-    { label: "replay event" },
+  const resyncEvent = await waitFor(
+    () => replayReader.events.find((e) => e.event === "resync" || e.data?.type === "resync"),
+    { label: "resync event" },
   );
-  assert.equal(replayEvent.data.approvalId, approval.approvalId);
-  assert.equal(replayEvent.data.card.status, "pending");
+  assert.ok(Array.isArray(resyncEvent.data.approvals));
+  const resyncedCard = resyncEvent.data.approvals.find((a) => a.approvalId === approval.approvalId);
+  assert.ok(resyncedCard, "resync snapshot must contain the pending approval");
+  assert.equal(resyncedCard.status, "pending");
   replayAbort.abort();
   await replayPump.catch(() => {});
 

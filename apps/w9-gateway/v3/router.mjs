@@ -32,6 +32,7 @@ import {
   createBotLoopGuard,
   createGroupRoomManager,
   createDeliveryLedger,
+  isNoReplyOnly,
 } from "./groupRoomsAndLoopGuard.mjs";
 import { createTaskGraphEngine, createFileReservationManager } from "./taskGraphAndBoard.mjs";
 import { createMemoryEngine } from "./memoryDream.mjs";
@@ -40,6 +41,7 @@ import {
   createA2aTaskEngine,
   createAdapterRegistry,
   createChannelRouter,
+  validateWebhookUrl,
 } from "./federationAndAdapters.mjs";
 
 const MAX_JSON_BODY_BYTES = 4 * 1024 * 1024;
@@ -196,6 +198,12 @@ function mapError(err) {
   if (message === "MEMBER_NOT_FOUND") {
     return { status: 404, body: { error: "member not found", code: "MEMBER_NOT_FOUND" } };
   }
+  if (
+    explicitCode === "HANDLE_CONFLICT" ||
+    /UNIQUE constraint failed:\s*group_room_members\.room_id,\s*group_room_members\.handle/i.test(message)
+  ) {
+    return { status: 409, body: { error: "room member handle conflicts with an active member", code: "HANDLE_CONFLICT" } };
+  }
   if (err instanceof TypeError || err instanceof RangeError) {
     return { status: 400, body: { error: message, code: "INVALID_ARGUMENT" } };
   }
@@ -212,21 +220,20 @@ async function readJsonBody(req, limitBytes = MAX_JSON_BODY_BYTES) {
   if (!req || typeof req[Symbol.asyncIterator] !== "function") return {};
   const chunks = [];
   let size = 0;
-  let exceeded = false;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buf.length;
     if (size > limitBytes) {
-      // Keep draining (without buffering) so the client receives the 413
-      // response instead of a socket reset mid-upload.
-      exceeded = true;
-      chunks.length = 0;
-      continue;
+      // Oversized payloads are aborted immediately rather than draining an
+      // arbitrarily large upload; caller answers 413 PAYLOAD_TOO_LARGE.
+      try {
+        if (typeof req.destroy === "function") req.destroy();
+      } catch {
+        // ignore destroy failures
+      }
+      throw new W9Error("PAYLOAD_TOO_LARGE", "request body exceeds the allowed size", 413);
     }
-    if (!exceeded) chunks.push(buf);
-  }
-  if (exceeded) {
-    throw new W9Error("PAYLOAD_TOO_LARGE", "request body exceeds the allowed size", 413);
+    chunks.push(buf);
   }
   if (size === 0) return {};
   const text = Buffer.concat(chunks).toString("utf8").trim();
@@ -493,6 +500,9 @@ export function createV3Runtime({
   getAbnormalBots = null,
   maxSseConnections = DEFAULT_MAX_SSE_CONNECTIONS,
   maxSseBufferedBytes = DEFAULT_MAX_SSE_BUFFERED_BYTES,
+  allowPrivateWebhooks = false,
+  trustedWebhookPeers = [],
+  orphanQueuedRunTimeoutMs = 10 * 60 * 1000,
 } = {}) {
   if (typeof now !== "function") throw new TypeError("now must be a function");
   const roomWakeupExecutor = typeof executeRoomWakeup === "function" ? executeRoomWakeup : null;
@@ -510,6 +520,15 @@ export function createV3Runtime({
   let closed = false;
   let backgroundTimer = null;
   const activeDrains = new Set();
+  const activeDrainRunIds = new Set();
+  /** wakeId -> { roomId, memberId, wakeId, runId, scheduledAtMs } */
+  const activeRoomWakeups = new Map();
+  /** roomId -> Array<{ memberId, status, reason?, atMs }> (last 20) */
+  const recentWakeupOutcomesByRoom = new Map();
+  const orphanQueuedTimeoutMs =
+    Number.isFinite(Number(orphanQueuedRunTimeoutMs)) && Number(orphanQueuedRunTimeoutMs) > 0
+      ? Math.trunc(Number(orphanQueuedRunTimeoutMs))
+      : 10 * 60 * 1000;
 
   // ---- Database & subsystems ------------------------------------------------
   const store = openV3Database(dbPath);
@@ -547,7 +566,12 @@ export function createV3Runtime({
     signingSecret: signingSecret ?? null,
     now,
   });
-  const a2a = createA2aTaskEngine({ store, now });
+  const a2a = createA2aTaskEngine({
+    store,
+    now,
+    allowPrivateWebhooks: allowPrivateWebhooks === true,
+    trustedPeers: trustedWebhookPeers,
+  });
   const adapters = createAdapterRegistry();
   const channelRouter = createChannelRouter({ store, now });
 
@@ -577,6 +601,7 @@ export function createV3Runtime({
     handleRequest,
     close,
     whenIdle,
+    runMaintenancePass,
     ensureBotRegistered: (opts) => ensureBotRegistered(store, { nowMs: Number(now()), ...(opts || {}) }),
   };
 
@@ -1304,9 +1329,10 @@ export function createV3Runtime({
    * lists every unexpired approval matching the requested status (default: pending).
    */
   async function handleListApprovals(ctx) {
+    const APPROVALS_LIST_LIMIT = 200;
     const sessionKey = approvalSessionKeyFromQuery(ctx.url);
     if (sessionKey) {
-      const pending = approvals.listPendingForSession(sessionKey);
+      const pending = approvals.listPendingForSession(sessionKey).slice(0, APPROVALS_LIST_LIMIT);
       sendJson(ctx.res, 200, { sessionKey, approvals: pending, count: pending.length });
       return;
     }
@@ -1321,9 +1347,9 @@ export function createV3Runtime({
       const nowMs = Number(now());
       const ids = store.db
         .prepare(
-          "SELECT approval_id FROM approvals WHERE status = 'pending' AND expires_at_ms >= ? ORDER BY created_at_ms ASC, approval_id ASC",
+          "SELECT approval_id FROM approvals WHERE status = 'pending' AND expires_at_ms >= ? ORDER BY created_at_ms ASC, approval_id ASC LIMIT ?",
         )
-        .all(nowMs)
+        .all(nowMs, APPROVALS_LIST_LIMIT)
         .map((r) => r.approval_id);
       const list = [];
       for (const id of ids) {
@@ -1339,9 +1365,9 @@ export function createV3Runtime({
     }
     const ids = store.db
       .prepare(
-        "SELECT approval_id FROM approvals WHERE status = ? ORDER BY created_at_ms ASC, approval_id ASC LIMIT 500",
+        "SELECT approval_id FROM approvals WHERE status = ? ORDER BY created_at_ms ASC, approval_id ASC LIMIT ?",
       )
-      .all(status)
+      .all(status, APPROVALS_LIST_LIMIT)
       .map((r) => r.approval_id);
     const list = [];
     for (const id of ids) {
@@ -1531,6 +1557,28 @@ export function createV3Runtime({
     if (typeof res.flushHeaders === "function") res.flushHeaders();
     res.write(": connected\n\n");
 
+    // Always converge first: every new connection (initial or reconnect)
+    // receives the authoritative pending-card snapshot as a `resync` event so
+    // cards decided on another client while this one was offline disappear.
+    let pendingSnapshot = [];
+    try {
+      pendingSnapshot = approvals.listPendingForSession(sessionKey);
+    } catch {
+      pendingSnapshot = [];
+    }
+    try {
+      const resyncPayload = redactValue({
+        type: "resync",
+        sessionKey,
+        approvals: pendingSnapshot,
+        count: pendingSnapshot.length,
+        atMs: Number(now()),
+      });
+      res.write(`event: resync\ndata: ${JSON.stringify(resyncPayload)}\n\n`);
+    } catch {
+      // A broken socket must never crash the handler.
+    }
+
     let closed = false;
     let unsubscribe = () => {};
     let client = null;
@@ -1599,7 +1647,7 @@ export function createV3Runtime({
       } catch {
         // A broken socket must never break other subscribers.
       }
-    });
+    }, { replay: false });
   }
 
   async function handleResumeCheckpoint(ctx) {
@@ -1621,15 +1669,132 @@ export function createV3Runtime({
    * tracked so `close()`/tests can observe in-flight work; failures are swallowed
    * (never an unhandledRejection).
    */
+  const ROOM_WAKEUP_RECENT_OUTCOMES_LIMIT = 20;
+
+  function recordWakeupOutcome(roomId, memberId, status, reason = null) {
+    if (!roomId || !memberId) return;
+    const key = String(roomId);
+    let list = recentWakeupOutcomesByRoom.get(key);
+    if (!list) {
+      list = [];
+      recentWakeupOutcomesByRoom.set(key, list);
+    }
+    const entry = { memberId: String(memberId), status, atMs: Number(now()) };
+    if (reason !== null && reason !== undefined && reason !== "") entry.reason = String(reason);
+    list.push(entry);
+    if (list.length > ROOM_WAKEUP_RECENT_OUTCOMES_LIMIT) {
+      list.splice(0, list.length - ROOM_WAKEUP_RECENT_OUTCOMES_LIMIT);
+    }
+  }
+
+  function getRecentWakeupOutcomes(roomId) {
+    const list = recentWakeupOutcomesByRoom.get(String(roomId));
+    return Array.isArray(list) ? list.map((item) => ({ ...item })) : [];
+  }
+
+  function getRoomActiveWakeups(roomId) {
+    const key = String(roomId);
+    const members = [];
+    const seen = new Set();
+    const add = (memberId) => {
+      if (!memberId) return;
+      const id = String(memberId);
+      if (seen.has(id)) return;
+      seen.add(id);
+      members.push(id);
+    };
+    for (const entry of activeRoomWakeups.values()) {
+      if (entry.roomId === key) add(entry.memberId);
+    }
+    try {
+      const rows = store.db
+        .prepare(
+          "SELECT wake_id, bot_id, status, payload_json FROM wakeup_requests WHERE reason = 'room_mention' AND status IN ('queued', 'deferred') ORDER BY requested_at_ms ASC, wake_id ASC",
+        )
+        .all();
+      for (const row of rows) {
+        const payload = parseJsonSafe(row.payload_json, {});
+        if (!payload || payload.roomId !== key) continue;
+        add(payload.memberId);
+      }
+    } catch {
+      // DB lookup is additive; in-memory active drains still answer.
+    }
+    return members;
+  }
+
   function scheduleRoomWakeupDrain(args) {
     if (closed || !roomWakeupExecutor) return;
+    const wakeId = args?.wakeId ?? null;
+    if (wakeId && args?.roomId && args?.memberId) {
+      activeRoomWakeups.set(wakeId, {
+        roomId: String(args.roomId),
+        memberId: String(args.memberId),
+        wakeId,
+        runId: args?.runId ?? null,
+        scheduledAtMs: Number(now()),
+      });
+    }
+    if (args?.runId) activeDrainRunIds.add(args.runId);
     const tracked = Promise.resolve()
       .then(() => drainRoomWakeup(args))
       .catch(() => {})
       .finally(() => {
         activeDrains.delete(tracked);
+        if (wakeId) activeRoomWakeups.delete(wakeId);
+        if (args?.runId) activeDrainRunIds.delete(args.runId);
       });
     activeDrains.add(tracked);
+  }
+
+  /**
+   * When `releaseAndDrain` promotes a deferred room_mention wakeup into a fresh
+   * queued Run, immediately resume its drain. Without this, a busy bot's
+   * concurrent @mention would sit in `queued` forever.
+   */
+  function schedulePromotedRoomWakeup(promoted, fallback = {}) {
+    if (closed || !promoted || !promoted.wakeup || promoted.wakeup.reason !== "room_mention") return false;
+    const wakeup = promoted.wakeup;
+    const payload = parseJsonSafe(wakeup.payload_json, {});
+    const roomId = payload?.roomId ?? fallback.roomId ?? null;
+    const memberId = payload?.memberId ?? fallback.memberId ?? null;
+    const wakeId = promoted.wakeId ?? wakeup.wake_id ?? null;
+    const runId = promoted.runId ?? promoted.run?.run_id ?? null;
+    const promotedBotId = wakeup.bot_id ?? fallback.botId ?? null;
+    if (!roomId || !memberId || !wakeId || !runId || !promotedBotId) return false;
+    let triggerMessage = null;
+    const triggerMessageId = payload?.triggerMessageId ?? payload?.messageId ?? null;
+    const triggerSeq = payload?.seq ?? null;
+    try {
+      if (triggerMessageId) {
+        triggerMessage = mapRoomMessageRow(
+          store.db
+            .prepare("SELECT * FROM group_room_messages WHERE room_id = ? AND message_id = ?")
+            .get(roomId, triggerMessageId),
+        );
+      }
+      if (!triggerMessage && triggerSeq !== null && triggerSeq !== undefined) {
+        triggerMessage = mapRoomMessageRow(
+          store.db
+            .prepare("SELECT * FROM group_room_messages WHERE room_id = ? AND seq = ?")
+            .get(roomId, Number(triggerSeq)),
+        );
+      }
+    } catch {
+      triggerMessage = null;
+    }
+    const hopRaw = Number(payload?.hopCount ?? 0);
+    scheduleRoomWakeupDrain({
+      roomId,
+      memberId,
+      botId: promotedBotId,
+      wakeId,
+      runId,
+      triggerMessage,
+      chainId: typeof payload?.chainId === "string" ? payload.chainId : null,
+      hopCount: Number.isInteger(hopRaw) && hopRaw >= 0 ? hopRaw : 0,
+    });
+    return true;
   }
 
   /** Wait until every in-flight background room drain (including chained hops) settles. */
@@ -1660,6 +1825,7 @@ export function createV3Runtime({
       wakeQueue.markRunRunning(runId);
     } catch {
       // Run was cancelled / already claimed — nothing to execute.
+      recordWakeupOutcome(roomId, memberId, "failed", "run_not_runnable");
       return { runId, status: "skipped", reason: "run_not_runnable" };
     }
 
@@ -1670,6 +1836,8 @@ export function createV3Runtime({
     let postedSeq = null;
     let pendingHop = null;
     let budgetReserved = false;
+    let outcomeStatus = "failed";
+    let outcomeReason = null;
     try {
       if (closed) {
         finalStatus = "cancelled";
@@ -1761,9 +1929,19 @@ export function createV3Runtime({
 
       if (closed) {
         errorText = "runtime_closed";
+        outcomeStatus = "failed";
+        outcomeReason = "runtime_closed";
       } else if (!replyText) {
-        // Executor chose to stay silent (e.g. GROUP_NO_REPLY_MARKER): run completes quietly.
+        // Executor chose to stay silent (e.g. null reply): run completes quietly.
         finalStatus = "succeeded";
+        outcomeStatus = "suppressed";
+        outcomeReason = "empty_reply";
+      } else if (isNoReplyOnly(replyText)) {
+        // Loose `[[NO_REPLY]]` recognition (wrapped in backticks/punctuation/
+        // whitespace): never post the marker into the room.
+        finalStatus = "succeeded";
+        outcomeStatus = "suppressed";
+        outcomeReason = "no_reply_marker";
       } else {
         const nextHop = (Number.isInteger(Number(hopCount)) && Number(hopCount) >= 0 ? Number(hopCount) : 0) + 1;
         const effectiveChainId =
@@ -1785,6 +1963,15 @@ export function createV3Runtime({
         });
         postedSeq = postResult?.seq ?? null;
         finalStatus = "succeeded";
+        if (postResult?.rejected) {
+          outcomeStatus = "suppressed";
+          outcomeReason = postResult.reason ?? "rejected";
+        } else if (postResult?.suppressed) {
+          outcomeStatus = "suppressed";
+          outcomeReason = postResult.noReply ? "no_reply_marker" : "suppressed";
+        } else {
+          outcomeStatus = "replied";
+        }
 
         // Chained hop: only when the reply mentioned another bot, LoopGuard admitted it
         // and relay is not paused (max_agent_hops not exceeded). Enqueued after this
@@ -1805,9 +1992,12 @@ export function createV3Runtime({
         err instanceof W9Error
           ? `${err.code}: ${err.message}`
           : String(err?.message ?? err ?? "room wakeup failed");
+      outcomeStatus = "failed";
+      outcomeReason = errorText;
     }
 
     if (closed) {
+      recordWakeupOutcome(roomId, memberId, outcomeStatus, outcomeReason ?? errorText);
       return { runId, status: finalStatus, error: errorText, postedSeq };
     }
     try {
@@ -1853,8 +2043,9 @@ export function createV3Runtime({
       // Cost accounting must never break run finalization.
     }
     let released = false;
+    let drained = null;
     try {
-      wakeQueue.releaseAndDrain(runId, {
+      drained = wakeQueue.releaseAndDrain(runId, {
         finalStatus,
         usage: usage ?? (errorText ? { error: errorText } : null),
       });
@@ -1869,6 +2060,15 @@ export function createV3Runtime({
     } catch {
       // Best-effort: never break the drain result.
     }
+    // A busy bot's concurrent @mention was deferred; once this run releases, the
+    // promoted wakeup must be drained immediately or it stays queued forever.
+    if (drained?.promoted?.wakeup?.reason === "room_mention") {
+      try {
+        schedulePromotedRoomWakeup(drained.promoted, { roomId, memberId, botId });
+      } catch {
+        // Promotion wiring failure must never fail the completed run.
+      }
+    }
     if (pendingHop && !closed) {
       try {
         await enqueueRoomWakeups(roomId, pendingHop.postResult, { autoWake: true }, {
@@ -1879,6 +2079,7 @@ export function createV3Runtime({
         // Chained hop admission failure must not fail the completed run.
       }
     }
+    recordWakeupOutcome(roomId, memberId, outcomeStatus, outcomeReason);
     return { runId, status: finalStatus, error: errorText, postedSeq, budgetReserved, released };
   }
 
@@ -1921,6 +2122,7 @@ export function createV3Runtime({
             roomId,
             seq: postResult.seq,
             messageId: postResult.messageId,
+            triggerMessageId: postResult.messageId,
             senderName: postResult.message?.senderName ?? body?.senderName ?? "",
             memberId,
             chainId,
@@ -1987,13 +2189,23 @@ export function createV3Runtime({
   }
 
   async function handleListRooms(ctx) {
-    sendJson(ctx.res, 200, { rooms: groupRooms.listRooms().map(withRoomAliases) });
+    const includeArchived = toBool(
+      ctx.url.searchParams.get("includeArchived") ?? ctx.url.searchParams.get("include_archived"),
+      false,
+    );
+    sendJson(ctx.res, 200, {
+      rooms: groupRooms.listRooms({ includeArchived }).map(withRoomAliases),
+      includeArchived,
+    });
   }
 
   async function handleGetRoom(ctx) {
-    const room = withRoomAliases(groupRooms.getRoom(ctx.params.roomId));
-    if (!room) throw new W9Error("ROOM_NOT_FOUND", `room not found: ${ctx.params.roomId}`, 404);
-    sendJson(ctx.res, 200, { room, ...room });
+    const baseRoom = withRoomAliases(groupRooms.getRoom(ctx.params.roomId));
+    if (!baseRoom) throw new W9Error("ROOM_NOT_FOUND", `room not found: ${ctx.params.roomId}`, 404);
+    const activeWakeups = getRoomActiveWakeups(ctx.params.roomId);
+    const recentWakeupOutcomes = getRecentWakeupOutcomes(ctx.params.roomId);
+    const room = { ...baseRoom, activeWakeups, recentWakeupOutcomes };
+    sendJson(ctx.res, 200, { room, ...room, activeWakeups, recentWakeupOutcomes });
   }
 
   async function handleAddRoomMember(ctx) {
@@ -3215,6 +3427,25 @@ export function createV3Runtime({
     if (args.taskId === undefined || args.taskId === null || args.taskId === "") delete args.taskId;
     if (args.contextId === undefined || args.contextId === null || args.contextId === "") delete args.contextId;
     if (args.waitTimeoutMs === undefined || args.waitTimeoutMs === null) args.waitTimeoutMs = 30_000;
+    if (args.webhookUrl !== undefined && args.webhookUrl !== null && args.webhookUrl !== "") {
+      const trustedPeers = Array.isArray(trustedWebhookPeers)
+        ? [...trustedWebhookPeers]
+        : trustedWebhookPeers
+          ? [trustedWebhookPeers]
+          : [];
+      try {
+        const rows = store.db.prepare("SELECT endpoint_url FROM peer_links WHERE status = 'active'").all();
+        for (const row of rows) {
+          if (row?.endpoint_url) trustedPeers.push(row.endpoint_url);
+        }
+      } catch {
+        // peer_links lookup is best-effort; explicit trusted peers still apply.
+      }
+      args.webhookUrl = validateWebhookUrl(args.webhookUrl, {
+        allowPrivateWebhooks: allowPrivateWebhooks === true,
+        trustedPeers,
+      });
+    }
     const task = await a2a.sendMessage(args);
     if (isRpc) {
       sendJson(ctx.res, 201, { jsonrpc: "2.0", id: rpcId, result: { task } });
@@ -3570,58 +3801,7 @@ export function createV3Runtime({
       return true;
     }
 
-    // --- Body collection (only for mutating methods) ----------------------
-    let body = {};
-    try {
-      body = await readJsonBody(req);
-    } catch (err) {
-      const mapped = mapError(err);
-      sendError(res, mapped.status, mapped.body.code, mapped.body.error, mapped.body.details);
-      return true;
-    }
-
-    // --- Authentication & principal ACL -----------------------------------
-    const exempt =
-      (method === "POST" && pathname === "/api/v3/auth/pair") ||
-      (method === "GET" && pathname === "/.well-known/agent-card.json");
-    let principal = { role: "anonymous", allowedBots: [], authenticated: false, via: "none" };
-    if (!exempt) {
-      let botKey = extractAuthBotKey(method, pathname, url, body);
-      if (!botKey) {
-        const streamMatch = pathname.match(/^\/api\/v3\/streams\/([^/]+)\/events$/);
-        if (streamMatch) {
-          try {
-            const stream = streams.getStream(safeDecode(streamMatch[1]));
-            if (stream?.botKey) botKey = stream.botKey;
-          } catch {
-            // fall through: route handler reports 404 after auth
-          }
-        }
-      }
-      const auth = security.authenticateRequest(req, {
-        clientIp: requestClientIp(req),
-        pathname,
-        method,
-        botKey,
-      });
-      if (!auth.ok) {
-        const status = Number.isInteger(auth.status) ? auth.status : 401;
-        const code = auth.code || (status === 401 ? "AUTH_REQUIRED" : "FORBIDDEN");
-        const message = status === 401 ? "authentication required" : "forbidden";
-        sendError(
-          res,
-          status,
-          code,
-          message,
-          undefined,
-          status === 401 ? { "WWW-Authenticate": "Bearer" } : {},
-        );
-        return true;
-      }
-      if (auth.principal) principal = auth.principal;
-    }
-
-    // --- Route matching ----------------------------------------------------
+    // --- Route matching (before body read) ---------------------------------
     let routeMatch = null;
     let params = null;
     const otherMethods = new Set();
@@ -3650,6 +3830,79 @@ export function createV3Runtime({
         sendError(res, 404, "NOT_FOUND", `no v3 route for ${method} ${pathname}`);
       }
       return true;
+    }
+
+    // --- Authentication & principal ACL (before body collection) ----------
+    const exempt =
+      (method === "POST" && pathname === "/api/v3/auth/pair") ||
+      (method === "GET" && pathname === "/.well-known/agent-card.json");
+    let principal = { role: "anonymous", allowedBots: [], authenticated: false, via: "none" };
+    let authDeferredOperatorScope = false;
+    if (!exempt) {
+      let botKey = extractAuthBotKey(method, pathname, url, null);
+      if (!botKey) {
+        const streamMatch = pathname.match(/^\/api\/v3\/streams\/([^/]+)\/events$/);
+        if (streamMatch) {
+          try {
+            const stream = streams.getStream(safeDecode(streamMatch[1]));
+            if (stream?.botKey) botKey = stream.botKey;
+          } catch {
+            // fall through: route handler reports 404 after auth
+          }
+        }
+      }
+      const bodyDependentBotKeyRoute =
+        method === "POST" &&
+        !botKey &&
+        (pathname === "/api/v3/streams" ||
+          pathname === "/api/v3/wakeups" ||
+          pathname === "/api/v3/approvals");
+      const auth = security.authenticateRequest(req, {
+        clientIp: requestClientIp(req),
+        pathname,
+        method,
+        botKey,
+        deferOperatorBotScope: bodyDependentBotKeyRoute,
+      });
+      if (!auth.ok) {
+        const status = Number.isInteger(auth.status) ? auth.status : 401;
+        const code = auth.code || (status === 401 ? "AUTH_REQUIRED" : "FORBIDDEN");
+        const message = status === 401 ? "authentication required" : "forbidden";
+        sendError(
+          res,
+          status,
+          code,
+          message,
+          undefined,
+          status === 401 ? { "WWW-Authenticate": "Bearer" } : {},
+        );
+        return true;
+      }
+      if (auth.principal) principal = auth.principal;
+      authDeferredOperatorScope = auth.deferred === true;
+    }
+
+    // --- Body collection (only after route + origin + auth checks) ---------
+    let body = {};
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      const mapped = mapError(err);
+      sendError(res, mapped.status, mapped.body.code, mapped.body.error, mapped.body.details);
+      return true;
+    }
+
+    // Finish the operator-ui bot-scope ACL for routes whose botKey comes from
+    // the JSON body (deferred so oversized payloads are rejected before parsing).
+    if (authDeferredOperatorScope) {
+      const botKey = extractAuthBotKey(method, pathname, url, body);
+      const access = security.authorizeAction(principal, { method, pathname, botKey });
+      if (!access.ok) {
+        const status = Number.isInteger(access.status) ? access.status : 403;
+        const code = access.code || (status === 401 ? "AUTH_REQUIRED" : "FORBIDDEN");
+        sendError(res, status, code, status === 401 ? "authentication required" : "forbidden");
+        return true;
+      }
     }
 
     // --- Invoke handler ----------------------------------------------------
@@ -3687,6 +3940,62 @@ export function createV3Runtime({
   // ==========================================================================
 
   /**
+   * Time out orphaned `queued` runs (e.g. an in-memory promotion/drain was lost
+   * across a restart) and release/promote any deferred wakeup behind them.
+   */
+  function sweepStaleQueuedRuns() {
+    if (closed) return [];
+    const nowMs = Number(now());
+    const cutoff = nowMs - orphanQueuedTimeoutMs;
+    let rows;
+    try {
+      rows = store.db
+        .prepare(
+          "SELECT run_id, bot_id FROM bot_runs WHERE status = 'queued' AND updated_at_ms <= ? ORDER BY updated_at_ms ASC, run_id ASC LIMIT 100",
+        )
+        .all(cutoff);
+    } catch {
+      return [];
+    }
+    const swept = [];
+    for (const row of rows) {
+      if (activeDrainRunIds.has(row.run_id)) continue;
+      let wakePayload = null;
+      try {
+        const wake = store.db
+          .prepare(
+            "SELECT payload_json FROM wakeup_requests WHERE run_id = ? AND reason = 'room_mention' LIMIT 1",
+          )
+          .get(row.run_id);
+        if (wake) wakePayload = parseJsonSafe(wake.payload_json, {});
+      } catch {
+        wakePayload = null;
+      }
+      let drained = null;
+      try {
+        drained = wakeQueue.releaseAndDrain(row.run_id, {
+          finalStatus: "timed_out",
+          usage: { error: "orphan_queued_run_timeout" },
+        });
+      } catch {
+        continue;
+      }
+      swept.push(row.run_id);
+      if (wakePayload?.roomId && wakePayload?.memberId) {
+        recordWakeupOutcome(wakePayload.roomId, wakePayload.memberId, "failed", "orphan_queued_run_timeout");
+      }
+      if (drained?.promoted?.wakeup?.reason === "room_mention") {
+        try {
+          schedulePromotedRoomWakeup(drained.promoted, {});
+        } catch {
+          // Promotion wiring failure must not abort the sweep.
+        }
+      }
+    }
+    return swept;
+  }
+
+  /**
    * Run one maintenance pass: watchdog sweep, due-routine ticks, expired lease
    * reclaim and budget enforcement. Each item is isolated so one failure never
    * skips the others. Async sweeps are fire-and-forget with rejection guards.
@@ -3719,6 +4028,7 @@ export function createV3Runtime({
     guardAsync("routines.tickDueRoutines", () => routines.tickDueRoutines());
     guardAsync("taskGraph.reclaimExpiredLeases", () => taskGraph.reclaimExpiredLeases());
     guardAsync("budget.runBudgetEnforcementSweep", () => budget.runBudgetEnforcementSweep());
+    guardAsync("wakeQueue.sweepStaleQueuedRuns", () => sweepStaleQueuedRuns());
   }
 
   if (backgroundLoopsEnabled) {

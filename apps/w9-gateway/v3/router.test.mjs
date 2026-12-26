@@ -1109,17 +1109,25 @@ test("group room @Bot mentions auto-register the bot and drain real replies back
 
     await rt.whenIdle();
 
-    // Captain → Builder → Captain → Builder (hop 4 hits LoopGuard max_hops → intercepted, no 5th wake).
-    assert.deepEqual(executed.map((e) => e.memberId), ["m-captain", "m-builder", "m-captain", "m-builder"]);
+    // Room maxAgentHops=10 (no longer hard-capped at 4) allows Captain's 5th
+    // turn; LoopGuard's duplicate detection then suppresses its repeated
+    // "@Builder step three" mention, stopping the chain without a 6th wake.
+    assert.deepEqual(executed.map((e) => e.memberId), [
+      "m-captain",
+      "m-builder",
+      "m-captain",
+      "m-builder",
+      "m-captain",
+    ]);
     assert.match(executed[0].contextText, /Alice: @Captain please coordinate/);
     assert.match(executed[1].contextText, /Captain: @Builder start build/, "next hop receives incremental context");
 
     const msgs = (await call(rt, { method: "GET", url: "/api/v3/rooms/room-wake/messages" })).json().messages;
     const agentMsgs = msgs.filter((m) => m.senderType === "agent");
-    assert.equal(agentMsgs.length, 4, "each bot reply must be posted back into group_room_messages");
+    assert.equal(agentMsgs.length, 5, "each bot reply must be posted back into group_room_messages");
     assert.deepEqual(
       agentMsgs.map((m) => [m.senderName, m.hopCount]),
-      [["Captain", 1], ["Builder", 2], ["Captain", 3], ["Builder", 4]],
+      [["Captain", 1], ["Builder", 2], ["Captain", 3], ["Builder", 4], ["Captain", 5]],
     );
     assert.equal(agentMsgs[0].senderMemberId, "m-captain");
     assert.equal(agentMsgs[0].content, "@Builder start build");
@@ -1129,9 +1137,9 @@ test("group room @Bot mentions auto-register the bot and drain real replies back
     const wakeCount = Number(
       rt.store.db.prepare("SELECT COUNT(*) AS c FROM wakeup_requests WHERE payload_json LIKE '%room-wake%'").get().c,
     );
-    assert.equal(wakeCount, 4, "LoopGuard max_hops must intercept the 5th hop");
+    assert.equal(wakeCount, 5, "LoopGuard duplicate detection intercepts the repeated 5th-hop mention");
     const runs = rt.store.db.prepare("SELECT status FROM bot_runs").all();
-    assert.equal(runs.length, 4);
+    assert.equal(runs.length, 5);
     assert.ok(runs.every((r) => r.status === "succeeded"), JSON.stringify(runs));
 
     // Usage from the executor is accounted against the bot budget ledger.
@@ -2312,6 +2320,404 @@ test("handleAddRoomMember warns once via logger for a non-canonical botId withou
     });
     assert.equal(legacyAgain.state.status, 201, legacyAgain.state.body);
     assert.equal(warnings.filter((w) => String(w[0]).includes("non-canonical botId")).length, 1);
+  } finally {
+    rt.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Wave 2 / Slice W2 — rooms, wakes, approvals resync, A2A SSRF, body ordering
+// ---------------------------------------------------------------------------
+
+test("P0-4 router: archived rooms are hidden unless includeArchived=1; posting returns 409 ROOM_ARCHIVED; handle conflicts map to 409", async () => {
+  const { rt } = createRuntime();
+  try {
+    assert.equal((await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "w2-keep" } })).state.status, 201);
+    assert.equal((await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "w2-arch" } })).state.status, 201);
+    assert.equal((await call(rt, { method: "DELETE", url: "/api/v3/rooms/w2-arch" })).state.status, 200);
+
+    const listDefault = (await call(rt, { method: "GET", url: "/api/v3/rooms" })).json();
+    assert.deepEqual(listDefault.rooms.map((r) => r.roomId), ["w2-keep"]);
+    const listAll = (await call(rt, { method: "GET", url: "/api/v3/rooms?includeArchived=1" })).json();
+    assert.deepEqual(listAll.rooms.map((r) => r.roomId).sort(), ["w2-arch", "w2-keep"]);
+
+    const posted = await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms/w2-arch/messages",
+      body: { senderType: "human", senderName: "Alice", content: "are you back?" },
+    });
+    assert.equal(posted.state.status, 409, posted.state.body);
+    assert.equal(posted.json().code, "ROOM_ARCHIVED");
+    const archived = (await call(rt, { method: "GET", url: "/api/v3/rooms/w2-arch" })).json();
+    assert.equal(archived.relayPaused, true);
+    assert.equal(archived.relayPauseReason, "archived");
+
+    const first = await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms/w2-keep/members",
+      body: { memberId: "m-one", threadId: "t1", botId: "bot:one", displayName: "One", handle: "dup" },
+    });
+    assert.equal(first.state.status, 201, first.state.body);
+    const conflict = await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms/w2-keep/members",
+      body: { memberId: "m-two", threadId: "t2", botId: "bot:two", displayName: "Two", handle: "dup" },
+    });
+    assert.equal(conflict.state.status, 409, conflict.state.body);
+    assert.equal(conflict.json().code, "HANDLE_CONFLICT");
+
+    const removed = await call(rt, { method: "DELETE", url: "/api/v3/rooms/w2-keep/members/m-one" });
+    assert.equal(removed.state.status, 200, removed.state.body);
+    const reused = await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms/w2-keep/members",
+      body: { memberId: "m-two", threadId: "t2", botId: "bot:two", displayName: "Two", handle: "dup" },
+    });
+    assert.equal(reused.state.status, 201, reused.state.body);
+  } finally {
+    rt.close();
+  }
+});
+
+test("P0-4 router: GET /rooms/:id exposes activeWakeups and recentWakeupOutcomes for replied/suppressed/failed drains", async () => {
+  let releaseReply;
+  let replyGate = new Promise((resolve) => { releaseReply = resolve; });
+  const { rt } = createRuntime({
+    executeRoomWakeup: async ({ member }) => {
+      if (member.memberId === "m-reply") {
+        await replyGate;
+        return { replyText: "Captain replied" };
+      }
+      if (member.memberId === "m-silent") return { replyText: "  `[[NO_REPLY]]`。 " };
+      if (member.memberId === "m-fail") throw new Error("executor boom");
+      return null;
+    },
+  });
+  try {
+    await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "w2-wake-state", maxAgentHops: 4 } });
+    for (const [memberId, displayName, handle] of [
+      ["m-reply", "Reply", "reply"],
+      ["m-silent", "Silent", "silent"],
+      ["m-fail", "Fail", "fail"],
+    ]) {
+      const added = await call(rt, {
+        method: "POST",
+        url: "/api/v3/rooms/w2-wake-state/members",
+        body: { memberId, threadId: `t-${memberId}`, botId: `bot:${memberId}`, displayName, handle },
+      });
+      assert.equal(added.state.status, 201, added.state.body);
+    }
+
+    const posted = await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms/w2-wake-state/messages",
+      body: { senderType: "human", senderName: "Alice", content: "@Reply please respond" },
+    });
+    assert.equal(posted.state.status, 201, posted.state.body);
+    // Executor is parked inside the drain: activeWakeups must show the member id.
+    const during = (await call(rt, { method: "GET", url: "/api/v3/rooms/w2-wake-state" })).json();
+    assert.ok(Array.isArray(during.activeWakeups));
+    assert.ok(during.activeWakeups.includes("m-reply"), JSON.stringify(during.activeWakeups));
+    assert.equal(during.room.activeWakeups.includes("m-reply"), true);
+
+    releaseReply();
+    await rt.whenIdle();
+    const afterReply = (await call(rt, { method: "GET", url: "/api/v3/rooms/w2-wake-state" })).json();
+    assert.deepEqual(afterReply.activeWakeups, []);
+    const replyOutcome = afterReply.recentWakeupOutcomes.find((o) => o.memberId === "m-reply");
+    assert.equal(replyOutcome.status, "replied");
+    assert.equal(typeof replyOutcome.atMs, "number");
+
+    await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms/w2-wake-state/messages",
+      body: { senderType: "human", senderName: "Alice", content: "@Silent anything to add?" },
+    });
+    await rt.whenIdle();
+    const afterSilent = (await call(rt, { method: "GET", url: "/api/v3/rooms/w2-wake-state" })).json();
+    const silentOutcome = afterSilent.recentWakeupOutcomes.filter((o) => o.memberId === "m-silent").pop();
+    assert.equal(silentOutcome.status, "suppressed");
+    assert.equal(silentOutcome.reason, "no_reply_marker");
+    const messages = (await call(rt, { method: "GET", url: "/api/v3/rooms/w2-wake-state/messages" })).json().messages;
+    assert.equal(messages.some((m) => m.senderMemberId === "m-silent"), false, "NO_REPLY marker must never be posted");
+    assert.equal(messages.some((m) => String(m.content).includes("[[NO_REPLY]]")), false);
+
+    await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms/w2-wake-state/messages",
+      body: { senderType: "human", senderName: "Alice", content: "@Fail please run" },
+    });
+    await rt.whenIdle();
+    const afterFail = (await call(rt, { method: "GET", url: "/api/v3/rooms/w2-wake-state" })).json();
+    const failOutcome = afterFail.recentWakeupOutcomes.filter((o) => o.memberId === "m-fail").pop();
+    assert.equal(failOutcome.status, "failed");
+    assert.match(failOutcome.reason, /boom/);
+    assert.deepEqual(afterFail.activeWakeups, []);
+    assert.ok(afterFail.recentWakeupOutcomes.length <= 20);
+  } finally {
+    rt.close();
+  }
+});
+
+test("P0-4 router: deferred room wakeup promoted after a busy run is drained automatically (no permanent deadlock)", async () => {
+  const started = [];
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  const { rt } = createRuntime({
+    executeRoomWakeup: async ({ member, message }) => {
+      started.push({ memberId: member.memberId, content: message?.content ?? "" });
+      if (started.length === 1) await firstGate;
+      return { replyText: `ack-${started.length}` };
+    },
+  });
+  try {
+    await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "w2-busy", maxAgentHops: 4 } });
+    await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms/w2-busy/members",
+      body: { memberId: "m-busy", threadId: "t-busy", botId: "bot:busy", displayName: "Busy", handle: "busy" },
+    });
+    const first = await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms/w2-busy/messages",
+      body: { senderType: "human", senderName: "Alice", content: "@Busy first job" },
+    });
+    assert.equal(first.state.status, 201, first.state.body);
+    assert.equal(first.json().wakeupsQueued[0].decision, "proceed");
+    const deadline = Date.now() + 1000;
+    while (started.length < 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(started.length, 1);
+
+    const second = await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms/w2-busy/messages",
+      body: { senderType: "human", senderName: "Alice", content: "@Busy second job while busy" },
+    });
+    assert.equal(second.state.status, 201, second.state.body);
+    assert.equal(second.json().wakeupsQueued[0].decision, "defer");
+    assert.equal(started.length, 1, "second wakeup stays deferred while the first run is active");
+
+    releaseFirst();
+    await rt.whenIdle();
+    assert.equal(started.length, 2, "promoted deferred wakeup must be drained after the busy run releases");
+    assert.match(started[1].content, /second job while busy/);
+    const runs = rt.store.db.prepare("SELECT status FROM bot_runs ORDER BY created_at_ms ASC").all();
+    assert.equal(runs.length, 2);
+    assert.ok(runs.every((r) => r.status === "succeeded"), JSON.stringify(runs));
+    const outcomes = (await call(rt, { method: "GET", url: "/api/v3/rooms/w2-busy" })).json().recentWakeupOutcomes;
+    assert.equal(outcomes.filter((o) => o.memberId === "m-busy" && o.status === "replied").length, 2);
+  } finally {
+    rt.close();
+  }
+});
+
+test("P0-4 router: maintenance pass times out orphaned queued runs but leaves fresh queued runs alone", async () => {
+  const { rt, now } = createRuntime({ orphanQueuedRunTimeoutMs: 60_000 });
+  try {
+    rt.ensureBotRegistered({ botId: "bot:sweep", name: "Sweep", role: "worker" });
+    const old = now() - 61_000;
+    const fresh = now() - 1_000;
+    rt.store.db
+      .prepare(
+        `INSERT INTO bot_runs (run_id, bot_id, status, attempt, signal_coverage, reserved_cents, created_at_ms, updated_at_ms)
+         VALUES ('run-stale-queued', 'bot:sweep', 'queued', 1, 'partial', 0, ?, ?)`,
+      )
+      .run(old, old);
+    rt.store.db
+      .prepare(
+        `INSERT INTO bot_runs (run_id, bot_id, status, attempt, signal_coverage, reserved_cents, created_at_ms, updated_at_ms)
+         VALUES ('run-fresh-queued', 'bot:sweep', 'queued', 1, 'partial', 0, ?, ?)`,
+      )
+      .run(fresh, fresh);
+    rt.runMaintenancePass();
+    const stale = rt.store.db.prepare("SELECT status FROM bot_runs WHERE run_id = 'run-stale-queued'").get();
+    const freshRow = rt.store.db.prepare("SELECT status FROM bot_runs WHERE run_id = 'run-fresh-queued'").get();
+    assert.equal(stale.status, "timed_out");
+    assert.equal(freshRow.status, "queued");
+  } finally {
+    rt.close();
+  }
+});
+
+function parseSseFrames(text) {
+  const frames = [];
+  for (const block of String(text).split("\n\n")) {
+    let event = "message";
+    const dataLines = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+    }
+    if (dataLines.length === 0) continue;
+    let data = null;
+    try { data = JSON.parse(dataLines.join("\n")); } catch { data = null; }
+    frames.push({ event, data });
+  }
+  return frames;
+}
+
+test("P1-5 approvals SSE sends event: resync snapshot on first connect and reconnect, eliminating remote-decided zombie cards", async () => {
+  const { rt } = createRuntime();
+  try {
+    const mk = (taskId) =>
+      rt.approvals.createApproval({
+        kind: "task.unfreeze",
+        botKey: "bot:alpha",
+        sourceSessionKey: "sess:resync",
+        taskId,
+        actionPayload: { taskId },
+        presentation: { title: `approve ${taskId}` },
+        ttlMs: 600_000,
+      });
+    const a1 = mk("t-sse-1");
+    const a2 = mk("t-sse-2");
+    rt.approvals.createApproval({
+      kind: "task.unfreeze",
+      botKey: "bot:alpha",
+      sourceSessionKey: "sess:other",
+      taskId: "t-other-session",
+      actionPayload: { taskId: "t-other-session" },
+      presentation: { title: "approve other" },
+      ttlMs: 600_000,
+    });
+
+    const r1 = mockSseRes();
+    const url1 = "/api/v3/approvals/stream?sessionKey=sess%3Aresync";
+    await rt.handleRequest(mockReq({ method: "GET", url: url1 }), r1, new URL(url1, "http://w9.local"));
+    assert.equal(r1.state.status, 200);
+    const frames1 = parseSseFrames(r1.state.body);
+    const resync1 = frames1.find((f) => f.event === "resync");
+    assert.ok(resync1, "first connect must emit event: resync");
+    assert.equal(resync1.data.sessionKey, "sess:resync");
+    assert.deepEqual(resync1.data.approvals.map((a) => a.approvalId).sort(), [a1.approvalId, a2.approvalId].sort());
+    assert.equal(resync1.data.count, 2);
+    assert.equal(frames1.filter((f) => f.event === "session.approval").length, 0, "snapshot replaces legacy replay duplicates");
+
+    // Another client resolves a1 while r1 is connected: live increment arrives.
+    rt.approvals.decideApproval({
+      approvalId: a1.approvalId,
+      decision: "allow-once",
+      resolvedBy: "operator-other",
+      resolvedRole: "operator-ui",
+    });
+    const liveFrames = parseSseFrames(r1.state.body).filter((f) => f.event === "session.approval");
+    assert.equal(liveFrames.length, 1);
+    assert.equal(liveFrames[0].data.action, "resolved");
+    assert.equal(liveFrames[0].data.approvalId, a1.approvalId);
+
+    // Reconnect: resync snapshot must contain only a2 (no zombie a1 card).
+    const r2 = mockSseRes();
+    await rt.handleRequest(mockReq({ method: "GET", url: url1 }), r2, new URL(url1, "http://w9.local"));
+    const frames2 = parseSseFrames(r2.state.body);
+    const resync2 = frames2.find((f) => f.event === "resync");
+    assert.ok(resync2, "reconnect must emit event: resync again");
+    assert.deepEqual(resync2.data.approvals.map((a) => a.approvalId), [a2.approvalId]);
+    assert.equal(resync2.data.count, 1);
+
+    r1.destroy();
+    r2.destroy();
+  } finally {
+    rt.close();
+  }
+});
+
+test("P1-5 handleListApprovals caps results at LIMIT 200 and db carries the status/expires/created index", async () => {
+  const { rt } = createRuntime();
+  try {
+    const index = rt.store.db
+      .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_approvals_status_expires_created'")
+      .get();
+    assert.ok(index);
+    for (let i = 0; i < 205; i++) {
+      const approval = await call(rt, {
+        method: "POST",
+        url: "/api/v3/approvals",
+        body: {
+          kind: "task.unfreeze",
+          botKey: `bot:cap-${i}`,
+          sourceSessionKey: "sess:cap",
+          actionPayload: { i },
+          presentation: { title: `cap ${i}` },
+          ttlMs: 600_000,
+        },
+      });
+      assert.equal(approval.state.status, 201, approval.state.body);
+    }
+    const listed = (await call(rt, { method: "GET", url: "/api/v3/approvals?status=pending" })).json();
+    assert.equal(listed.approvals.length, 200);
+    assert.equal(listed.count, 200);
+    const bySession = (await call(rt, { method: "GET", url: "/api/v3/approvals?sessionKey=sess%3Acap" })).json();
+    assert.equal(bySession.approvals.length, 200);
+    assert.equal(bySession.count, 200);
+  } finally {
+    rt.close();
+  }
+});
+
+test("P0-7 router: /a2a/message:send rejects private/http webhook URLs with 400 WEBHOOK_URL_FORBIDDEN", async () => {
+  const { rt } = createRuntime();
+  try {
+    for (const webhookUrl of [
+      "http://127.0.0.1:9000/hook",
+      "https://127.0.0.1/hook",
+      "https://169.254.169.254/latest/meta-data",
+      "https://10.0.0.2/hook",
+      "https://192.168.1.5/hook",
+      "https://100.64.0.1/hook",
+      "https://localhost/hook",
+    ]) {
+      const res = await call(rt, {
+        method: "POST",
+        url: "/a2a/message:send",
+        body: { targetBotId: "bot:a2a", message: "hi", webhookUrl },
+      });
+      assert.equal(res.state.status, 400, `${webhookUrl}: ${res.state.body}`);
+      assert.equal(res.json().code, "WEBHOOK_URL_FORBIDDEN");
+    }
+  } finally {
+    rt.close();
+  }
+});
+
+test("P1 router: auth runs before body reading, oversized bodies destroy the request and return 413", async () => {
+  const { rt } = createRuntime();
+  try {
+    // Explicit invalid Authorization must reject before consuming the body.
+    let consumed = false;
+    const unauthReq = mockReq({
+      method: "POST",
+      url: "/api/v3/tasks",
+      headers: { authorization: "Bearer invalid-token" },
+      body: { taskId: "never-created", title: "never" },
+    });
+    unauthReq[Symbol.asyncIterator] = async function* () {
+      consumed = true;
+      yield Buffer.from("{}");
+    };
+    const unauthRes = mockRes();
+    await rt.handleRequest(unauthReq, unauthRes, new URL("/api/v3/tasks", "http://w9.local"));
+    assert.equal(unauthRes.state.status, 401);
+    assert.equal(unauthRes.json().code, "AUTH_INVALID");
+    assert.equal(consumed, false, "body must not be read after auth failure");
+
+    // Oversized payload: destroyed immediately and answered 413 PAYLOAD_TOO_LARGE.
+    const bigReq = mockReq({
+      method: "POST",
+      url: "/api/v3/tasks",
+      headers: { "content-type": "application/json" },
+      body: "x".repeat(4 * 1024 * 1024 + 64),
+    });
+    let destroyCount = 0;
+    bigReq.destroy = () => {
+      destroyCount += 1;
+      bigReq.destroyed = true;
+    };
+    const bigRes = mockRes();
+    await rt.handleRequest(bigReq, bigRes, new URL("/api/v3/tasks", "http://w9.local"));
+    assert.equal(bigRes.state.status, 413, bigRes.state.body);
+    assert.equal(bigRes.json().code, "PAYLOAD_TOO_LARGE");
+    assert.equal(bigReq.destroyed, true);
+    assert.ok(destroyCount >= 1);
   } finally {
     rt.close();
   }

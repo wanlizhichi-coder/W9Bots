@@ -1144,3 +1144,50 @@ test("shared data lock: concurrent stores over a stale lock stay mutually exclus
   assert.equal((await reopened.queryTable({ table: "events", limit: 100 })).total, 16);
   await assert.rejects(readFile(lockPath, "utf8"), (error) => error.code === "ENOENT");
 });
+
+// ---------------------------------------------------------------------------
+// Wave 2 / Slice W2 — read-only listTables/queryTable (mtimeMs, size) cache
+// ---------------------------------------------------------------------------
+
+test("W2 read-only listTables/queryTable reuse the (mtimeMs, size) snapshot without locking while file is unchanged", async (t) => {
+  const { store, dir } = await makeStore(t);
+  await seedItems(store, [
+    { sku: "A1", category: "tools", qty: 3, note: "first" },
+    { sku: "B2", category: "parts", qty: 7, note: "second" },
+  ]);
+
+  // Prime the snapshot.
+  const firstList = await store.listTables();
+  assert.equal(firstList.tables.length, 1);
+  const firstQuery = await store.queryTable({ table: "items", where: { category: "tools" }, limit: 10 });
+  assert.equal(firstQuery.rows.length, 1);
+
+  // Make the directory read-only: acquiring a new file lock would now fail,
+  // so a successful read proves the unchanged snapshot is served lock-free.
+  const { chmod, readFile } = await import("node:fs/promises");
+  await chmod(dir, 0o555);
+  try {
+    const cachedList = await store.listTables();
+    assert.equal(cachedList.tables[0].rowCount, 2);
+    const cachedQuery = await store.queryTable({ table: "items", orderBy: "sku", orderDir: "asc", limit: 10 });
+    assert.deepEqual(cachedQuery.rows.map((r) => r.sku), ["A1", "B2"]);
+  } finally {
+    await chmod(dir, 0o755);
+  }
+
+  // An external writer changes the file: the next read detects the new
+  // (mtimeMs, size) signature under lock and reloads the fresh snapshot.
+  const other = createSharedDataStore({ dataDir: dir });
+  await other.createTable({ botKey: "Tibo", table: "extra", columns: ["k"], description: "external" });
+  await other.upsertRow({ botKey: "Tibo", table: "extra", row: { k: "v1" }, keyColumn: "k" });
+
+  const refreshed = await store.listTables();
+  assert.deepEqual(refreshed.tables.map((x) => x.name), ["extra", "items"]);
+  const refreshedQuery = await store.queryTable({ table: "extra", limit: 10 });
+  assert.equal(refreshedQuery.rows.length, 1);
+  assert.equal(refreshedQuery.rows[0].k, "v1");
+
+  // Verify the file on disk matches the reloaded snapshot.
+  const parsed = JSON.parse(await readFile(path.join(dir, "shared-data.json"), "utf8"));
+  assert.ok(parsed.tables.extra);
+});

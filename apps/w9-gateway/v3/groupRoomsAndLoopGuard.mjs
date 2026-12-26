@@ -16,6 +16,24 @@ function invalidInput(message) {
   return new W9Error("INVALID_INPUT", message, 400);
 }
 
+// Standalone `[[NO_REPLY]]`, optionally wrapped in backticks, markdown or
+// sentence punctuation/whitespace (e.g. "`[[NO_REPLY]]`。"). Anything with
+// actual prose around the marker is NOT treated as a silent reply.
+const NO_REPLY_ONLY_RE =
+  /^[\s`*_~'"“”‘’()\[\]{}<>《》【】「」『』.,，。!！?？:：;；、\-—–|/\\]*\[\[\s*NO_REPLY\s*\]\][\s`*_~'"“”‘’()\[\]{}<>《》【】「」『』.,，。!！?？:：;；、\-—–|/\\]*$/iu;
+
+export function isNoReplyOnly(text) {
+  return NO_REPLY_ONLY_RE.test(String(text ?? ""));
+}
+
+function isHandleUniqueError(err) {
+  const message = String(err?.message ?? "");
+  return (
+    err?.code === "SQLITE_CONSTRAINT_UNIQUE" ||
+    /UNIQUE constraint failed:\s*group_room_members\.room_id,\s*group_room_members\.handle/i.test(message)
+  );
+}
+
 function isPlainRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -292,7 +310,13 @@ export function createBotLoopGuard({
     const {
       scopeKey = "default", chainId = "default", senderId = "", isHuman = false,
       recipientId = "", body = "", hops = 0, isReplyToBot = false, expectReply = false,
+      maxHops: callMaxHops,
     } = input;
+    const requestedMaxHops = Number(callMaxHops);
+    const effectiveMaxHops =
+      callMaxHops !== undefined && callMaxHops !== null && Number.isFinite(requestedMaxHops) && requestedMaxHops >= 0
+        ? requestedMaxHops
+        : maxHops;
     const timestamp = now();
     return writeTx(store, () => {
       const state = read(scopeKey);
@@ -312,7 +336,7 @@ export function createBotLoopGuard({
         save(scopeKey, events, until, chains);
         return { allowed: false, reason: "window_tripped", cooldownUntilMs: until };
       }
-      if (Number(hops) >= maxHops) return { allowed: false, reason: "max_hops" };
+      if (Number(hops) >= effectiveMaxHops) return { allowed: false, reason: "max_hops" };
       const bodyHash = sha256Hex(normalizedBody(body));
       const duplicate = events.some((event) => event.senderId === senderId && event.recipientId === recipientId && event.bodyHash === bodyHash);
       if (duplicate) return { allowed: false, reason: "duplicate" };
@@ -416,20 +440,43 @@ export function createGroupRoomManager({
     const effectiveDisplayName = displayName ?? memberId;
     const effectiveHandle = (handle ?? memberId).replace(/^@/, "");
     const timestamp = now();
+    const handleOwner = db.prepare(
+      "SELECT member_id FROM group_room_members WHERE room_id = ? AND handle = ? AND status = 'active' AND member_id <> ?",
+    ).get(roomId, effectiveHandle, memberId);
+    if (handleOwner) {
+      throw new W9Error(
+        "HANDLE_CONFLICT",
+        `handle @${effectiveHandle} is already used by active member ${handleOwner.member_id}`,
+        409,
+        { roomId, handle: effectiveHandle, memberId: handleOwner.member_id },
+      );
+    }
     const existing = getRawMember(roomId, memberId);
-    if (existing) {
-      db.prepare(`UPDATE group_room_members SET host_id=?, thread_id=?, bot_id=?, display_name=?, handle=?, role_snapshot=?,
-        power_level=?, status='active', updated_at_ms=? WHERE room_id=? AND member_id=?`).run(
-        hostId ?? "local", threadId, botId, effectiveDisplayName, effectiveHandle,
-        roleSnapshot ?? "", Number(input.powerLevel ?? 0), timestamp, roomId, memberId,
-      );
-    } else {
-      db.prepare(`INSERT INTO group_room_members(room_id, member_id, host_id, thread_id, bot_id, display_name, handle,
-        role_snapshot, power_level, joined_at_seq, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-        roomId, memberId, hostId ?? "local", threadId, botId, effectiveDisplayName, effectiveHandle,
-        roleSnapshot ?? "", Number(input.powerLevel ?? 0),
-        Number(getRawRoom(roomId).last_seq) + 1, timestamp, timestamp,
-      );
+    try {
+      if (existing) {
+        db.prepare(`UPDATE group_room_members SET host_id=?, thread_id=?, bot_id=?, display_name=?, handle=?, role_snapshot=?,
+          power_level=?, status='active', updated_at_ms=? WHERE room_id=? AND member_id=?`).run(
+          hostId ?? "local", threadId, botId, effectiveDisplayName, effectiveHandle,
+          roleSnapshot ?? "", Number(input.powerLevel ?? 0), timestamp, roomId, memberId,
+        );
+      } else {
+        db.prepare(`INSERT INTO group_room_members(room_id, member_id, host_id, thread_id, bot_id, display_name, handle,
+          role_snapshot, power_level, joined_at_seq, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+          roomId, memberId, hostId ?? "local", threadId, botId, effectiveDisplayName, effectiveHandle,
+          roleSnapshot ?? "", Number(input.powerLevel ?? 0),
+          Number(getRawRoom(roomId).last_seq) + 1, timestamp, timestamp,
+        );
+      }
+    } catch (err) {
+      if (isHandleUniqueError(err)) {
+        throw new W9Error(
+          "HANDLE_CONFLICT",
+          `handle @${effectiveHandle} is already used by another active member in room ${roomId}`,
+          409,
+          { roomId, handle: effectiveHandle },
+        );
+      }
+      throw err;
     }
     db.prepare("UPDATE group_rooms SET roster_version = roster_version + 1, updated_at_ms = ? WHERE room_id = ?").run(timestamp, roomId);
     return memberView(getRawMember(roomId, memberId));
@@ -458,6 +505,9 @@ export function createGroupRoomManager({
   const postMessage = (roomId, input = {}) => writeTx(store, () => {
     let room = getRawRoom(roomId);
     if (!room) throw roomNotFound(roomId);
+    if (String(room.relay_pause_reason ?? "") === "archived") {
+      throw new W9Error("ROOM_ARCHIVED", `room ${roomId} is archived and cannot accept new messages`, 409, { roomId });
+    }
     if (!isPlainRecord(input)) throw invalidInput("message payload must be an object");
     const senderType = input.senderType;
     if (!["human", "agent", "system"].includes(senderType)) throw invalidInput("invalid senderType");
@@ -495,7 +545,7 @@ export function createGroupRoomManager({
     if (senderType === "agent" && input.humanEpoch != null && Number(input.humanEpoch) < Number(room.human_epoch)) {
       return { rejected: true, reason: "stale_human_epoch", wakeTargets: [] };
     }
-    if (senderType === "agent" && input.content === GROUP_NO_REPLY_MARKER) {
+    if (senderType === "agent" && isNoReplyOnly(input.content)) {
       if (input.senderMemberId) db.prepare("UPDATE group_room_members SET last_delivered_seq=?, updated_at_ms=? WHERE room_id=? AND member_id=?").run(room.last_seq, now(), roomId, input.senderMemberId);
       return { suppressed: true, noReply: true, wakeTargets: [] };
     }
@@ -530,6 +580,7 @@ export function createGroupRoomManager({
       guardResult = loopGuard.admitMessage({
         scopeKey: String(input.scopeKey ?? roomId), chainId: String(input.chainId ?? roomId), senderId: input.senderMemberId ?? input.senderName,
         isHuman: false, recipientId: firstTarget, body: input.content, hops: hopCountInput,
+        maxHops: Number(room.max_agent_hops),
         isReplyToBot: Boolean(input.isReplyToBot ?? input.metadata?.isReplyToBot),
         expectReply: Boolean(input.expectReply ?? input.metadata?.expectReply),
       });
@@ -724,10 +775,12 @@ export function createGroupRoomManager({
   });
   const archiveRoom = (roomId, input = {}) => writeTx(store, () => {
     if (!getRawRoom(roomId)) throw roomNotFound(roomId);
-    const reason = typeof input.reason === "string" && input.reason.trim() ? input.reason.trim().slice(0, 200) : "archived";
+    // Archive state is stored in `relay_pause_reason = 'archived'` so soft-archive
+    // filtering and the ROOM_ARCHIVED post guard share one canonical marker.
+    void input;
     db.prepare(
       "UPDATE group_rooms SET relay_paused=1, relay_pause_reason=?, relay_generation=relay_generation+1, updated_at_ms=? WHERE room_id=?",
-    ).run(reason, now(), roomId);
+    ).run("archived", now(), roomId);
     return roomView(getRawRoom(roomId));
   });
   const deleteRoom = (roomId) => writeTx(store, () => {
@@ -743,7 +796,13 @@ export function createGroupRoomManager({
     return roomView(getRawRoom(roomId));
   });
   return {
-    createRoom, getRoom: (roomId) => roomView(getRawRoom(roomId)), listRooms: () => db.prepare("SELECT * FROM group_rooms ORDER BY created_at_ms, room_id").all().map(roomView),
+    createRoom, getRoom: (roomId) => roomView(getRawRoom(roomId)),
+    listRooms: ({ includeArchived = false } = {}) => {
+      const rows = includeArchived
+        ? db.prepare("SELECT * FROM group_rooms ORDER BY created_at_ms, room_id").all()
+        : db.prepare("SELECT * FROM group_rooms WHERE COALESCE(relay_pause_reason, '') <> 'archived' ORDER BY created_at_ms, room_id").all();
+      return rows.map(roomView);
+    },
     addMember, removeMember, updateRoomMemory, postMessage, packIncrementalContext, commitMemberCursor, stopRoomRelay,
     updateRoom, archiveRoom, deleteRoom, getRoster: (roomId) => buildRoster(roomId), formatRoster,
   };

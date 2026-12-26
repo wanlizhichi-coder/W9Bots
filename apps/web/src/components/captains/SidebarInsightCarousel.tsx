@@ -363,7 +363,7 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
       data-active-slide={activeSlide.id}
       data-collapsed={collapsed ? "true" : "false"}
       data-loading={syncing ? "true" : undefined}
-      aria-label="Sidebar insights"
+      aria-label="侧边栏统计"
       aria-busy={syncing || undefined}
     >
       <div
@@ -378,7 +378,7 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
             onClick={toggleCollapsed}
             aria-expanded={!collapsed}
             aria-controls={bodyId}
-            title={collapsed ? `Expand ${activeSlide.label}` : `Collapse ${activeSlide.label}`}
+            title={collapsed ? `展开 ${activeSlide.label}` : `收起 ${activeSlide.label}`}
           >
             <span className="ah-title">{activeSlide.label}</span>
             <span className="ah-header-meta">
@@ -400,7 +400,7 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
               className="ah-dots"
               role="tablist"
               aria-orientation="horizontal"
-              aria-label="Switch insight view"
+              aria-label="切换统计视图"
             >
               {slides.map((slide, index) => {
                 const isSelected = index === activeIndex;
@@ -442,7 +442,7 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
               className="ah-carousel-viewport"
               role="region"
               aria-roledescription="carousel"
-              aria-label={`${activeSlide.label} (${activeIndex + 1} of ${slideCount})`}
+              aria-label={`${activeSlide.label}（第 ${activeIndex + 1} / ${slideCount} 项）`}
               tabIndex={0}
               data-carousel-viewport="true"
               onPointerDown={handlePointerDown}

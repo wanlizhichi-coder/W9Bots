@@ -98,7 +98,7 @@ test("enqueue persists atomically to disk, survives crash/restart restore(), del
   assert.deepEqual(persistedAfter.entries, []);
 });
 
-test("restore({ autoProcess: true }) immediately delivers due persisted items", async (t) => {
+test("restore({ autoProcess: true }) preserves future backoff and delivers once due", async (t) => {
   const dataDir = await makeTempDir();
   t.after(() => cleanupTempDir(dataDir));
 
@@ -110,8 +110,8 @@ test("restore({ autoProcess: true }) immediately delivers due persisted items", 
     nowFn: () => now,
   });
   await outbox1.enqueue(makeSampleEntry({ reportId: "rep-auto-1" }));
-  // Push nextAttemptAt into the future via a failure, then verify restore resets it for prompt catch-up
   await outbox1.markFailed("rep-auto-1", "temporary network outage");
+  const expectedNext = now + 2000;
   outbox1.dispose();
 
   const deliveredIds = [];
@@ -127,6 +127,13 @@ test("restore({ autoProcess: true }) immediately delivers due persisted items", 
 
   const restored = await outbox2.restore({ autoProcess: true });
   assert.deepEqual(restored, { restoredCount: 1, droppedCount: 0 });
+  assert.deepEqual(deliveredIds, [], "future nextAttemptAt must survive restore without a retry storm");
+  assert.equal(outbox2.status().pendingCount, 1);
+  assert.equal(outbox2.status().entries[0].nextAttemptAt, expectedNext);
+
+  now = expectedNext;
+  const due = await outbox2.processDue();
+  assert.equal(due.delivered, 1);
   assert.deepEqual(deliveredIds, ["rep-auto-1"]);
   assert.equal(outbox2.status().pendingCount, 0);
 });
@@ -484,9 +491,11 @@ test("summarizeOpenWorkerWaits covers running, attention, recentFailed, stale fi
     runningCount: 0,
     attentionCount: 0,
     recentFailedCount: 0,
+    recentInterruptedCount: 0,
     running: [],
     attention: [],
     recentFailed: [],
+    recentInterrupted: [],
     promptBlock: "",
   });
   assert.equal(summarizeOpenWorkerWaits(null, now).promptBlock, "");
@@ -559,6 +568,22 @@ test("summarizeOpenWorkerWaits covers running, attention, recentFailed, stale fi
       status: "failed",
       updatedAt: hoursAgo(3),
     },
+    // Recent interrupted (<= 2h) -> included in prompt report
+    {
+      threadId: "t-int-recent",
+      environmentId: "env-mac",
+      title: "被中断的发布任务",
+      status: "interrupted",
+      updatedAt: hoursAgo(0.5),
+    },
+    // Stale interrupted (> 2h) -> filtered out
+    {
+      threadId: "t-int-stale",
+      environmentId: "env-mac",
+      title: "旧中断任务",
+      status: "interrupted",
+      updatedAt: hoursAgo(2.5),
+    },
     // Completed / settled -> ignored
     {
       threadId: "t-done",
@@ -573,6 +598,7 @@ test("summarizeOpenWorkerWaits covers running, attention, recentFailed, stale fi
   assert.equal(summary.runningCount, 2);
   assert.equal(summary.attentionCount, 2);
   assert.equal(summary.recentFailedCount, 1);
+  assert.equal(summary.recentInterruptedCount, 1);
 
   assert.deepEqual(
     summary.running.map((w) => w.threadId),
@@ -586,6 +612,10 @@ test("summarizeOpenWorkerWaits covers running, attention, recentFailed, stale fi
     summary.recentFailed.map((w) => w.threadId),
     ["t-fail-recent"],
   );
+  assert.deepEqual(
+    summary.recentInterrupted.map((w) => w.threadId),
+    ["t-int-recent"],
+  );
 
   // Verify Chinese promptBlock contents
   assert.ok(summary.promptBlock.includes("reply_to_worker"));
@@ -594,9 +624,13 @@ test("summarizeOpenWorkerWaits covers running, attention, recentFailed, stale fi
   assert.ok(summary.promptBlock.includes("t-run-1"));
   assert.ok(summary.promptBlock.includes("编译 iOS 测试包"));
   assert.ok(summary.promptBlock.includes("t-fail-recent"));
+  assert.ok(summary.promptBlock.includes("t-int-recent"));
+  assert.ok(summary.promptBlock.includes("被中断的发布任务"));
+  assert.ok(summary.promptBlock.includes("近期中断"));
   assert.ok(!summary.promptBlock.includes("t-run-stale"));
   assert.ok(!summary.promptBlock.includes("t-attn-stale"));
   assert.ok(!summary.promptBlock.includes("t-fail-stale"));
+  assert.ok(!summary.promptBlock.includes("t-int-stale"));
   assert.ok(!summary.promptBlock.includes("t-done"));
 });
 
@@ -668,7 +702,7 @@ test("outbox respects { skipped: true } sentinel, rewrites legacy unredacted fil
           botContext: {},
           createdAt: new Date(fakeNow).toISOString(),
           attempts: 0,
-          nextAttemptAt: fakeNow + 60_000,
+          nextAttemptAt: fakeNow - 1_000,
           lastError: "err sk-legacy-999999",
         },
       ],

@@ -261,6 +261,7 @@ CREATE TABLE IF NOT EXISTS approvals (
   updated_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, expires_at_ms);
+CREATE INDEX IF NOT EXISTS idx_approvals_status_expires_created ON approvals(status, expires_at_ms, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_approvals_bot ON approvals(bot_key, status);
 
 CREATE TABLE IF NOT EXISTS run_checkpoints (
@@ -325,9 +326,13 @@ CREATE TABLE IF NOT EXISTS group_room_members (
   last_memory_version INTEGER NOT NULL DEFAULT 0,
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL,
-  PRIMARY KEY (room_id, member_id),
-  UNIQUE (room_id, handle)
+  PRIMARY KEY (room_id, member_id)
 );
+
+-- Handles are only unique among active members, so a removed/muted member's
+-- handle can be reused without blocking a fresh invite.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_room_active_handle
+  ON group_room_members(room_id, handle) WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS group_room_messages (
   room_id TEXT NOT NULL,
@@ -586,6 +591,74 @@ CREATE TABLE IF NOT EXISTS channel_inbound_dedup (
 ) WITHOUT ROWID;
 `;
 
+const GROUP_ROOM_MEMBERS_TABLE_SQL = `
+CREATE TABLE group_room_members__migrated (
+  room_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  host_id TEXT NOT NULL DEFAULT 'local',
+  thread_id TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  handle TEXT NOT NULL,
+  role_snapshot TEXT NOT NULL DEFAULT '',
+  power_level INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'muted', 'removed')),
+  joined_at_seq INTEGER NOT NULL DEFAULT 0,
+  last_delivered_seq INTEGER NOT NULL DEFAULT 0,
+  last_roster_version INTEGER NOT NULL DEFAULT 0,
+  last_memory_version INTEGER NOT NULL DEFAULT 0,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (room_id, member_id)
+)`;
+
+/**
+ * Migrate legacy SQLite databases where `group_room_members` carried a
+ * whole-table `UNIQUE(room_id, handle)` constraint. SQLite cannot drop table
+ * constraints in place, so rebuild the table and re-create the partial unique
+ * index that only enforces uniqueness among `status = 'active'` members.
+ */
+function migrateGroupRoomMemberHandleIndex(db) {
+  const tableSql = String(
+    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'group_room_members'").get()?.sql ?? "",
+  );
+  if (!tableSql) return;
+  const hasLegacyUnique = /UNIQUE\s*\(\s*room_id\s*,\s*handle\s*\)/i.test(tableSql);
+  if (!hasLegacyUnique) {
+    db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS uq_room_active_handle ON group_room_members(room_id, handle) WHERE status = 'active'",
+    );
+    return;
+  }
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec("DROP TABLE IF EXISTS group_room_members__migrated");
+    db.exec(GROUP_ROOM_MEMBERS_TABLE_SQL);
+    db.exec(
+      `INSERT INTO group_room_members__migrated (
+         room_id, member_id, host_id, thread_id, bot_id, display_name, handle,
+         role_snapshot, power_level, status, joined_at_seq, last_delivered_seq,
+         last_roster_version, last_memory_version, created_at_ms, updated_at_ms
+       )
+       SELECT room_id, member_id, host_id, thread_id, bot_id, display_name, handle,
+              role_snapshot, power_level, status, joined_at_seq, last_delivered_seq,
+              last_roster_version, last_memory_version, created_at_ms, updated_at_ms
+       FROM group_room_members`,
+    );
+    db.exec("DROP TABLE group_room_members");
+    db.exec("ALTER TABLE group_room_members__migrated RENAME TO group_room_members");
+    db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS uq_room_active_handle ON group_room_members(room_id, handle) WHERE status = 'active'",
+    );
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {}
+    throw err;
+  }
+}
+
 /**
  * Open or create the W9Bots v3 SQLite authority database.
  * Supports `:memory:` for unit tests or a filesystem path for production.
@@ -602,6 +675,7 @@ export function openV3Database(dbPath = ":memory:") {
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA_SQL);
+  migrateGroupRoomMemberHandleIndex(db);
 
   // Seed singleton auth_meta row if absent
   db.prepare(
@@ -654,6 +728,9 @@ export function openV3Database(dbPath = ":memory:") {
     dbPath,
     withWriteTx,
     close() {
+      try {
+        if (txDepth === 0) db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      } catch {}
       try {
         db.close();
       } catch {}

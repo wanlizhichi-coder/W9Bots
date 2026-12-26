@@ -20,8 +20,11 @@ const DEFAULT_ALLOWED_ORIGINS = Object.freeze([
 ]);
 const CGNAT_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
 const TAILSCALE_ORIGIN_RE = new RegExp(
-  `^http:\\/\\/100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${CGNAT_OCTET}\\.${CGNAT_OCTET}(?::\\d+)?$`,
+  `^http:\\/\\/100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${CGNAT_OCTET}\\.${CGNAT_OCTET}(?::\\d{1,5})?$`,
 );
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 const ALNUM = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 const HEALTH_PATHS = new Set(["/health", "/healthz", "/ready", "/readyz", "/live", "/livez", "/api/health"]);
 
@@ -66,14 +69,26 @@ function matchesOrigin(origin, allowed) {
   // requires a real, non-empty Origin value.
   if (a === "*") return isLegalOriginValue(o);
   if (a.endsWith(":*")) {
+    const hasValidPortSuffix = (value) => {
+      const m = /:(\d{1,5})$/.exec(value);
+      if (!m) return false;
+      const port = Number(m[1]);
+      return Number.isInteger(port) && port >= 1 && port <= 65535;
+    };
     if (a === "http://100.*:*") {
-      return TAILSCALE_ORIGIN_RE.test(o);
+      return TAILSCALE_ORIGIN_RE.test(o) && (o === o.replace(/:\d+$/, "") || hasValidPortSuffix(o));
     }
     const prefix = a.slice(0, -2);
-    // Accept both `http://localhost:5173` and the port-less spelling
-    // `http://localhost` (port 80 / reverse proxy / Tailscale Serve).
-    if (o === prefix) return true;
-    return o.startsWith(`${prefix}:`) && o.length > prefix.length + 1;
+    // Strict numeric port only: `http://localhost:abc`, `:5173x` or out-of-range
+    // ports must never pass as a wildcard match.
+    const portRe = new RegExp(`^${escapeRegExp(prefix)}:(\\d{1,5})$`);
+    const match = portRe.exec(o);
+    if (match) {
+      const port = Number(match[1]);
+      return port >= 1 && port <= 65535;
+    }
+    // Accept the port-less spelling (port 80 / reverse proxy / Tailscale Serve).
+    return o === prefix;
   }
   if (a === "app://.") return o === "app://." || o.startsWith("app://");
   if (a.endsWith("*")) return o.startsWith(a.slice(0, -1));
@@ -130,6 +145,16 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
   const secret = signingSecret ?? crypto.randomBytes(32);
   const failureWindows = new Map();
   const sseTickets = new Map();
+  const lastSeenWrittenAt = new Map();
+  let lastSseTicketSweepAt = 0;
+
+  function sweepExpiredSseTickets(at) {
+    if (at - lastSseTicketSweepAt < 60_000) return;
+    lastSseTicketSweepAt = at;
+    for (const [key, entry] of sseTickets) {
+      if (!entry || entry.expiresAtMs <= at) sseTickets.delete(key);
+    }
+  }
 
   function checkOrigin(req = {}) {
     const origin = header(req, "origin");
@@ -260,41 +285,80 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
 
   function issueSseTicket(principal, { clientIp = "", ttlMs = 60_000 } = {}) {
     const ticket = `sse_${crypto.randomBytes(32).toString("base64url")}`;
-    const expiresAtMs = Number(now()) + Math.max(1, Number(ttlMs) || 60_000);
+    const at = Number(now());
+    sweepExpiredSseTickets(at);
+    const expiresAtMs = at + Math.max(1, Number(ttlMs) || 60_000);
     sseTickets.set(sha256Hex(ticket), { principal: { ...principal }, clientIp: String(clientIp || ""), expiresAtMs });
     return { ticket, expiresAtMs };
   }
 
-  function authenticateRequest(req = {}, { clientIp = "", pathname = requestPath(req), method = requestMethod(req), botKey } = {}) {
-    const auth = String(header(req, "authorization") || "");
+  function authenticateRequest(
+    req = {},
+    { clientIp = "", pathname = requestPath(req), method = requestMethod(req), botKey, deferOperatorBotScope = false } = {},
+  ) {
+    const authHeader = header(req, "authorization");
+    const hasAuthHeader = authHeader !== undefined;
+    const auth = String(authHeader || "");
     let raw = auth.match(/^Bearer\s+(.+)$/i)?.[1];
     let ticketMode = false;
     let ticketKey;
+    let hasTicketParam = false;
     if (!raw) {
       let query;
       try { query = new URL(req.url || pathname, "http://w9.local").searchParams; } catch { query = new URLSearchParams(String(req.url || "").split("?", 2)[1] || ""); }
-      raw = query.get("sse_ticket") || undefined;
-      if (raw) { ticketMode = true; ticketKey = sha256Hex(raw); }
+      hasTicketParam = typeof query.has === "function" ? query.has("sse_ticket") : Boolean(query.get("sse_ticket"));
+      const ticketRaw = query.get("sse_ticket") || undefined;
+      const at0 = Number(now());
+      sweepExpiredSseTickets(at0);
+      // Explicit but malformed credentials are never silently downgraded to
+      // anonymous in permissive mode.
+      if (hasAuthHeader) return result(false, { status: 401, code: "AUTH_INVALID" });
+      if (ticketRaw) {
+        raw = ticketRaw;
+        ticketMode = true;
+        ticketKey = sha256Hex(raw);
+      } else if (hasTicketParam) {
+        return result(false, { status: 401, code: "AUTH_INVALID" });
+      }
     }
-    const at = Number(now());
-    if (ticketMode) {
-      const ticket = sseTickets.get(ticketKey);
-      if (!ticket || ticket.expiresAtMs <= at || (ticket.clientIp && String(clientIp) !== ticket.clientIp)) return authMode === "permissive" ? result(true, { authenticated: false, principal: { role: "anonymous", allowedBots: [] } }) : result(false, { status: 401, code: "AUTH_REQUIRED" });
-      sseTickets.delete(ticketKey);
-      const principal = { ...ticket.principal, authenticated: true, via: "sse_ticket" };
+    const authorizeFor = (principal) => {
+      if (deferOperatorBotScope && principal?.role === "operator-ui") {
+        return result(true, { principal, authorized: false, deferred: true });
+      }
       const access = authorizeAction(principal, { method, pathname, botKey });
       return access.ok ? result(true, { principal, ...access }) : access;
+    };
+    const at = Number(now());
+    sweepExpiredSseTickets(at);
+    if (ticketMode) {
+      const ticket = sseTickets.get(ticketKey);
+      if (!ticket || ticket.expiresAtMs <= at || (ticket.clientIp && String(clientIp) !== ticket.clientIp)) {
+        if (ticket && ticket.expiresAtMs <= at) sseTickets.delete(ticketKey);
+        return result(false, { status: 401, code: "AUTH_INVALID" });
+      }
+      sseTickets.delete(ticketKey);
+      const principal = { ...ticket.principal, authenticated: true, via: "sse_ticket" };
+      return authorizeFor(principal);
     }
     if (!raw) return authMode === "permissive" ? result(true, { authenticated: false, principal: { role: "anonymous", allowedBots: [] } }) : result(false, { status: 401, code: "AUTH_REQUIRED" });
     const hash = sha256Hex(raw);
     const row = db.prepare("SELECT * FROM auth_devices WHERE token_hash = ?").get(hash);
     const valid = safeEqual(hash, row?.token_hash || sha256Hex(crypto.randomBytes(24).toString("hex")));
     const generation = Number(db.prepare("SELECT policy_generation FROM auth_meta WHERE id = 1").get()?.policy_generation || 1);
-    if (!row || !valid || row.revoked_at_ms != null || Number(row.policy_generation) !== generation) return authMode === "permissive" ? result(true, { authenticated: false, principal: { role: "anonymous", allowedBots: [] } }) : result(false, { status: 401, code: "AUTH_INVALID" });
-    db.prepare("UPDATE auth_devices SET last_seen_at_ms = ? WHERE device_id = ?").run(at, row.device_id);
+    if (!row || !valid || row.revoked_at_ms != null || Number(row.policy_generation) !== generation) {
+      // Bearer credential was explicitly supplied and is invalid/expired/revoked:
+      // reject even in permissive mode instead of silently acting anonymously.
+      return result(false, { status: 401, code: "AUTH_INVALID" });
+    }
+    // Throttle WAL writes: GET polling should not touch `last_seen_at_ms` more
+    // than once per device per minute.
+    const lastWrite = lastSeenWrittenAt.get(row.device_id) ?? 0;
+    if (at - lastWrite >= 60_000) {
+      db.prepare("UPDATE auth_devices SET last_seen_at_ms = ? WHERE device_id = ?").run(at, row.device_id);
+      lastSeenWrittenAt.set(row.device_id, at);
+    }
     const principal = { deviceId: row.device_id, role: row.role, label: row.label, allowedBots: JSON.parse(row.allowed_bots_json || "[]"), policyGeneration: row.policy_generation, authenticated: true, via: "bearer" };
-    const access = authorizeAction(principal, { method, pathname, botKey });
-    return access.ok ? result(true, { principal, ...access }) : access;
+    return authorizeFor(principal);
   }
 
   function currentPolicyGeneration() {

@@ -45,6 +45,16 @@ import {
   useBotOrchestratorStore,
   type WorkerDigest,
 } from "./botOrchestrator";
+import {
+  type CachedLiveBrowserEntry,
+  canReuseInFlightBrowserRead,
+  claimNextCacheWriteSeq,
+  isCachedLiveBrowserEntryFresh,
+  LIVE_BROWSER_CONTEXT_TTL_MS,
+  pickReusableCachedImages,
+  resolveLiveScreenshotNeed,
+  shouldCommitCacheWriteSeq,
+} from "./botPreviewContext";
 import { captainGroup, captainGroupId, threadKeyOf } from "./captains.logic";
 import { isDisallowedBotModel } from "./defaultModel";
 
@@ -2178,5 +2188,193 @@ describe("SSE bot_updated kind=stream-status & syncUnreadSummary (cross-Mac sync
     } finally {
       vi.stubGlobal("fetch", originalFetch);
     }
+  });
+});
+
+describe("botPreviewContext cache robustness helpers", () => {
+  const sampleImage = {
+    dataUrl: "data:image/jpeg;base64,AAAA",
+    mimeType: "image/jpeg",
+    name: "live-browser-preview.jpg",
+  } as const;
+
+  const makeCacheEntry = (
+    overrides: Partial<CachedLiveBrowserEntry> = {},
+  ): CachedLiveBrowserEntry => ({
+    openBrowser: {
+      panelSide: "右侧",
+      url: "https://example.com/post/1",
+      title: "示例页面",
+      text: "A".repeat(400),
+    },
+    contextImages: [sampleImage],
+    cachedAtMs: 10_000,
+    imagesCachedAtMs: 10_000,
+    runtimeTabId: "tab-runtime-1",
+    snapshotUrl: "https://example.com/post/1",
+    screenshotAttempted: true,
+    ...overrides,
+  });
+
+  it("resolveLiveScreenshotNeed respects tri-state forceScreenshot=false even when prompt is empty", () => {
+    expect(
+      resolveLiveScreenshotNeed({
+        forceScreenshot: false,
+        runtimeTabId: "tab-runtime-1",
+        textLength: 0,
+        userPromptText: "",
+      }),
+    ).toBe(false);
+    expect(
+      resolveLiveScreenshotNeed({
+        forceScreenshot: true,
+        runtimeTabId: "tab-runtime-1",
+        textLength: 5000,
+        userPromptText: "请帮我总结这段很长的文章内容并且只看文字即可",
+      }),
+    ).toBe(true);
+    expect(
+      resolveLiveScreenshotNeed({
+        forceScreenshot: undefined,
+        runtimeTabId: "tab-runtime-1",
+        textLength: 500,
+        userPromptText: "请帮我总结一下这里的主要观点和核心结论",
+      }),
+    ).toBe(false);
+    expect(
+      resolveLiveScreenshotNeed({
+        forceScreenshot: undefined,
+        runtimeTabId: "tab-runtime-1",
+        textLength: 500,
+        userPromptText: "看看页面右侧截图",
+      }),
+    ).toBe(true);
+  });
+
+  it("pickReusableCachedImages preserves original imagesCachedAtMs and drops expired screenshots", () => {
+    const originalAt = 1_000;
+    const prev = makeCacheEntry({ cachedAtMs: 15_000, imagesCachedAtMs: originalAt });
+
+    // Within TTL (18s elapsed since original screenshot capture): reused with ORIGINAL timestamp.
+    const withinTtl = pickReusableCachedImages(prev, {
+      runtimeTabId: "tab-runtime-1",
+      activeUrl: "https://example.com/post/1",
+      nowMs: originalAt + LIVE_BROWSER_CONTEXT_TTL_MS - 2_000,
+    });
+    expect(withinTtl.contextImages).toEqual([sampleImage]);
+    expect(withinTtl.imagesCachedAtMs).toBe(originalAt);
+    expect(withinTtl.screenshotAttempted).toBe(true);
+
+    // Past TTL (20s+ elapsed since original screenshot capture, even though DOM cachedAtMs is newer):
+    // must NOT reuse stale images.
+    const expired = pickReusableCachedImages(prev, {
+      runtimeTabId: "tab-runtime-1",
+      activeUrl: "https://example.com/post/1",
+      nowMs: originalAt + LIVE_BROWSER_CONTEXT_TTL_MS + 1,
+    });
+    expect(expired.contextImages).toEqual([]);
+    expect(expired.imagesCachedAtMs).toBeNull();
+    expect(expired.screenshotAttempted).toBe(false);
+  });
+
+  it("isCachedLiveBrowserEntryFresh rejects expired reused screenshots and DOM-only warmups for visual prompts", () => {
+    const entryWithOlderImages = makeCacheEntry({
+      cachedAtMs: 18_000,
+      imagesCachedAtMs: 1_000,
+    });
+    // At t=22_000, DOM is only 4s old, but reused images are 21s old (> 20s TTL):
+    // non-visual prompt hits DOM cache, while visual prompt misses so a fresh screenshot is captured.
+    expect(
+      isCachedLiveBrowserEntryFresh(entryWithOlderImages, {
+        runtimeTabId: "tab-runtime-1",
+        activeUrl: "https://example.com/post/1",
+        userPromptText: "请帮我详细总结一下上述说明中的三个核心论点与结论",
+        nowMs: 22_000,
+      }),
+    ).toEqual({ fresh: true, needsVisual: false });
+
+    expect(
+      isCachedLiveBrowserEntryFresh(entryWithOlderImages, {
+        runtimeTabId: "tab-runtime-1",
+        activeUrl: "https://example.com/post/1",
+        userPromptText: "看看页面截图",
+        nowMs: 22_000,
+      }),
+    ).toEqual({ fresh: false, needsVisual: true });
+
+    const domOnlyEntry = makeCacheEntry({
+      contextImages: [],
+      imagesCachedAtMs: null,
+      screenshotAttempted: false,
+    });
+    expect(
+      isCachedLiveBrowserEntryFresh(domOnlyEntry, {
+        runtimeTabId: "tab-runtime-1",
+        activeUrl: "https://example.com/post/1",
+        userPromptText: "看看这个图",
+        nowMs: 11_000,
+      }),
+    ).toEqual({ fresh: false, needsVisual: true });
+  });
+
+  it("enforces per-key single-flight compatibility and monotonic write-back sequence checks", () => {
+    expect(
+      canReuseInFlightBrowserRead(
+        {
+          runtimeTabId: "tab-1",
+          snapshotUrl: "https://example.com/a",
+          promptNeedsVisualHint: false,
+          forceScreenshot: undefined,
+        },
+        {
+          runtimeTabId: "tab-1",
+          snapshotUrl: "https://example.com/a",
+          promptNeedsVisualHint: false,
+        },
+      ),
+    ).toBe(true);
+
+    // A visual-hint read must NOT reuse an earlier non-visual in-flight read.
+    expect(
+      canReuseInFlightBrowserRead(
+        {
+          runtimeTabId: "tab-1",
+          snapshotUrl: "https://example.com/a",
+          promptNeedsVisualHint: false,
+          forceScreenshot: undefined,
+        },
+        {
+          runtimeTabId: "tab-1",
+          snapshotUrl: "https://example.com/a",
+          promptNeedsVisualHint: true,
+        },
+      ),
+    ).toBe(false);
+
+    // Different tab or URL cannot reuse in-flight read.
+    expect(
+      canReuseInFlightBrowserRead(
+        {
+          runtimeTabId: "tab-1",
+          snapshotUrl: "https://example.com/a",
+          promptNeedsVisualHint: true,
+          forceScreenshot: undefined,
+        },
+        {
+          runtimeTabId: "tab-1",
+          snapshotUrl: "https://example.com/b",
+          promptNeedsVisualHint: true,
+        },
+      ),
+    ).toBe(false);
+
+    // Write-back sequence validation blocks an earlier slow request from overwriting newer cache.
+    const seqByKey = new Map<string, number>();
+    const key = "env-client:bot-1";
+    const seq1 = claimNextCacheWriteSeq(seqByKey, key);
+    const seq2 = claimNextCacheWriteSeq(seqByKey, key);
+    expect(seq2).toBeGreaterThan(seq1);
+    expect(shouldCommitCacheWriteSeq(seqByKey, key, seq1)).toBe(false);
+    expect(shouldCommitCacheWriteSeq(seqByKey, key, seq2)).toBe(true);
   });
 });

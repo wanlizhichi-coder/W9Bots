@@ -217,7 +217,7 @@ test("review approval returns newlyUnblockedTaskIds and unblocks getReadyTasks",
   assert.ok(!readyIds.includes("child2"));
 });
 
-test("review rejection moves task to terminal revision", () => {
+test("review rejection moves task to revision and keeps it editable/claimable until re-submitted", () => {
   const { engine } = makeEngine();
   engine.createTask({ taskId: "t1", title: "T" });
   engine.claimTask("t1", { workerId: "w1", leaseMs: 1000 });
@@ -225,7 +225,33 @@ test("review rejection moves task to terminal revision", () => {
   const res = engine.reviewTask("t1", { reviewerId: "r1", reviewerRole: "human", submissionId: "s1", approve: false, reason: "redo" });
   assert.equal(res.task.status, "revision");
   assert.deepEqual(res.newlyUnblockedTaskIds, []);
+  // Revision exited the terminal set: the claim/lease/submission fence is released.
+  assert.equal(res.task.assignee, null);
+  assert.equal(res.task.lease_expires_at_ms, null);
+  assert.equal(res.task.heartbeat_at_ms, null);
+  assert.equal(res.task.submission_id, null);
+  assert.equal(deriveKanbanColumn(res.task), "building");
+  // Still editable, cancellable, and cannot jump straight to completed.
+  const edited = engine.updateTask("t1", { title: "Rework title" });
+  assert.equal(edited.title, "Rework title");
   assert.throws(() => engine.transitionTask("t1", "completed", { actor: "a" }), isError("INVALID_TRANSITION", 409));
+  // A new worker can reclaim the revised task; revision is also listed as ready.
+  assert.ok(engine.getReadyTasks({}).some((t) => t.task_id === "t1"));
+  const reclaimed = engine.claimTask("t1", { workerId: "w2", leaseMs: 1000 });
+  assert.equal(reclaimed.status, "in_progress");
+  assert.equal(reclaimed.assignee, "w2");
+  // Transitioning to submitted after revision mints a fresh submission_id.
+  const resubmitted = engine.transitionTask("t1", "submitted", { actor: "w2" });
+  assert.equal(resubmitted.status, "submitted");
+  assert.match(resubmitted.submission_id, /^sub_[0-9a-f]+$/);
+  assert.notEqual(resubmitted.submission_id, "s1");
+  // Revised tasks can also be archived directly.
+  engine.createTask({ taskId: "t2", title: "Rework cancel" });
+  engine.claimTask("t2", { workerId: "w1", leaseMs: 1000 });
+  engine.submitTask("t2", { workerId: "w1", submissionId: "s2", summary: "done" });
+  engine.reviewTask("t2", { reviewerId: "r1", reviewerRole: "human", submissionId: "s2", approve: false });
+  assert.equal(engine.transitionTask("t2", "cancelled", { actor: "op" }).status, "cancelled");
+  assert.equal(engine.deleteTask("t2").alreadyTerminal, true);
 });
 
 // ---------------------------------------------------------------------------
@@ -534,4 +560,129 @@ test("setTaskLease sets/clears lease_expires_at_ms and reclaimExpiredLeases reap
   // A custom staleNoLeaseMs threshold is honoured.
   assert.deepEqual(engine.reclaimExpiredLeases({ staleNoLeaseMs: 1000 }), ["t-dry"]);
   assert.equal(engine.getTask("t-dry").status, "blocked");
+});
+
+// ---------------------------------------------------------------------------
+// Wave 2 / Slice W2 — revision flow, auto submission_id, operator review,
+// chat lease reclaim, and group_room createTask deduplication
+// ---------------------------------------------------------------------------
+
+test("P0-5 transitionTask to submitted auto-mints sub_<random> when submission_id is NULL", () => {
+  const { engine } = makeEngine();
+  engine.createTask({ taskId: "t-auto", title: "Auto sub" });
+  const submitted = engine.transitionTask("t-auto", "submitted", { actor: "w1" });
+  assert.equal(submitted.status, "submitted");
+  assert.match(submitted.submission_id, /^sub_[0-9a-f]{16}$/);
+  const sid = submitted.submission_id;
+  // Existing submission_id is preserved on later transitions.
+  const reviewed = engine.reviewTask("t-auto", {
+    reviewerId: "human-1",
+    reviewerRole: "human",
+    submissionId: sid,
+    approve: true,
+  });
+  assert.equal(reviewed.task.status, "completed");
+  assert.equal(reviewed.task.submission_id, sid);
+
+  // submitTask keeps its explicitly supplied submissionId.
+  engine.createTask({ taskId: "t-explicit", title: "Explicit" });
+  const explicit = engine.submitTask("t-explicit", { workerId: "w1", submissionId: "sub_explicit", summary: "done" });
+  assert.equal(explicit.submission_id, "sub_explicit");
+});
+
+test("P0-5 reviewTask permits operator-ui human review of manually claimed tasks but still forbids bot self-review", () => {
+  const { engine } = makeEngine();
+  engine.createTask({ taskId: "t-op", title: "Manual claim" });
+  engine.claimTask("t-op", { workerId: "operator-ui", leaseMs: 1000 });
+  engine.submitTask("t-op", { workerId: "operator-ui", submissionId: "s-op", summary: "done" });
+  const reviewed = engine.reviewTask("t-op", {
+    reviewerId: "operator-ui",
+    reviewerRole: "operator-ui",
+    submissionId: "s-op",
+    approve: true,
+  });
+  assert.equal(reviewed.task.status, "completed");
+
+  // reviewerId === "operator-ui" also qualifies even when reviewerRole is omitted.
+  engine.createTask({ taskId: "t-op2", title: "Manual claim 2" });
+  engine.claimTask("t-op2", { workerId: "operator-ui", leaseMs: 1000 });
+  engine.submitTask("t-op2", { workerId: "operator-ui", submissionId: "s-op2", summary: "done" });
+  const rejected = engine.reviewTask("t-op2", {
+    reviewerId: "operator-ui",
+    reviewerRole: null,
+    submissionId: "s-op2",
+    approve: false,
+    reason: "not yet",
+  });
+  assert.equal(rejected.task.status, "revision");
+
+  // Ordinary bot workers are still strictly barred from self-review.
+  engine.createTask({ taskId: "t-bot", title: "Bot claim" });
+  engine.claimTask("t-bot", { workerId: "bot:builder", leaseMs: 1000 });
+  engine.submitTask("t-bot", { workerId: "bot:builder", submissionId: "s-bot", summary: "done" });
+  assert.throws(
+    () => engine.reviewTask("t-bot", { reviewerId: "bot:builder", reviewerRole: "bot-run", submissionId: "s-bot", approve: true }),
+    isError("SELF_REVIEW", 400),
+  );
+});
+
+test("P0-5 reclaimExpiredLeases parks expired w9bots_chat leases in blocked and clears lease", () => {
+  const { engine, clock } = makeEngine();
+  engine.createTask({ taskId: "t-chat", title: "Chat task", originKind: "w9bots_chat", originId: "chat-42" });
+  engine.claimTask("t-chat", { workerId: "bot:chat", leaseMs: 1000 });
+  engine.createTask({ taskId: "t-normal", title: "Normal task", originKind: "manual" });
+  engine.claimTask("t-normal", { workerId: "bot:normal", leaseMs: 1000 });
+  clock.ms += 2_000;
+  const reclaimed = engine.reclaimExpiredLeases();
+  assert.deepEqual(reclaimed.sort(), ["t-chat", "t-normal"]);
+  const chat = engine.getTask("t-chat");
+  assert.equal(chat.status, "blocked");
+  assert.equal(chat.assignee, null);
+  assert.equal(chat.lease_expires_at_ms, null);
+  assert.equal(chat.heartbeat_at_ms, null);
+  assert.equal(chat.claim_epoch, 2);
+  assert.equal(deriveKanbanColumn(chat), "archive");
+  const hist = JSON.parse(chat.history_json);
+  assert.equal(hist[hist.length - 1].to, "blocked");
+  assert.equal(hist[hist.length - 1].note, "expired_lease_chat_task");
+  // Non-chat tasks keep the previous prepared fallback.
+  assert.equal(engine.getTask("t-normal").status, "prepared");
+  assert.equal(engine.getTask("t-normal").assignee, null);
+});
+
+test("P2-1 createTask deduplicates group_room originId idempotently with deduplicated: true", () => {
+  const { engine } = makeEngine();
+  const first = engine.createTask({
+    taskId: "t-room-1",
+    originKind: "group_room",
+    originId: "room:msg-1",
+    title: "From group chat",
+  });
+  assert.equal(first.deduplicated, undefined);
+  const duplicate = engine.createTask({
+    taskId: "t-room-2",
+    originKind: "group_room",
+    originId: "room:msg-1",
+    title: "Should be ignored",
+  });
+  assert.equal(duplicate.task_id, "t-room-1");
+  assert.equal(duplicate.title, "From group chat");
+  assert.equal(duplicate.deduplicated, true);
+  assert.equal(engine.getTask("t-room-2"), undefined);
+  assert.equal(
+    Number(engine.getTask("t-room-1") ? 1 : 0),
+    1,
+  );
+  // Different originId is a fresh task; manual origin is never deduped.
+  const other = engine.createTask({ taskId: "t-room-3", originKind: "group_room", originId: "room:msg-2", title: "Other" });
+  assert.equal(other.deduplicated, undefined);
+  const manual1 = engine.createTask({ taskId: "t-manual-1", originKind: "manual", originId: "same", title: "M1" });
+  const manual2 = engine.createTask({ taskId: "t-manual-2", originKind: "manual", originId: "same", title: "M2" });
+  assert.equal(manual1.task_id, "t-manual-1");
+  assert.equal(manual2.task_id, "t-manual-2");
+  // Empty originId disables group_room dedup.
+  const emptyA = engine.createTask({ taskId: "t-empty-1", originKind: "group_room", originId: "", title: "EA" });
+  const emptyB = engine.createTask({ taskId: "t-empty-2", originKind: "group_room", originId: "", title: "EB" });
+  assert.equal(emptyA.task_id, "t-empty-1");
+  assert.equal(emptyB.task_id, "t-empty-2");
 });

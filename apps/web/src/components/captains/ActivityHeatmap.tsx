@@ -189,7 +189,7 @@ const SidebarInsightCarouselShell = memo(function SidebarInsightCarouselShell({
     writeStoredUsageMetric(nextMetric);
   }, []);
 
-  // Activity model: identical calculation &口径 to standalone ActivityHeatmapView.
+  // Activity model: identical calculation &口径 to the shared heatmap grid.
   const activityModel = useMemo(
     () => buildActivityHeatmap(threads, anchor),
     [threads, anchor],
@@ -219,7 +219,7 @@ const SidebarInsightCarouselShell = memo(function SidebarInsightCarouselShell({
   );
   const usageMetaLabel =
     usageSnapshot.pending && usageModel.activeDays === 0
-      ? "Loading…"
+      ? "加载中…"
       : usageSummaryLabel(usageModel.totalTokens, usageModel.totalCostUsd, usageMetric);
 
   const slides: ReadonlyArray<SidebarCarouselSlideItem> = useMemo(

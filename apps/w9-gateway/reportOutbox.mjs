@@ -640,7 +640,9 @@ export function createReportOutbox(options = {}) {
           typeof raw.nextAttemptAt === "number" && Number.isFinite(raw.nextAttemptAt)
             ? raw.nextAttemptAt
             : 0;
-        const nextAttemptAt = Math.min(rawNext || now, now);
+        // Preserve future exponential-backoff schedules across restarts instead
+        // of clamping them to `now` (which would cause a restart retry storm).
+        const nextAttemptAt = Math.max(rawNext, now);
 
         const normalized = {
           reportId,
@@ -749,6 +751,7 @@ export function summarizeOpenWorkerWaits(dispatchedWorkers, nowMs = Date.now(), 
   const running = [];
   const attention = [];
   const recentFailed = [];
+  const recentInterrupted = [];
 
   if (Array.isArray(dispatchedWorkers)) {
     for (const raw of dispatchedWorkers) {
@@ -784,6 +787,10 @@ export function summarizeOpenWorkerWaits(dispatchedWorkers, nowMs = Date.now(), 
         if (hasValidTs && ageMs <= RECENT_FAILED_MAX_AGE_MS) {
           recentFailed.push(normalized);
         }
+      } else if (status === "interrupted") {
+        if (hasValidTs && ageMs <= RECENT_FAILED_MAX_AGE_MS) {
+          recentInterrupted.push(normalized);
+        }
       }
     }
   }
@@ -798,9 +805,15 @@ export function summarizeOpenWorkerWaits(dispatchedWorkers, nowMs = Date.now(), 
   attention.sort(sortByNewest);
   running.sort(sortByNewest);
   recentFailed.sort(sortByNewest);
+  recentInterrupted.sort(sortByNewest);
 
   const lines = [];
-  if (attention.length > 0 || running.length > 0 || recentFailed.length > 0) {
+  if (
+    attention.length > 0 ||
+    running.length > 0 ||
+    recentFailed.length > 0 ||
+    recentInterrupted.length > 0
+  ) {
     lines.push("[后台子线程状态摘要]");
 
     if (attention.length > 0) {
@@ -826,15 +839,24 @@ export function summarizeOpenWorkerWaits(dispatchedWorkers, nowMs = Date.now(), 
         lines.push(formatWorkerLine(item));
       }
     }
+
+    if (recentInterrupted.length > 0) {
+      lines.push(`近期中断的后台子线程（${recentInterrupted.length}个，2小时内）：`);
+      for (const item of recentInterrupted) {
+        lines.push(formatWorkerLine(item));
+      }
+    }
   }
 
   return {
     runningCount: running.length,
     attentionCount: attention.length,
     recentFailedCount: recentFailed.length,
+    recentInterruptedCount: recentInterrupted.length,
     running,
     attention,
     recentFailed,
+    recentInterrupted,
     promptBlock: lines.join("\n"),
   };
 }

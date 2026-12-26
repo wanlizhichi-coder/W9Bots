@@ -290,3 +290,115 @@ test("loopback pairing failures get a loose rate limit: >30 failures in 60s lock
   assert.equal(manager.exchangePairingCode("wrong", { clientIp: "198.51.100.9" }).code, "PAIRING_INVALID");
   store.close();
 });
+
+// ---------------------------------------------------------------------------
+// Wave 2 / Slice W2 — explicit-credential rejection, strict ports, write throttle
+// ---------------------------------------------------------------------------
+
+test("P1 security: explicit invalid Authorization or sse_ticket returns 401 even in permissive mode", () => {
+  const { store, manager, advance } = setup({ authMode: "permissive" });
+  try {
+    const req = (headers = {}, url = "/health") => ({ method: "GET", url, headers });
+    const authenticate = (headers = {}, url = "/health") =>
+      manager.authenticateRequest(req(headers, url), { pathname: "/health", method: "GET" });
+
+    // No credentials at all still runs as anonymous in permissive mode.
+    const anon = authenticate();
+    assert.equal(anon.ok, true);
+    assert.equal(anon.principal.role, "anonymous");
+
+    for (const headers of [
+      { authorization: "Bearer definitely-invalid" },
+      { authorization: "Basic abc123" },
+      { authorization: "Bearer " },
+      { authorization: "" },
+    ]) {
+      const res = authenticate(headers);
+      assert.equal(res.ok, false, JSON.stringify(headers));
+      assert.equal(res.status, 401, JSON.stringify(headers));
+      assert.equal(res.code, "AUTH_INVALID", JSON.stringify(headers));
+    }
+
+    for (const url of ["/health?sse_ticket=nope", "/health?sse_ticket="]) {
+      const res = authenticate({}, url);
+      assert.equal(res.ok, false, url);
+      assert.equal(res.status, 401, url);
+      assert.equal(res.code, "AUTH_INVALID", url);
+    }
+
+    // Valid one-shot ticket still works once, then replay/invalid is 401.
+    const ticket = manager.issueSseTicket({ role: "operator-ui", allowedBots: ["*"] });
+    const url = `/health?sse_ticket=${encodeURIComponent(ticket.ticket)}`;
+    assert.equal(authenticate({}, url).ok, true);
+    const replay = authenticate({}, url);
+    assert.equal(replay.ok, false);
+    assert.equal(replay.status, 401);
+
+    // Expired ticket is 401 in permissive mode too.
+    const expiring = manager.issueSseTicket({ role: "operator-ui", allowedBots: ["*"] }, { ttlMs: 100 });
+    advance(101);
+    const expired = authenticate({}, `/health?sse_ticket=${encodeURIComponent(expiring.ticket)}`);
+    assert.equal(expired.ok, false);
+    assert.equal(expired.status, 401);
+  } finally {
+    store.close();
+  }
+});
+
+test("P2-1 localhost:* and loopback wildcard origins only accept strict numeric valid ports", () => {
+  const { store, manager } = setup();
+  try {
+    const post = (origin) => ({ method: "POST", headers: { origin } });
+    for (const ok of ["http://localhost", "http://localhost:5173", "http://localhost:65535", "http://127.0.0.1:80"]) {
+      assert.equal(manager.checkOrigin(post(ok)).ok, true, ok);
+    }
+    for (const bad of [
+      "http://localhost:",
+      "http://localhost:abc",
+      "http://localhost:5173x",
+      "http://localhost:0",
+      "http://localhost:65536",
+      "http://localhost:99999",
+      "http://localhost:5173:5174",
+      "http://localhost:.evil",
+      "http://127.0.0.1:abc",
+      "http://127.0.0.1:70000",
+    ]) {
+      assert.equal(manager.checkOrigin(post(bad)).code, "ORIGIN_FORBIDDEN", bad);
+    }
+    // Tailscale wildcard port is also numeric-only and range-checked.
+    assert.equal(manager.checkOrigin(post("http://100.64.0.1:65535")).ok, true);
+    assert.equal(manager.checkOrigin(post("http://100.64.0.1:70000")).code, "ORIGIN_FORBIDDEN");
+    assert.equal(manager.checkOrigin(post("http://100.64.0.1:abc")).code, "ORIGIN_FORBIDDEN");
+  } finally {
+    store.close();
+  }
+});
+
+test("P1 security: last_seen_at_ms writes are throttled to once per device per 60s in memory", () => {
+  const { store, manager, advance } = setup({ authMode: "permissive" });
+  try {
+    const minted = manager.mintPairingCode({ role: "operator-ui", label: "throttle", allowedBots: ["*"] });
+    const issued = manager.exchangePairingCode(minted.code, { clientIp: "192.0.2.20" });
+    assert.equal(issued.ok, true);
+    const req = { method: "GET", headers: { authorization: `Bearer ${issued.token}` } };
+    const auth = () => manager.authenticateRequest(req, { pathname: "/api/v3/kanban", method: "GET" });
+    assert.equal(auth().ok, true);
+    const firstSeen = manager.getDevice(issued.deviceId).lastSeenAtMs;
+    assert.ok(Number.isFinite(firstSeen));
+
+    advance(30_000);
+    assert.equal(auth().ok, true);
+    assert.equal(manager.getDevice(issued.deviceId).lastSeenAtMs, firstSeen, "GET within 60s must not write last_seen_at_ms");
+
+    advance(29_999);
+    assert.equal(auth().ok, true);
+    assert.equal(manager.getDevice(issued.deviceId).lastSeenAtMs, firstSeen);
+
+    advance(1);
+    assert.equal(auth().ok, true);
+    assert.equal(manager.getDevice(issued.deviceId).lastSeenAtMs, firstSeen + 60_000, "next write happens after 60s");
+  } finally {
+    store.close();
+  }
+});

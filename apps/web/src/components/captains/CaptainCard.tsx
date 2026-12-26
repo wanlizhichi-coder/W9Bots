@@ -154,7 +154,7 @@ export function CaptainCard(props: {
             {captain.thread.title}
           </div>
           <div className="truncate text-muted-foreground" dir="auto">
-            {captain.role || "Bot"}
+            {captain.role || "智能助手"}
           </div>
         </div>
       </div>

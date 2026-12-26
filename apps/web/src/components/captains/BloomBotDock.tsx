@@ -46,6 +46,7 @@ import { readLocalApi } from "../../localApi";
 import { useUiStateStore } from "../../uiStateStore";
 import { resolveThreadLastVisitedAt } from "../Sidebar.logic";
 import { ThreadHoverCardTrigger } from "../ThreadHoverCard";
+import { toastManager } from "../ui/toast";
 import "./bloom-bot-dock.css";
 import {
   BLOOM_BOT_ORDER_STORAGE_KEY,
@@ -57,6 +58,7 @@ import {
   reorderBloomBotKeys,
 } from "./bloomBotOrder.logic";
 import {
+  cancelBotSubagent,
   fetchGatewayPreferences,
   isAutomatedBrowser,
   saveGatewayPreferences,
@@ -137,12 +139,45 @@ type ModalState =
   | { readonly kind: "kanban" }
   | null;
 
+const NON_ENV_KEY_PREFIXES: ReadonlySet<string> = new Set([
+  "board",
+  "room",
+  "bot",
+  "thread",
+  "subagent",
+  "worker",
+  "http",
+  "https",
+]);
+
+function parseScopedThreadKey(
+  raw: string,
+): { readonly envId: string; readonly threadId: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/u.test(trimmed)) return null;
+  const sep = trimmed.indexOf(":");
+  if (sep <= 0 || sep >= trimmed.length - 1) return null;
+  const envId = trimmed.slice(0, sep).trim();
+  const threadId = trimmed.slice(sep + 1).trim();
+  if (!envId || !threadId || threadId.includes(":")) return null;
+  if (NON_ENV_KEY_PREFIXES.has(envId.toLowerCase())) return null;
+  if (envId.includes("/") || threadId.includes("/")) return null;
+  return { envId, threadId };
+}
+
 function ModalFrame(props: { readonly onClose: () => void; readonly children: ReactNode }) {
   const { onClose, children } = props;
   useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      // 尊重内部控件（如 @ 补全菜单、重命名输入框）已消费的 Escape，不穿透关闭整个弹窗。
-      if (event.key === "Escape" && !event.defaultPrevented) onClose();
+      // 尊重中文输入法组字与内部控件（如 @ 补全菜单、重命名输入框）已消费的 Escape，不穿透关闭整个弹窗。
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !event.isComposing &&
+        event.keyCode !== 229
+      ) {
+        onClose();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -153,8 +188,20 @@ function ModalFrame(props: { readonly onClose: () => void; readonly children: Re
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
+      onKeyDown={(event) => {
+        if (
+          event.key === "Escape" &&
+          !event.defaultPrevented &&
+          !event.nativeEvent.isComposing &&
+          event.nativeEvent.keyCode !== 229
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+        }
+      }}
     >
-      <div className="max-h-[90vh] w-full max-w-[min(94vw,86rem)] overflow-auto rounded-xl border border-border bg-background shadow-2xl">
+      <div className="flex h-[86vh] w-full max-w-[min(94vw,86rem)] flex-col overflow-hidden rounded-xl border border-border bg-background shadow-2xl">
         {children}
       </div>
     </div>,
@@ -338,6 +385,7 @@ export function BloomBotDock(props: {
     readonly review: number;
   }>({ approvals: 0, review: 0 });
   const lastDraggedRef = useRef<{ readonly key: string; readonly endedAt: number } | null>(null);
+  const cancellingDockIdsRef = useRef<Set<string>>(new Set());
 
   const [savedOrder, setSavedOrder] = useLocalStorage(
     BLOOM_BOT_ORDER_STORAGE_KEY,
@@ -387,7 +435,7 @@ export function BloomBotDock(props: {
     const sync = async () => {
       try {
         const [approvals, board] = await Promise.all([
-          listPendingApprovals().catch(() => []),
+          listPendingApprovals("board:global").catch(() => []),
           fetchV3KanbanBoard().catch(() => null),
         ]);
         if (disposed) return;
@@ -512,9 +560,25 @@ export function BloomBotDock(props: {
       (candidate) =>
         candidate.key === key || candidate.thread.id === key || candidate.thread.title === key,
     );
-    if (!captain) return;
+    if (captain) {
+      setModal(null);
+      props.onOpen(scopeThreadRef(captain.thread.environmentId, captain.thread.id));
+      return;
+    }
+    const directThread = props.threads.find(
+      (candidate) => threadKeyOf(candidate) === key || candidate.id === key,
+    );
+    if (directThread) {
+      setModal(null);
+      props.onOpen(scopeThreadRef(directThread.environmentId, directThread.id));
+      return;
+    }
+    const parsed = parseScopedThreadKey(key);
+    if (!parsed) return;
     setModal(null);
-    props.onOpen(scopeThreadRef(captain.thread.environmentId, captain.thread.id));
+    props.onOpen(
+      scopeThreadRef(EnvironmentId.make(parsed.envId), ThreadId.make(parsed.threadId)),
+    );
   };
 
   const jumpToRoomMember = (member: V3GroupMember) => {
@@ -540,15 +604,22 @@ export function BloomBotDock(props: {
 
   // 任务坞：聚合运行中的子代理（orchestrator store）+ 活跃 Bot 线程 / 后台子线程；0 活跃时 FloatingTaskDock 返回 null。
   const dockTasks: V3DockTask[] = [];
+  const subagentMetaByDockId = new Map<
+    string,
+    { readonly botKey: string; readonly subagentId: string; readonly title: string }
+  >();
   {
     const titleByKey = new Map(captains.map((captain) => [captain.key, captain.thread.title] as const));
     for (const [botKey, subagents] of Object.entries(subagentsByBotKey)) {
       const groupLabel = titleByKey.get(botKey) ?? botKey;
       for (const subagent of subagents) {
         if (subagent.status !== "starting" && subagent.status !== "running") continue;
+        const dockId = `subagent:${botKey}:${subagent.subagentId}`;
+        const title = subagent.title || subagent.brief || subagent.subagentId;
+        subagentMetaByDockId.set(dockId, { botKey, subagentId: subagent.subagentId, title });
         dockTasks.push({
-          id: `subagent:${botKey}:${subagent.subagentId}`,
-          title: subagent.title || subagent.brief || subagent.subagentId,
+          id: dockId,
+          title,
           groupLabel,
           status: "running",
           threadUrl: `bot:${botKey}`,
@@ -574,11 +645,86 @@ export function BloomBotDock(props: {
           title: worker.title,
           groupLabel: captain.thread.title,
           status: "running",
-          threadUrl: `bot:${captain.key}`,
+          threadUrl: `thread:${worker.environmentId}:${worker.id}`,
         });
       }
     }
   }
+
+  const handleOpenDockThread = (url: string) => {
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith("thread:")) {
+      const rest = trimmed.slice("thread:".length);
+      const sep = rest.indexOf(":");
+      if (sep > 0 && sep < rest.length - 1) {
+        const envId = rest.slice(0, sep).trim();
+        const threadId = rest.slice(sep + 1).trim();
+        if (envId && threadId) {
+          setModal(null);
+          props.onOpen(
+            scopeThreadRef(EnvironmentId.make(envId), ThreadId.make(threadId)),
+          );
+        }
+      }
+      return;
+    }
+    if (trimmed.startsWith("bot:")) {
+      openCaptainByKey(trimmed.slice("bot:".length));
+    }
+  };
+
+  const handleCancelDockTask = async (taskId: string) => {
+    if (!taskId.startsWith("subagent:")) {
+      toastManager.add({
+        type: "info",
+        title: "请在对应线程中停止该任务",
+        description: "点击任务标题可直达对应线程",
+      });
+      return;
+    }
+    if (cancellingDockIdsRef.current.has(taskId)) return;
+    let botKey = "";
+    let subagentId = "";
+    let title = "";
+    const mapped = subagentMetaByDockId.get(taskId);
+    if (mapped) {
+      botKey = mapped.botKey;
+      subagentId = mapped.subagentId;
+      title = mapped.title;
+    } else {
+      const rest = taskId.slice("subagent:".length);
+      const lastSep = rest.lastIndexOf(":");
+      if (lastSep > 0 && lastSep < rest.length - 1) {
+        botKey = rest.slice(0, lastSep);
+        subagentId = rest.slice(lastSep + 1);
+      }
+    }
+    if (!botKey || !subagentId) return;
+
+    cancellingDockIdsRef.current.add(taskId);
+    try {
+      const res = await cancelBotSubagent(botKey, subagentId);
+      if (res.ok) {
+        if (res.subagent) {
+          useBotOrchestratorStore.getState().mergeSubagent(botKey, res.subagent);
+        }
+        toastManager.add({
+          type: res.cancelled ? "success" : "info",
+          title: res.cancelled ? "已取消后台子代理" : "后台子代理已结束",
+          description: title || subagentId,
+        });
+      } else {
+        toastManager.add({
+          type: "error",
+          title: "取消后台子代理失败",
+          description: "任务可能已结束或服务暂不可用",
+        });
+      }
+    } finally {
+      cancellingDockIdsRef.current.delete(taskId);
+    }
+  };
   const kanbanBadgeTotal = kanbanBadge.approvals + kanbanBadge.review;
 
   const updateCardOffset = (tile: HTMLElement) => {
@@ -868,6 +1014,7 @@ export function BloomBotDock(props: {
       {modal?.kind === "rooms" ? (
         <ModalFrame onClose={() => setModal(null)}>
           <GroupRoomView
+            className="h-full min-h-0 flex-1 rounded-none border-0 shadow-none"
             onClose={() => setModal(null)}
             availableBots={captainBots}
             onJumpToMemberThread={jumpToRoomMember}
@@ -877,6 +1024,7 @@ export function BloomBotDock(props: {
       {modal?.kind === "kanban" ? (
         <ModalFrame onClose={() => setModal(null)}>
           <MissionKanbanBoard
+            className="h-full min-h-0 flex-1"
             onClose={() => setModal(null)}
             availableBots={captainBots}
             onJumpToBot={openCaptainByKey}
@@ -886,9 +1034,10 @@ export function BloomBotDock(props: {
       {modal === null ? (
         <FloatingTaskDock
           tasks={dockTasks}
-          onOpenThread={(url) => {
-            if (url.startsWith("bot:")) openCaptainByKey(url.slice(4));
+          onCancel={(taskId) => {
+            void handleCancelDockTask(taskId);
           }}
+          onOpenThread={handleOpenDockThread}
         />
       ) : null}
     </div>

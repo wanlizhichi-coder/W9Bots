@@ -23,6 +23,7 @@ import {
   isTailscaleIpv4,
   isTailscaleIpv6,
   validateDelegationTrace,
+  validateWebhookUrl,
   verifyAgentCardSignature,
 } from "./federationAndAdapters.mjs";
 
@@ -835,3 +836,131 @@ test("Stdio JSON-RPC peer handles split UTF-8 NDJSON chunks, request timeouts, a
   assert.equal(cancelledRun.status, "cancelled");
 });
 
+
+// ============================================================================
+// Wave 2 / Slice W2 — A2A webhook SSRF protection & 10s timeout
+// ============================================================================
+
+test("P0-7 validateWebhookUrl enforces https/trusted-peer rules and blocks private/internal SSRF targets", () => {
+  assert.equal(validateWebhookUrl(null), null);
+  assert.equal(validateWebhookUrl(""), null);
+  assert.equal(validateWebhookUrl("https://hooks.example.com/a2a"), "https://hooks.example.com/a2a");
+
+  const blocked = [
+    "http://hooks.example.com/a2a",
+    "ftp://hooks.example.com/a2a",
+    "https://localhost/hook",
+    "https://api.localhost/hook",
+    "https://127.0.0.1/hook",
+    "https://127.10.20.30/hook",
+    "https://[::1]/hook",
+    "https://[::ffff:127.0.0.1]/hook",
+    "https://169.254.169.254/latest/meta-data",
+    "https://10.0.0.1/hook",
+    "https://172.16.0.1/hook",
+    "https://172.31.255.254/hook",
+    "https://192.168.1.1/hook",
+    "https://100.64.0.1/hook",
+    "https://100.127.255.255/hook",
+    "https://[fc00::1]/hook",
+    "https://[fe80::1]/hook",
+    "https://metadata.google.internal/hook",
+    "https://intranet/hook",
+    "https://user:pass@hooks.example.com/a2a",
+    "not a url",
+  ];
+  for (const url of blocked) {
+    assert.throws(
+      () => validateWebhookUrl(url),
+      (err) => err.code === "WEBHOOK_URL_FORBIDDEN" && err.status === 400,
+      `expected block for ${url}`,
+    );
+  }
+
+  // Explicit trusted peer may use http/private addresses, but not another origin.
+  assert.equal(
+    validateWebhookUrl("http://127.0.0.1:9100/hook", { trustedPeers: ["http://127.0.0.1:9100/a2a"] }),
+    "http://127.0.0.1:9100/hook",
+  );
+  assert.throws(
+    () => validateWebhookUrl("http://127.0.0.1:9101/hook", { trustedPeers: ["http://127.0.0.1:9100/a2a"] }),
+    (err) => err.code === "WEBHOOK_URL_FORBIDDEN",
+  );
+  // allowPrivateWebhooks remains available for loopback unit tests.
+  assert.equal(
+    validateWebhookUrl("http://127.0.0.1:9100/hook", { allowPrivateWebhooks: true }),
+    "http://127.0.0.1:9100/hook",
+  );
+});
+
+test("P0-7 A2A engine rejects SSRF webhookUrl, honors allowPrivateWebhooks/trustedPeers, and sends AbortSignal timeout", async () => {
+  const store = openV3Database(":memory:");
+  try {
+    const calls = [];
+    const webhookFetch = async (url, init) => {
+      calls.push({ url, init });
+      return { ok: true, status: 200 };
+    };
+    const engine = createA2aTaskEngine({ store, webhookFetch });
+
+    for (const webhookUrl of [
+      "http://127.0.0.1:8080/hook",
+      "https://127.0.0.1/hook",
+      "https://[::1]/hook",
+      "https://169.254.169.254/hook",
+      "https://10.1.2.3/hook",
+      "https://192.168.0.10/hook",
+      "https://100.64.1.2/hook",
+      "https://localhost/hook",
+    ]) {
+      assert.throws(
+        () => engine.sendMessage({ taskId: `bad-${calls.length}`, targetBotId: "bot-b", message: "hi", webhookUrl }),
+        (err) => err.code === "WEBHOOK_URL_FORBIDDEN" && err.status === 400,
+        webhookUrl,
+      );
+    }
+    assert.equal(calls.length, 0, "rejected webhook URLs must never be fetched");
+
+    // Public https is accepted by default.
+    engine.sendMessage({
+      taskId: "pub-https",
+      targetBotId: "bot-b",
+      message: "hi",
+      webhookUrl: "https://hooks.example.com/a2a",
+    });
+    await engine.flushWebhooks("pub-https");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://hooks.example.com/a2a");
+    assert.ok(calls[0].init.signal instanceof AbortSignal, "webhookFetch must receive an AbortSignal timeout");
+    assert.equal(calls[0].init.signal.aborted, false);
+
+    // Loopback plain-http works only with allowPrivateWebhooks or trustedPeers.
+    const privateEngine = createA2aTaskEngine({ store, webhookFetch, allowPrivateWebhooks: true });
+    privateEngine.sendMessage({
+      taskId: "local-http",
+      targetBotId: "bot-b",
+      message: "hi",
+      webhookUrl: "http://127.0.0.1:9100/hook",
+    });
+    await privateEngine.flushWebhooks("local-http");
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].url, "http://127.0.0.1:9100/hook");
+
+    const trustedEngine = createA2aTaskEngine({
+      store,
+      webhookFetch,
+      trustedPeers: ["http://127.0.0.1:9100/a2a"],
+    });
+    trustedEngine.sendMessage({
+      taskId: "trusted-peer-http",
+      targetBotId: "bot-b",
+      message: "hi",
+      webhookUrl: "http://127.0.0.1:9100/hook",
+    });
+    await trustedEngine.flushWebhooks("trusted-peer-http");
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].url, "http://127.0.0.1:9100/hook");
+  } finally {
+    store.close();
+  }
+});

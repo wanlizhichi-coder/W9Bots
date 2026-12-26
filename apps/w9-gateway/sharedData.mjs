@@ -304,6 +304,20 @@ export function createSharedDataStore(options = {}) {
   // Map<tableName, tableObj>; tableObj.rows hold immutable row records.
   let tables = new Map();
   let loaded = false;
+  // Signature `(mtimeMs, size)` of the on-disk snapshot currently mirrored in
+  // `tables`. Read-only calls reuse it without taking the file lock or
+  // re-parsing the whole JSON file while it is unchanged.
+  let loadedSignature = null;
+
+  async function readFileSignature() {
+    try {
+      const info = await stat(filePath);
+      return `${info.mtimeMs}:${info.size}`;
+    } catch (error) {
+      if (error?.code === "ENOENT") return "MISSING";
+      throw error;
+    }
+  }
 
   let queue = Promise.resolve();
   async function acquireFileLock() {
@@ -323,10 +337,29 @@ export function createSharedDataStore(options = {}) {
         try { const info = await stat(resolvedDir); if (!info.isDirectory()) return task(); } catch (error) { if (error?.code === "ENOENT") return task(); throw error; }
       }
       const release = await acquireFileLock();
-      try { if (loaded) tables = await loadTablesFromDisk(); return await task(); } finally { await release(); }
+      try {
+        if (loaded) {
+          const signature = await readFileSignature();
+          tables = await loadTablesFromDisk();
+          loadedSignature = signature;
+        }
+        return await task();
+      } finally { await release(); }
     });
     queue = run.then(() => undefined, () => undefined);
     return run;
+  }
+
+  async function withReadSnapshot(task) {
+    if (loaded && loadedSignature !== null) {
+      try {
+        const signature = await readFileSignature();
+        if (signature === loadedSignature) return await task();
+      } catch {
+        // Stat failures fall through to the locked reload path below.
+      }
+    }
+    return withLock(task, false);
   }
 
   function requireTable(name) {
@@ -456,9 +489,11 @@ export function createSharedDataStore(options = {}) {
 
   async function ensureLoaded() {
     if (loaded) return;
+    const signature = await readFileSignature();
     const loadedTables = await loadTablesFromDisk();
     tables = loadedTables;
     loaded = true;
+    loadedSignature = signature;
   }
 
   async function persistTables() {
@@ -489,6 +524,8 @@ export function createSharedDataStore(options = {}) {
       await writeFile(tempPath, payload, { encoding: "utf8", mode: 0o600 });
       await rename(tempPath, filePath);
       tempPath = null;
+      loaded = true;
+      loadedSignature = await readFileSignature().catch(() => null);
     } catch (error) {
       if (tempPath) {
         try {
@@ -505,13 +542,13 @@ export function createSharedDataStore(options = {}) {
   }
 
   async function listTables() {
-    return withLock(async () => {
+    return withReadSnapshot(async () => {
       await ensureLoaded();
       const summaries = Array.from(tables.values())
         .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
         .map((tableObj) => summarizeTable(tableObj, redact));
       return { tables: summaries };
-    }, false);
+    });
   }
 
   async function createTable({ botKey, table, columns, description = "" } = {}) {
@@ -855,7 +892,7 @@ export function createSharedDataStore(options = {}) {
   }
 
   async function queryTable(params = {}) {
-    return withLock(async () => {
+    return withReadSnapshot(async () => {
       await ensureLoaded();
       const {
         table,
@@ -952,7 +989,7 @@ export function createSharedDataStore(options = {}) {
         offset: safeOffset,
         truncated,
       };
-    }, false);
+    });
   }
 
   return Object.freeze({

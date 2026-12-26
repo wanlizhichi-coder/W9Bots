@@ -8,7 +8,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
-import { type ReactNode, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useRef, useState } from "react";
 
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { ThreadGroupIcon } from "../ProjectFavicon";
@@ -62,6 +62,35 @@ const NO_PROJECT = "none";
 const PLACE_TILE = "tile";
 const PLACE_ROW = "row";
 const IN_SECTION = "section:";
+
+function useImeFormGuard() {
+  const composingRef = useRef(false);
+  const lastCompositionEndAtRef = useRef(0);
+  return {
+    isComposing: () => composingRef.current,
+    formProps: {
+      onCompositionStart: () => {
+        composingRef.current = true;
+      },
+      onCompositionEnd: () => {
+        composingRef.current = false;
+        lastCompositionEndAtRef.current = Date.now();
+      },
+      onKeyDown: (event: KeyboardEvent<HTMLFormElement>) => {
+        if (event.target instanceof HTMLTextAreaElement) return;
+        if (
+          event.key === "Enter" &&
+          (composingRef.current ||
+            event.nativeEvent.isComposing ||
+            event.keyCode === 229 ||
+            Date.now() - lastCompositionEndAtRef.current < 50)
+        ) {
+          event.preventDefault();
+        }
+      },
+    },
+  };
+}
 
 function Field(props: { label: string; htmlFor?: string; hint?: string; children: ReactNode }) {
   return (
@@ -166,6 +195,7 @@ export function CaptainDialog(props: {
   const [projectId, setProjectId] = useState(NO_PROJECT);
   const [picked, setPicked] = useState<ModelSelection | null>(null);
   const [busy, setBusy] = useState(false);
+  const ime = useImeFormGuard();
 
   const { scratchWorkspaceRootFor } = useScratchProject();
   const canSkipProject =
@@ -242,7 +272,7 @@ export function CaptainDialog(props: {
       );
       const made = await promote(promoted, traits, {
         job: job.trim(),
-        machine: home?.label ?? "this machine",
+        machine: home?.label ?? "本机",
         project: place && !place.isScratch ? place.title : null,
       });
       if (made) props.onClose();
@@ -286,8 +316,10 @@ export function CaptainDialog(props: {
       <DialogPopup className="sm:max-w-lg">
         <form
           className="flex min-h-0 flex-col"
+          {...ime.formProps}
           onSubmit={(event) => {
             event.preventDefault();
+            if (ime.isComposing()) return;
             void submit();
           }}
         >
@@ -556,6 +588,7 @@ export function SectionDialog(props: {
   const { current } = props;
   const [name, setName] = useState(current?.name ?? "");
   const [icon, setIcon] = useState(current?.icon);
+  const ime = useImeFormGuard();
   const color = icon?.color ?? "blue";
   const clean = cleanLabel(name, MAX_SECTION_LENGTH);
   const duplicate =
@@ -571,9 +604,10 @@ export function SectionDialog(props: {
       <DialogPopup className="sm:max-w-sm">
         <form
           className="flex min-h-0 flex-col"
+          {...ime.formProps}
           onSubmit={(event) => {
             event.preventDefault();
-            if (clean === null || duplicate) return;
+            if (ime.isComposing() || clean === null || duplicate) return;
             props.onSubmit(clean, icon);
             props.onClose();
           }}

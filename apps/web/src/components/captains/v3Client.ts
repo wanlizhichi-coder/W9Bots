@@ -70,6 +70,13 @@ export interface V3GroupMessage {
   createdAtMs: number;
 }
 
+export interface V3RoomWakeupOutcome {
+  memberId: string;
+  status: string;
+  reason?: string | undefined;
+  atMs?: number | undefined;
+}
+
 export interface V3GroupRoom {
   roomId: string;
   title: string;
@@ -85,6 +92,8 @@ export interface V3GroupRoom {
   memoryMd: string;
   lastSeq: number;
   members: V3GroupMember[];
+  activeWakeups?: ReadonlyArray<string> | undefined;
+  recentWakeupOutcomes?: ReadonlyArray<V3RoomWakeupOutcome> | undefined;
 }
 
 export interface V3TaskItem {
@@ -95,15 +104,18 @@ export interface V3TaskItem {
   decisionStatus: string;
   stallCount: number;
   assignee: string | null;
-  assigneeBotId?: string | null;
+  assigneeBotId?: string | null | undefined;
   priority: number;
   rowVersion: number;
   submissionId: string | null;
   prChecks: Array<{ prId: string; state: string; ci: string; review: string }>;
   createdAtMs: number;
   updatedAtMs: number;
-  pendingApprovalId?: string | null;
-  allowedApprovalId?: string | null;
+  pendingApprovalId?: string | null | undefined;
+  allowedApprovalId?: string | null | undefined;
+  originKind?: string | null | undefined;
+  originId?: string | null | undefined;
+  roomId?: string | null | undefined;
 }
 
 export interface V3KanbanBoard {
@@ -172,15 +184,16 @@ export interface V3SseEvent {
 
 export interface V3ResumableSseOptions {
   onEvent: (ev: V3SseEvent) => void;
-  onResync?: (info: unknown) => void;
-  onError?: (err: unknown) => void;
-  initialLastEventId?: string;
-  signal?: AbortSignal;
-  fetchImpl?: typeof fetch;
-  baseUrl?: string;
-  initialBackoffMs?: number;
-  maxBackoffMs?: number;
-  readIdleTimeoutMs?: number;
+  onOpen?: (() => void) | undefined;
+  onResync?: ((info: unknown) => void) | undefined;
+  onError?: ((err: unknown) => void) | undefined;
+  initialLastEventId?: string | undefined;
+  signal?: AbortSignal | undefined;
+  fetchImpl?: typeof fetch | undefined;
+  baseUrl?: string | undefined;
+  initialBackoffMs?: number | undefined;
+  maxBackoffMs?: number | undefined;
+  readIdleTimeoutMs?: number | undefined;
 }
 
 export interface V3SwrCacheEntry<T> {
@@ -1189,6 +1202,8 @@ export function subscribeResumableSse(
     let lastEventId: string | undefined = opts.initialLastEventId || undefined;
     let serverRetryMs: number | null = null;
 
+    const isAbsolute = path.startsWith("http://") || path.startsWith("https://");
+
     try {
       while (!internalCtrl.signal.aborted) {
         let receivedFrame = false;
@@ -1209,7 +1224,6 @@ export function subscribeResumableSse(
             throw new V3GatewayError("Fetch implementation is unavailable", 0, "FETCH_UNAVAILABLE");
           }
 
-          const isAbsolute = path.startsWith("http://") || path.startsWith("https://");
           const baseUrl = isAbsolute
             ? ""
             : await resolveV3GatewayBaseUrl({
@@ -1242,6 +1256,11 @@ export function subscribeResumableSse(
 
           backoffMs = initialBackoffMs;
           lastByteAtMs = Date.now();
+          try {
+            opts.onOpen?.();
+          } catch {
+            // isolate callback failure
+          }
           const reader = response.body.getReader();
           const decoder = new TextDecoder();
 
@@ -1315,7 +1334,7 @@ export function subscribeResumableSse(
             }
 
             if (field === "event") {
-              currentEvent = value || "message";
+              currentEvent = value.trim() || "message";
             } else if (field === "data") {
               dataLines.push(value);
             } else if (field === "id") {
@@ -1349,7 +1368,7 @@ export function subscribeResumableSse(
                   }
                   buffer = "";
                 }
-                if (dataLines.length > 0) {
+                if (dataLines.length > 0 || currentEvent !== "message") {
                   dispatchFrame();
                 }
                 break;
@@ -1373,6 +1392,20 @@ export function subscribeResumableSse(
           }
         } catch (err) {
           if (internalCtrl.signal.aborted) break;
+          if (!isAbsolute && !opts.baseUrl) {
+            cachedDefaultGatewayUrl = null;
+            if (fetchImpl === globalThis.fetch) {
+              raceCacheByFetch.delete(fetchImpl);
+            }
+          }
+          if (err instanceof V3GatewayError && (err.status === 401 || err.status === 403)) {
+            try {
+              opts.onError?.(err);
+            } catch {
+              // isolate error callback
+            }
+            break;
+          }
           if (!immediateReconnect) {
             try {
               opts.onError?.(err);
@@ -1558,6 +1591,48 @@ function normalizeGroupMessage(raw: unknown): V3GroupMessage {
   };
 }
 
+function normalizeActiveWakeups(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    let memberId = "";
+    if (typeof item === "string") {
+      memberId = item.trim();
+    } else if (item && typeof item === "object") {
+      const rec = item as Record<string, unknown>;
+      memberId = asString(rec.memberId ?? rec.member_id).trim();
+    }
+    if (memberId && !seen.has(memberId)) {
+      seen.add(memberId);
+      out.push(memberId);
+    }
+  }
+  return out;
+}
+
+function normalizeRecentWakeupOutcomes(raw: unknown): V3RoomWakeupOutcome[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: V3RoomWakeupOutcome[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const memberId = asString(rec.memberId ?? rec.member_id).trim();
+    const status = asString(rec.status).trim();
+    if (!memberId || !status) continue;
+    const reasonRaw = rec.reason ?? rec.error;
+    const reason = typeof reasonRaw === "string" && reasonRaw.trim() ? reasonRaw.trim() : undefined;
+    const atMs = asNullableNumber(rec.atMs ?? rec.at_ms ?? rec.updatedAtMs ?? rec.updated_at_ms);
+    out.push({
+      memberId,
+      status,
+      ...(reason !== undefined ? { reason } : {}),
+      ...(atMs !== null ? { atMs } : {}),
+    });
+  }
+  return out;
+}
+
 function normalizeGroupRoom(raw: unknown, fallbackMembers?: unknown[]): V3GroupRoom {
   const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const policyRaw = asString(r.unmentionedPolicy ?? r.unmentioned_policy, "none");
@@ -1571,6 +1646,11 @@ function normalizeGroupRoom(raw: unknown, fallbackMembers?: unknown[]): V3GroupR
     : Array.isArray(fallbackMembers)
       ? fallbackMembers
       : [];
+
+  const activeWakeups = normalizeActiveWakeups(r.activeWakeups ?? r.active_wakeups);
+  const recentWakeupOutcomes = normalizeRecentWakeupOutcomes(
+    r.recentWakeupOutcomes ?? r.recent_wakeup_outcomes,
+  );
 
   return {
     roomId: asString(r.roomId ?? r.room_id),
@@ -1587,6 +1667,8 @@ function normalizeGroupRoom(raw: unknown, fallbackMembers?: unknown[]): V3GroupR
     memoryMd: asString(r.memoryMd ?? r.memory_md),
     lastSeq: asNumber(r.lastSeq ?? r.last_seq, 0),
     members: rawMembers.map(normalizeGroupMember),
+    ...(activeWakeups !== undefined ? { activeWakeups } : {}),
+    ...(recentWakeupOutcomes !== undefined ? { recentWakeupOutcomes } : {}),
   };
 }
 
@@ -1625,6 +1707,9 @@ function normalizeTaskItem(raw: unknown): V3TaskItem {
     updatedAtMs: asNumber(r.updatedAtMs ?? r.updated_at_ms, 0),
     pendingApprovalId: asNullableString(r.pendingApprovalId ?? r.pending_approval_id),
     allowedApprovalId: asNullableString(r.allowedApprovalId ?? r.allowed_approval_id),
+    originKind: asNullableString(r.originKind ?? r.origin_kind),
+    originId: asNullableString(r.originId ?? r.origin_id),
+    roomId: asNullableString(r.roomId ?? r.room_id),
   };
 }
 
@@ -1745,46 +1830,93 @@ export async function requestV3Approval(
   );
 }
 
+function normalizeApprovalResyncPayload(info: unknown): unknown {
+  if (Array.isArray(info)) {
+    return info.map(normalizeApprovalCard);
+  }
+  if (info && typeof info === "object") {
+    const rec = info as Record<string, unknown>;
+    const copy: Record<string, unknown> = { ...rec };
+    if (Array.isArray(rec.pending)) copy.pending = rec.pending.map(normalizeApprovalCard);
+    if (Array.isArray(rec.approvals)) copy.approvals = rec.approvals.map(normalizeApprovalCard);
+    if (Array.isArray(rec.cards)) copy.cards = rec.cards.map(normalizeApprovalCard);
+    if (Array.isArray(rec.items)) copy.items = rec.items.map(normalizeApprovalCard);
+    return copy;
+  }
+  return info;
+}
+
 export async function decideV3Approval(
   approvalId: string,
   body: {
     decision: string;
-    resolvedBy?: string;
-    resolvedRole?: string;
-    expectedRequestBinding?: string;
+    resolvedBy?: string | undefined;
+    resolvedRole?: string | undefined;
+    expectedRequestBinding?: string | undefined;
   },
   opts?: V3RequestOptions,
 ): Promise<V3ApprovalCard> {
-  const data = await v3Json<unknown>(
-    `/api/v3/approvals/${encodeURIComponent(approvalId)}/decide`,
-    {
-      method: "POST",
-      body: JSON.stringify(body),
-    },
-    opts,
-  );
-  const payload =
-    data && typeof data === "object" && "approval" in (data as Record<string, unknown>)
-      ? (data as Record<string, unknown>).approval
-      : data;
-  return normalizeApprovalCard(payload);
+  try {
+    const data = await v3Json<unknown>(
+      `/api/v3/approvals/${encodeURIComponent(approvalId)}/decide`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      opts,
+    );
+    const payload =
+      data && typeof data === "object" && "approval" in (data as Record<string, unknown>)
+        ? (data as Record<string, unknown>).approval
+        : data;
+    return normalizeApprovalCard(payload);
+  } catch (err) {
+    if (
+      err instanceof V3GatewayError &&
+      (err.status === 409 || err.status === 410) &&
+      err.details &&
+      typeof err.details === "object"
+    ) {
+      const detailsRec = err.details as Record<string, unknown>;
+      if (detailsRec.approval && typeof detailsRec.approval === "object") {
+        err.details = {
+          ...detailsRec,
+          approval: normalizeApprovalCard(detailsRec.approval),
+        };
+      }
+    }
+    throw err;
+  }
 }
 
 export function subscribeApprovalCards(
   sessionKey: string,
   onEvent: (ev: { action: string; approval: V3ApprovalCard }) => void,
   opts?: {
-    onResync?: (info: unknown) => void;
-    onError?: (err: unknown) => void;
-    initialLastEventId?: string;
-    signal?: AbortSignal;
-    fetchImpl?: typeof fetch;
-    baseUrl?: string;
+    onOpen?: (() => void) | undefined;
+    onResync?: ((info: unknown) => void) | undefined;
+    onError?: ((err: unknown) => void) | undefined;
+    initialLastEventId?: string | undefined;
+    signal?: AbortSignal | undefined;
+    fetchImpl?: typeof fetch | undefined;
+    baseUrl?: string | undefined;
   },
 ): () => void {
   const qs = sessionKey ? `?sessionKey=${encodeURIComponent(sessionKey)}` : "";
   return subscribeResumableSse(`/api/v3/approvals/stream${qs}`, {
-    ...opts,
+    ...(opts?.onOpen ? { onOpen: opts.onOpen } : {}),
+    ...(opts?.onResync
+      ? {
+          onResync: (info: unknown) => {
+            opts.onResync?.(normalizeApprovalResyncPayload(info));
+          },
+        }
+      : {}),
+    ...(opts?.onError ? { onError: opts.onError } : {}),
+    ...(opts?.initialLastEventId !== undefined ? { initialLastEventId: opts.initialLastEventId } : {}),
+    ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
+    ...(opts?.fetchImpl !== undefined ? { fetchImpl: opts.fetchImpl } : {}),
+    ...(opts?.baseUrl !== undefined ? { baseUrl: opts.baseUrl } : {}),
     onEvent: (ev) => {
       if (!ev.data || typeof ev.data !== "object") return;
       const rec = ev.data as Record<string, unknown>;
@@ -1830,9 +1962,22 @@ export async function getV3Room(
     { method: "GET" },
     opts,
   );
-  if (data && typeof data === "object" && "room" in (data as Record<string, unknown>)) {
+  if (data && typeof data === "object") {
     const rec = data as Record<string, unknown>;
-    return normalizeGroupRoom(rec.room, Array.isArray(rec.members) ? rec.members : undefined);
+    const rawRoom = "room" in rec ? rec.room : data;
+    const roomObj = rawRoom && typeof rawRoom === "object" ? (rawRoom as Record<string, unknown>) : {};
+    const base = normalizeGroupRoom(rawRoom, Array.isArray(rec.members) ? rec.members : undefined);
+    const activeWakeups =
+      normalizeActiveWakeups(rec.activeWakeups ?? rec.active_wakeups) ??
+      normalizeActiveWakeups(roomObj.activeWakeups ?? roomObj.active_wakeups);
+    const recentWakeupOutcomes =
+      normalizeRecentWakeupOutcomes(rec.recentWakeupOutcomes ?? rec.recent_wakeup_outcomes) ??
+      normalizeRecentWakeupOutcomes(roomObj.recentWakeupOutcomes ?? roomObj.recent_wakeup_outcomes);
+    return {
+      ...base,
+      ...(activeWakeups !== undefined ? { activeWakeups } : {}),
+      ...(recentWakeupOutcomes !== undefined ? { recentWakeupOutcomes } : {}),
+    };
   }
   return normalizeGroupRoom(data);
 }
@@ -1985,41 +2130,61 @@ export async function removeV3RoomMember(
 /** Update lightweight room settings. `PATCH /api/v3/rooms/:roomId`. */
 export async function updateV3Room(
   roomId: string,
-  patch: { title?: string; replyPolicy?: string; maxAgentHops?: number },
+  patch: {
+    title?: string | undefined;
+    replyPolicy?: string | undefined;
+    unmentionedPolicy?: V3GroupRoom["unmentionedPolicy"] | undefined;
+    maxAgentHops?: number | undefined;
+    leaderMemberId?: string | null | undefined;
+    allowAgentMentions?: boolean | undefined;
+  },
   opts?: V3RequestOptions,
 ): Promise<V3GroupRoom> {
   const body: Record<string, unknown> = {};
   if (typeof patch.title === "string") body.title = patch.title;
   if (typeof patch.replyPolicy === "string") body.replyPolicy = patch.replyPolicy;
+  if (typeof patch.unmentionedPolicy === "string") {
+    body.unmentionedPolicy = patch.unmentionedPolicy;
+    if (body.replyPolicy === undefined) body.replyPolicy = patch.unmentionedPolicy;
+  }
   if (typeof patch.maxAgentHops === "number" && Number.isFinite(patch.maxAgentHops)) {
     body.maxAgentHops = patch.maxAgentHops;
+  }
+  if (patch.leaderMemberId !== undefined) {
+    body.leaderMemberId = patch.leaderMemberId;
+  }
+  if (typeof patch.allowAgentMentions === "boolean") {
+    body.allowAgentMentions = patch.allowAgentMentions;
   }
   const data = await v3JsonMaybeEmpty<unknown>(
     `/api/v3/rooms/${encodeURIComponent(roomId)}`,
     { method: "PATCH", body: JSON.stringify(body) },
     opts,
   );
-  const payload =
-    data && typeof data === "object" && "room" in (data as Record<string, unknown>)
-      ? (data as Record<string, unknown>).room
-      : data;
-  return normalizeGroupRoom(payload ?? { roomId, ...body });
+  const rec = (data && typeof data === "object" ? data : null) as Record<string, unknown> | null;
+  const payload = rec && "room" in rec ? rec.room : data;
+  return normalizeGroupRoom(
+    payload ?? { roomId, ...body },
+    rec && Array.isArray(rec.members) ? rec.members : undefined,
+  );
 }
 
 /** Archive / delete a group room. `DELETE /api/v3/rooms/:roomId`. */
 export async function deleteV3Room(
   roomId: string,
   opts?: V3RequestOptions,
-): Promise<{ deleted: boolean; roomId: string }> {
+): Promise<{ deleted: boolean; archived: boolean; roomId: string }> {
   const data = await v3JsonMaybeEmpty<unknown>(
     `/api/v3/rooms/${encodeURIComponent(roomId)}`,
     { method: "DELETE" },
     opts,
   );
   const rec = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
+  const archived = rec.archived === true;
   const rawDeleted = rec.deleted ?? rec.removed ?? rec.ok;
   return {
-    deleted: rawDeleted === undefined ? true : Boolean(rawDeleted),
+    deleted: archived ? true : rawDeleted === undefined ? true : Boolean(rawDeleted),
+    archived,
     roomId: asString(rec.roomId ?? rec.room_id, roomId),
   };
 }
@@ -2072,9 +2237,12 @@ export async function fetchV3KanbanBoard(opts?: V3RequestOptions): Promise<V3Kan
 export async function createV3Task(
   input: {
     title: string;
-    description?: string;
-    assigneeBotId?: string;
-    priority?: number;
+    description?: string | undefined;
+    assigneeBotId?: string | undefined;
+    priority?: number | undefined;
+    roomId?: string | undefined;
+    originKind?: string | undefined;
+    originId?: string | undefined;
   },
   opts?: V3RequestOptions,
 ): Promise<V3TaskItem> {
@@ -2084,6 +2252,9 @@ export async function createV3Task(
   }
   const description = input.description?.trim();
   const assigneeBotId = input.assigneeBotId?.trim();
+  const roomId = input.roomId?.trim();
+  const originKind = input.originKind?.trim();
+  const originId = input.originId?.trim();
   const payloadBody: Record<string, unknown> = {
     title,
     ...(description ? { spec: description, description } : {}),
@@ -2091,9 +2262,60 @@ export async function createV3Task(
     ...(typeof input.priority === "number" && Number.isFinite(input.priority)
       ? { priority: input.priority }
       : {}),
+    ...(roomId ? { roomId } : {}),
+    ...(originKind ? { originKind } : {}),
+    ...(originId ? { originId } : {}),
   };
   const data = await v3Json<unknown>(
     "/api/v3/tasks",
+    {
+      method: "POST",
+      body: JSON.stringify(payloadBody),
+    },
+    opts,
+  );
+  const payload =
+    data && typeof data === "object" && "task" in (data as Record<string, unknown>)
+      ? (data as Record<string, unknown>).task
+      : data;
+  return normalizeTaskItem(payload);
+}
+
+/** Submit a task for review so the gateway records a valid `submission_id`. `POST /api/v3/tasks/:taskId/submit`. */
+export async function submitV3Task(
+  taskId: string,
+  body: {
+    workerId?: string | undefined;
+    expectedRowVersion?: number | undefined;
+    submissionId?: string | undefined;
+    summary?: string | undefined;
+    deliverables?: readonly unknown[] | undefined;
+    conclusions?: readonly unknown[] | undefined;
+  } = {},
+  opts?: V3RequestOptions,
+): Promise<V3TaskItem> {
+  const submissionId =
+    typeof body.submissionId === "string" && body.submissionId.trim()
+      ? body.submissionId.trim()
+      : `sub_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  const summary =
+    typeof body.summary === "string" && body.summary.trim()
+      ? body.summary.trim()
+      : "Submitted for review";
+  const payloadBody: Record<string, unknown> = {
+    submissionId,
+    summary,
+    ...(typeof body.workerId === "string" && body.workerId.trim()
+      ? { workerId: body.workerId.trim() }
+      : {}),
+    ...(typeof body.expectedRowVersion === "number" && Number.isFinite(body.expectedRowVersion)
+      ? { expectedRowVersion: body.expectedRowVersion }
+      : {}),
+    ...(Array.isArray(body.deliverables) ? { deliverables: body.deliverables } : {}),
+    ...(Array.isArray(body.conclusions) ? { conclusions: body.conclusions } : {}),
+  };
+  const data = await v3Json<unknown>(
+    `/api/v3/tasks/${encodeURIComponent(taskId)}/submit`,
     {
       method: "POST",
       body: JSON.stringify(payloadBody),
