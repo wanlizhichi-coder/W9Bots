@@ -668,7 +668,7 @@ test("outbox respects { skipped: true } sentinel, rewrites legacy unredacted fil
           botContext: {},
           createdAt: new Date(fakeNow).toISOString(),
           attempts: 0,
-          nextAttemptAt: fakeNow + 500,
+          nextAttemptAt: fakeNow + 60_000,
           lastError: "err sk-legacy-999999",
         },
       ],
@@ -692,13 +692,12 @@ test("outbox respects { skipped: true } sentinel, rewrites legacy unredacted fil
   t.after(() => outbox.dispose());
 
   await outbox.restore();
+  // Invoke processDue() immediately before any 0ms macrotask timer scheduled by restore() can fire.
+  // 2) { skipped: true } leaves entry untouched AND defers timer (no 0ms hot-spin!)
+  const skippedRes = await outbox.processDue();
   const rewritten = await fsp.readFile(outboxFile, "utf8");
   assert.equal(rewritten.includes("sk-legacy-"), false);
   assert.match(rewritten, /\[REDACTED\]/);
-
-  // 2) { skipped: true } leaves entry untouched AND defers timer (no 0ms hot-spin!)
-  fakeNow += 1000;
-  const skippedRes = await outbox.processDue();
   assert.deepEqual(skippedRes, { attempted: 1, delivered: 0, failed: 0, dropped: 0 });
   assert.equal(outbox.status().pendingCount, 1);
   assert.equal(outbox.status().entries[0].attempts, 0);

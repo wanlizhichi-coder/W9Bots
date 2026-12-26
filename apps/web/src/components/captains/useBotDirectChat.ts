@@ -146,7 +146,7 @@ export interface BotDirectChatController {
   readonly gatewayError: string | null;
   readonly models: ReadonlyArray<FastBotModelOption>;
   readonly selectedModel: string;
-  readonly setSelectedModel: (modelId: string) => void;
+  readonly setSelectedModel: (modelId: string, providerInstanceId?: string) => void;
   readonly memory: ReadonlyArray<string>;
   readonly addMemoryFact: (fact: string) => Promise<void>;
   readonly removeMemoryFact: (index: number) => Promise<void>;
@@ -823,16 +823,20 @@ export function useBotDirectChat(params: {
   }, [active, workers]);
 
   const setSelectedModel = useCallback(
-    (modelId: string) => {
+    (modelId: string, providerInstanceId?: string) => {
       if (!botKey || !modelId || isDisallowedBotModel(modelId)) return;
       const targetBotKey = botKey;
       const prevModel = selectedModelRef.current;
-      if (modelId === prevModel) return;
+      const cleanProvider = providerInstanceId?.trim() || "";
+      if (modelId === prevModel && !cleanProvider) return;
       const updateGen = ++modelUpdateGenRef.current;
       selectedModelRef.current = modelId;
       setSelectedModelState(modelId);
       writeBotStateSwrCache(targetBotKey, { selectedModel: modelId });
-      void updateBotChatSettings(targetBotKey, { model: modelId }).catch((err) => {
+      void updateBotChatSettings(targetBotKey, {
+        model: modelId,
+        ...(cleanProvider ? { providerInstanceId: cleanProvider } : {}),
+      }).catch((err) => {
         const detail =
           err instanceof Error && err.message.trim() ? err.message.trim() : "对话服务已离线";
         if (
@@ -1425,7 +1429,7 @@ export function useBotDirectChat(params: {
             {
               id: `evt_blocked_${Date.now()}`,
               role: "assistant",
-              content: "⚠️ 模型 `fable 5.2` 已被全局规则禁用，请在上方模型菜单改选其他模型后再发送。",
+              content: "⚠️ 模型 `fable 5.2` 已被全局规则禁用，请在输入框模型菜单改选其他模型后再发送。",
               createdAt: nowIso,
             },
           ];
@@ -1579,6 +1583,9 @@ export function useBotDirectChat(params: {
               ? { contextImages: liveBrowser.contextImages }
               : {}),
             model: effectiveModel,
+            ...(input.modelSelection?.instanceId
+              ? { providerInstanceId: input.modelSelection.instanceId }
+              : {}),
             ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
             botContext,
             signal: ctrl.signal,

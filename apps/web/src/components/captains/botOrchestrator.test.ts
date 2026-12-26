@@ -730,8 +730,10 @@ function makeSubagent(overrides: Partial<BotSubagentRecord> = {}): BotSubagentRe
 }
 
 describe("DEFAULT_FAST_BOT_MODELS", () => {
-  it("exposes all 6 models (including gemini-4-neon) with supportsTools enabled", () => {
-    expect(DEFAULT_FAST_BOT_MODELS).toHaveLength(6);
+  it("exposes all 8 curated models (including gpt-6.3-astra, claude-opus-5-6, gemini-4-neon) with supportsTools enabled", () => {
+    expect(DEFAULT_FAST_BOT_MODELS).toHaveLength(8);
+    expect(DEFAULT_FAST_BOT_MODELS.some((model) => model.id === "gpt-6.3-astra")).toBe(true);
+    expect(DEFAULT_FAST_BOT_MODELS.some((model) => model.id === "claude-opus-5-6")).toBe(true);
     expect(DEFAULT_FAST_BOT_MODELS.some((model) => model.id === "gemini-4-neon")).toBe(true);
     expect(DEFAULT_FAST_BOT_MODELS.every((model) => model.supportsTools === true)).toBe(true);
   });

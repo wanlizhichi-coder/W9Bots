@@ -8522,6 +8522,26 @@ test("resolveT3ThreadModelConfig & t3CliBridge.configureThread align Bot T3 home
         model: "gemini-4-neon",
       },
     );
+
+    // Explicit providerInstanceId from native composer picker is preserved (e.g. gpt-6.3-astra / codex)
+    const astraRes = await fetch(`http://127.0.0.1:${port}/api/bots/${encodeURIComponent(botKey)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.3-astra", providerInstanceId: "codex" }),
+    });
+    assert.equal(astraRes.status, 200);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(cfgCalls.length, 2);
+    assert.deepEqual(
+      {
+        provider: cfgCalls[1].provider,
+        model: cfgCalls[1].model,
+      },
+      {
+        provider: "codex",
+        model: "gpt-6.3-astra",
+      },
+    );
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(dir, { recursive: true, force: true });

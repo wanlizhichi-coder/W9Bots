@@ -6,9 +6,11 @@ export interface FastBotModelOption {
 }
 
 export const DEFAULT_FAST_BOT_MODELS: ReadonlyArray<FastBotModelOption> = [
+  { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", tag: "旗舰 · 强推理", supportsTools: true },
   { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", tag: "推荐 · 秒回", supportsTools: true },
   { id: "gpt-6.1-sol", label: "GPT-6.1 Sol", tag: "极速", supportsTools: true },
   { id: "gpt-5.6-luna", label: "GPT-5.6 Luna", tag: "轻量", supportsTools: true },
+  { id: "claude-opus-5-6", label: "Claude Opus 5.6", tag: "旗舰 · 深度", supportsTools: true },
   { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", tag: "自然对话", supportsTools: true },
   { id: "gemini-4-neon", label: "Gemini 4 Neon", tag: "多模态 · 强推理", supportsTools: true },
   { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite", tag: "超轻", supportsTools: true },
@@ -371,6 +373,7 @@ export async function updateBotChatSettings(
   botKey: string,
   patch: {
     model?: string;
+    providerInstanceId?: string;
     memory?: ReadonlyArray<string>;
     addMemory?: string;
     name?: string;
@@ -1166,6 +1169,7 @@ export async function streamBotChat(
     readonly images?: ReadonlyArray<BotChatOutgoingImage>;
     readonly contextImages?: ReadonlyArray<BotChatOutgoingImage>;
     readonly model?: string;
+    readonly providerInstanceId?: string;
     readonly reasoningEffort?: string;
     readonly botContext: BotChatContextPayload;
     readonly signal?: AbortSignal;
@@ -1199,6 +1203,7 @@ export async function streamBotChat(
             ? { contextImages: input.contextImages }
             : {}),
           ...(input.model ? { model: input.model } : {}),
+          ...(input.providerInstanceId ? { providerInstanceId: input.providerInstanceId } : {}),
           ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
           botContext: input.botContext,
         }),

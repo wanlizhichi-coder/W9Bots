@@ -119,9 +119,11 @@ const CONTEXT_WINDOW_MESSAGES = 24;
 const MAX_INLINE_HISTORY_IMAGES = 4;
 
 export const FAST_MODELS = [
+  { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", tag: "旗舰 · 强推理", supportsTools: true },
   { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", tag: "推荐 · 秒回", supportsTools: true },
   { id: "gpt-6.1-sol", label: "GPT-6.1 Sol", tag: "极速", supportsTools: true },
   { id: "gpt-5.6-luna", label: "GPT-5.6 Luna", tag: "轻量", supportsTools: true },
+  { id: "claude-opus-5-6", label: "Claude Opus 5.6", tag: "旗舰 · 深度", supportsTools: true },
   { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", tag: "自然对话", supportsTools: true },
   { id: "gemini-4-neon", label: "Gemini 4 Neon", tag: "多模态 · 强推理", supportsTools: true },
   { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite", tag: "超轻", supportsTools: true },
@@ -3230,11 +3232,24 @@ export function createGatewayServer(options = {}) {
   const syncHomeThreadModelConfig = async (
     targetBotKey,
     modelId,
-    { force = false, timeoutMs = 4000 } = {},
+    { force = false, timeoutMs = 4000, providerInstanceId = "" } = {},
   ) => {
     const home = parseBotKey(targetBotKey);
     if (!home) return { ok: false, skipped: "invalid_bot_key" };
-    const cfg = resolveT3ThreadModelConfig(modelId);
+    const cleanModel = typeof modelId === "string" ? modelId.trim() : "";
+    if (!cleanModel || isDisallowedModel(cleanModel)) {
+      return { ok: false, skipped: "disallowed_or_empty_model" };
+    }
+    const cleanProvider =
+      typeof providerInstanceId === "string" && /^[a-zA-Z0-9._-]{1,64}$/.test(providerInstanceId.trim())
+        ? providerInstanceId.trim()
+        : "";
+    // Never route Claude through antigravity even if explicitly sent; otherwise trust the exact
+    // native T3 provider instance selected by the user, falling back to slug-based inference.
+    const cfg =
+      cleanProvider && !(cleanModel.toLowerCase().startsWith("claude-") && cleanProvider === "antigravity")
+        ? { provider: cleanProvider, model: cleanModel }
+        : resolveT3ThreadModelConfig(cleanModel);
     if (!cfg) return { ok: false, skipped: "unmapped_model" };
     const sig = `${cfg.provider}:${cfg.model}`;
     if (!force && syncedHomeModelByBotKey.get(targetBotKey) === sig) {
@@ -5024,6 +5039,9 @@ export function createGatewayServer(options = {}) {
             const bot = await loadBot(botKey, customDataDir);
             previousMemory = Array.isArray(bot.memory) ? bot.memory.slice() : [];
             if (typeof body.model === "string" && body.model.trim()) bot.model = body.model.trim();
+            if (typeof body.providerInstanceId === "string" && body.providerInstanceId.trim()) {
+              bot.providerInstanceId = body.providerInstanceId.trim();
+            }
             if (typeof body.name === "string") bot.name = body.name;
             if (typeof body.role === "string") bot.role = body.role;
             if (Array.isArray(body.memory)) {
@@ -5055,7 +5073,14 @@ export function createGatewayServer(options = {}) {
         // Sync native T3 home thread model whenever the user changes the Bot's model (best-effort, non-blocking).
         if (typeof body.model === "string" && body.model.trim()) {
           syncedHomeModelByBotKey.delete(botKey);
-          void syncHomeThreadModelConfig(botKey, updated.model, { force: true, timeoutMs: 6000 });
+          void syncHomeThreadModelConfig(botKey, updated.model, {
+            force: true,
+            timeoutMs: 6000,
+            providerInstanceId:
+              typeof body.providerInstanceId === "string"
+                ? body.providerInstanceId.trim()
+                : updated.providerInstanceId || "",
+          });
         }
         sendJson(req, res, 200, { bot: updated });
         return;
@@ -5393,7 +5418,12 @@ export function createGatewayServer(options = {}) {
           typeof body.model === "string" && body.model.trim() && !isDisallowedModel(body.model)
             ? body.model.trim()
             : "";
+        const requestedProviderInstanceId =
+          typeof body.providerInstanceId === "string" && body.providerInstanceId.trim()
+            ? body.providerInstanceId.trim()
+            : "";
         const chosenModel = requestedModel || preBot.model || DEFAULT_MODEL;
+        const chosenProviderInstanceId = requestedProviderInstanceId || preBot.providerInstanceId || "";
         const supportsTools = modelSupportsTools(chosenModel);
         const reasoningEffort = normalizeReasoningEffort(chosenModel, body.reasoningEffort);
 
@@ -5442,6 +5472,7 @@ export function createGatewayServer(options = {}) {
             if (typeof botContext.name === "string" && botContext.name) bot.name = botContext.name;
             if (typeof botContext.role === "string") bot.role = botContext.role;
             if (requestedModel) bot.model = requestedModel;
+            if (requestedProviderInstanceId) bot.providerInstanceId = requestedProviderInstanceId;
             bot.messages.push({ ...userMessage });
             const saved = await persistBot(bot);
             mirrorMessageToV3(botKey, userMessage);
@@ -6185,7 +6216,10 @@ export function createGatewayServer(options = {}) {
                   try {
                     // Align T3 home thread provider/model with the Bot's active model before dispatch
                     // (0ms cache hit once synced; prevents stale Codex capacity errors after switching).
-                    await syncHomeThreadModelConfig(botKey, chosenModel, { timeoutMs: 3000 });
+                    await syncHomeThreadModelConfig(botKey, chosenModel, {
+                      timeoutMs: 3000,
+                      providerInstanceId: chosenProviderInstanceId,
+                    });
                     const sendRes = await sendExec({
                       environmentId: home.environmentId,
                       threadId: home.threadId,
