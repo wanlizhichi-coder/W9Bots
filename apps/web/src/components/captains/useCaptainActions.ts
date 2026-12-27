@@ -53,8 +53,35 @@ export interface NewCaptain extends NamedTraits {
 
 const QUIET = { reportFailure: false } as const;
 
-const membersOf = (groupId: string) =>
-  readThreadShells().filter((thread) => thread.group?.id === groupId);
+// [B04-001] Scope crew lookups to the captain's own machine and to live threads:
+// two environments can reuse the same group id, and deleted rows must never be
+// rewritten by a regroup on this machine.
+const membersOf = (groupId: string, environmentId: EnvironmentId) =>
+  readThreadShells().filter(
+    (thread) =>
+      thread.environmentId === environmentId &&
+      thread.deletedAt === null &&
+      thread.group?.id === groupId,
+  );
+
+/** Live members of a sidebar section, isolated to the environments the section actually spans. */
+const sectionMembers = (section: Section) => {
+  const ids = new Set(
+    section.threads.flatMap((thread) => thread.group?.id ?? []).concat(section.group?.id ?? []),
+  );
+  const environmentIds = new Set<EnvironmentId>();
+  for (const thread of section.threads) environmentIds.add(thread.environmentId);
+  for (const captain of section.captains) {
+    environmentIds.add(captain.thread.environmentId);
+    for (const worker of captain.workers) environmentIds.add(worker.environmentId);
+  }
+  return readThreadShells().filter(
+    (thread) =>
+      thread.deletedAt === null &&
+      environmentIds.has(thread.environmentId) &&
+      ids.has(thread.group?.id ?? ""),
+  );
+};
 
 export function useCaptainActions() {
   const m = useMessages();
@@ -121,7 +148,9 @@ export function useCaptainActions() {
   /** Writes a captain's group to it and its crew, so every client names the group alike. */
   const writeCaptain = (thread: Thread, traits: NamedTraits) => {
     const group = captainGroup(thread.id, traits);
-    const crew = membersOf(group.id).filter((member) => member.id !== thread.id);
+    const crew = membersOf(group.id, thread.environmentId).filter(
+      (member) => member.id !== thread.id,
+    );
     return regroup([thread, ...crew].map((member) => ({ thread: member, group })));
   };
 
@@ -314,10 +343,7 @@ export function useCaptainActions() {
 
   /** Renames or recolors a section for every member, also those a filter or the archive hides. */
   const editSection = async (section: Section, name: string, icon: ThreadGroup["icon"]) => {
-    const ids = new Set(
-      section.threads.flatMap((thread) => thread.group?.id ?? []).concat(section.group?.id ?? []),
-    );
-    const members = readThreadShells().filter((thread) => ids.has(thread.group?.id ?? ""));
+    const members = sectionMembers(section);
     const moved = await regroup(
       members.map((thread) => ({
         thread,
@@ -331,10 +357,7 @@ export function useCaptainActions() {
   };
 
   const dissolveSection = async (section: Section) => {
-    const ids = new Set(
-      section.threads.flatMap((thread) => thread.group?.id ?? []).concat(section.group?.id ?? []),
-    );
-    const members = readThreadShells().filter((thread) => ids.has(thread.group?.id ?? ""));
+    const members = sectionMembers(section);
     const moved = await moveThreads(members, null);
     for (const captain of section.captains)
       await placeCaptain(captain, { tile: false, section: null });
@@ -342,17 +365,27 @@ export function useCaptainActions() {
   };
 
   /** Turns a captain into an ordinary thread, in a plain group with its crew if it has one. */
-  const retire = async (captain: Captain) => {
+  const retire = async (captain: Captain): Promise<boolean> => {
     const { thread } = captain;
-    const members = membersOf(thread.group!.id);
-    const group =
-      members.length > 1 ? { ...thread.group!, id: randomUUID(), name: thread.title } : null;
-    if (!(await regroup(members.map((member) => ({ thread: member, group }))))) return;
+    const currentGroup = thread.group ?? null;
+    if (currentGroup) {
+      const members = membersOf(currentGroup.id, thread.environmentId);
+      // Always include the captain itself even if its shell is not in the live list.
+      const roster = members.some((member) => member.id === thread.id)
+        ? members
+        : [thread, ...members];
+      const group =
+        roster.length > 1 ? { ...currentGroup, id: randomUUID(), name: thread.title } : null;
+      if (!(await regroup(roster.map((member) => ({ thread: member, group }))))) return false;
+    }
     await setPinned(thread, false);
-    await setAutoSettle({
-      environmentId: thread.environmentId,
-      input: { threadId: thread.id, enabled: true },
-    });
+    return landed(
+      "Bot 空闲后可能自动结束",
+      await setAutoSettle({
+        environmentId: thread.environmentId,
+        input: { threadId: thread.id, enabled: true },
+      }),
+    );
   };
 
   const onTask = (

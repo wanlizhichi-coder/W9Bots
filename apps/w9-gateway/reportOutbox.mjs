@@ -32,6 +32,9 @@ const DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_ERROR_LENGTH = 500;
+// [B07-002] Bound the in-memory id bookkeeping so a long-lived gateway process
+// cannot grow `knownDiskIds` / `removedIds` without limit.
+const DEFAULT_MAX_TRACKED_IDS = 4096;
 
 const RUNNING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const ATTENTION_MAX_AGE_MS = 72 * 60 * 60 * 1000;
@@ -144,6 +147,10 @@ export function createReportOutbox(options = {}) {
     Math.floor(normalizePositiveNumber(options.maxAttempts, DEFAULT_MAX_ATTEMPTS)),
   );
   const maxAgeMs = normalizePositiveNumber(options.maxAgeMs, DEFAULT_MAX_AGE_MS);
+  const maxTrackedIds = Math.max(
+    1,
+    Math.floor(normalizePositiveNumber(options.maxTrackedIds, DEFAULT_MAX_TRACKED_IDS)),
+  );
   const nowFn = typeof options.nowFn === "function" ? options.nowFn : () => Date.now();
   // Injectable timers keep retry scheduling deterministic in tests (defaults to the real event loop).
   const setTimeoutFn =
@@ -173,6 +180,22 @@ export function createReportOutbox(options = {}) {
   let lockTail = Promise.resolve();
   const knownDiskIds = new Set();
   const removedIds = new Set();
+
+  /** [B07-002] Insertion-ordered bounded set: evicts the oldest id past `maxTrackedIds`. */
+  function rememberBoundedId(set, id) {
+    if (typeof id !== "string" || !id) return;
+    if (set.has(id)) {
+      set.delete(id);
+      set.add(id);
+      return;
+    }
+    set.add(id);
+    while (set.size > maxTrackedIds) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  }
 
   async function acquireFileLock() {
     await fsp.mkdir(dataDir, { recursive: true });
@@ -209,11 +232,15 @@ export function createReportOutbox(options = {}) {
       if (!raw || typeof raw !== "object") continue;
       const id = typeof raw.reportId === "string" ? raw.reportId.trim() : "";
       if (!id) continue;
+      // [B07-001] Never resurrect dirty entries (missing a valid botKey) from disk,
+      // and never bring back entries this instance already delivered/dropped.
+      const botKey = typeof raw.botKey === "string" ? raw.botKey.trim() : "";
+      if (!botKey) continue;
       if (!knownDiskIds.has(id) && !removedIds.has(id) && !items.has(id)) {
         const now = nowFn();
         items.set(id, {
           reportId: id,
-          botKey: typeof raw.botKey === "string" ? raw.botKey.trim() : "",
+          botKey,
           eventKind: typeof raw.eventKind === "string" ? raw.eventKind.trim() : "",
           worker: normalizeObjectField(raw.worker, redact),
           botContext: normalizeObjectField(raw.botContext, redact),
@@ -231,7 +258,7 @@ export function createReportOutbox(options = {}) {
               : null,
         });
       }
-      knownDiskIds.add(id);
+      rememberBoundedId(knownDiskIds, id);
     }
   }
 
@@ -281,7 +308,7 @@ export function createReportOutbox(options = {}) {
         throw err;
       }
     } finally {
-      for (const id of items.keys()) knownDiskIds.add(id);
+      for (const id of items.keys()) rememberBoundedId(knownDiskIds, id);
       await release();
     }
   }
@@ -394,10 +421,12 @@ export function createReportOutbox(options = {}) {
       };
 
       items.set(reportId, stored);
+      const wasRemoved = removedIds.delete(reportId);
       try {
         await persistUnlocked();
       } catch (err) {
         items.delete(reportId);
+        if (wasRemoved) rememberBoundedId(removedIds, reportId);
         throw err;
       }
       return cloneItem(stored);
@@ -438,11 +467,14 @@ export function createReportOutbox(options = {}) {
       const prev = items.get(id);
       if (!prev) return false;
       items.delete(id);
-      removedIds.add(id);
+      rememberBoundedId(removedIds, id);
       try {
         await persistUnlocked();
       } catch (err) {
         items.set(id, prev);
+        // [B07-002] Roll back the tombstone too, otherwise a failed persist would
+        // leave the still-pending entry marked as removed in memory.
+        removedIds.delete(id);
         throw err;
       }
       deferredUntil.delete(id);
@@ -480,12 +512,14 @@ export function createReportOutbox(options = {}) {
       if (item.attempts >= maxAttempts || ageMs >= maxAgeMs) {
         const reason = item.attempts >= maxAttempts ? "max_attempts" : "max_age";
         items.delete(id);
-        removedIds.add(id);
+        rememberBoundedId(removedIds, id);
         try {
           await persistUnlocked();
         } catch (err) {
           Object.assign(item, prevSnapshot);
           items.set(id, item);
+          // [B07-002] Roll back the tombstone alongside the in-memory item.
+          removedIds.delete(id);
           throw err;
         }
         logger?.warn?.(
@@ -750,6 +784,8 @@ export function createReportOutbox(options = {}) {
     return {
       pendingCount: items.size,
       inFlightCount: inFlight.size,
+      knownDiskIdCount: knownDiskIds.size,
+      removedIdCount: removedIds.size,
       entries,
     };
   }

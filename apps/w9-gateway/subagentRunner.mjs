@@ -964,6 +964,11 @@ export function createSubagentManager(options = {}) {
   const requestedGraceMs = Number(options.timeoutGraceMs ?? 5000);
   const graceMs =
     Number.isFinite(requestedGraceMs) && requestedGraceMs >= 0 ? requestedGraceMs : 5000;
+  const requestedExitFallbackMs = Number(options.exitFallbackMs ?? 250);
+  const exitFallbackMs =
+    Number.isFinite(requestedExitFallbackMs) && requestedExitFallbackMs >= 0
+      ? requestedExitFallbackMs
+      : 250;
   const requestedMinTimeoutMs = Number(options.minTimeoutMs ?? 15000);
   const minTimeoutMs =
     Number.isFinite(requestedMinTimeoutMs) && requestedMinTimeoutMs > 0
@@ -1182,6 +1187,26 @@ export function createSubagentManager(options = {}) {
     ctx.remoteCleanupTimer.unref?.();
   }
 
+  /**
+   * [B07-006] A throwing/throwing-like observer callback must never abort `run(ctx)`:
+   * an exception here used to leak `active` / `activeSubagentIds` slots and hang
+   * `ctx.promise` forever. Isolate and log it instead.
+   */
+  function emitState(ctx) {
+    if (typeof options.onState !== "function") return;
+    try {
+      options.onState({ ...ctx.record });
+    } catch (err) {
+      try {
+        warnFn(
+          `[W9 subagent] onState callback failed for ${ctx.record.subagentId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } catch {
+        // Warning sinks must never break the runner either.
+      }
+    }
+  }
+
   function finish(ctx, status, data = {}) {
     if (ctx.settled) return;
     ctx.settled = true;
@@ -1223,7 +1248,7 @@ export function createSubagentManager(options = {}) {
   async function run(ctx) {
     ctx.record.status = "running";
     ctx.record.updatedAt = new Date().toISOString();
-    options.onState?.({ ...ctx.record });
+    emitState(ctx);
     const timeout = normalizedTimeout(ctx.input, minTimeoutMs);
     ctx.record.timeoutSec = timeout.sec;
     ctx.timer = setTimeout(() => {
@@ -1236,6 +1261,7 @@ export function createSubagentManager(options = {}) {
       remoteCleanup(ctx);
       scheduleKill(ctx, true);
     }, timeout.ms);
+    ctx.timer.unref?.();
     try {
       let result;
       if (executor)
@@ -1259,14 +1285,52 @@ export function createSubagentManager(options = {}) {
         ctx.record.pgid =
           ctx.spec.target?.mode === "local" && ctx.child.pid ? -ctx.child.pid : undefined;
         ctx.record.updatedAt = new Date().toISOString();
-        options.onState?.({ ...ctx.record });
+        emitState(ctx);
         ctx.child.stdout?.on("data", (chunk) => appendCapture(ctx, "stdout", chunk));
         ctx.child.stderr?.on("data", (chunk) => appendCapture(ctx, "stderr", chunk));
         result = await new Promise((resolve, reject) => {
-          ctx.child.once("error", reject);
-          ctx.child.once("close", (code, signal) => {
+          let settled = false;
+          let exitInfo = null;
+          let exitFallbackTimer = null;
+          const finalize = (code, signal) => {
+            if (settled) return;
+            settled = true;
+            if (exitFallbackTimer) {
+              clearTimeout(exitFallbackTimer);
+              exitFallbackTimer = null;
+            }
             flushCapture(ctx);
             resolve({ exitCode: code, signal });
+          };
+          ctx.child.once("error", (err) => {
+            if (settled) return;
+            settled = true;
+            if (exitFallbackTimer) {
+              clearTimeout(exitFallbackTimer);
+              exitFallbackTimer = null;
+            }
+            reject(err);
+          });
+          ctx.child.once("close", (code, signal) => finalize(code, signal));
+          // [B07-006] "close" only fires once every stdio pipe is closed. If the child exited
+          // (or was SIGKILLed) while a grandchild still holds stdout/stderr open, fall back to
+          // the "exit" event so the slot is always reclaimed via finish().
+          ctx.child.once("exit", (code, signal) => {
+            exitInfo = { code, signal };
+            if (settled || exitFallbackTimer) return;
+            exitFallbackTimer = setTimeout(() => {
+              exitFallbackTimer = null;
+              if (settled) return;
+              try {
+                ctx.child?.stdout?.destroy?.();
+                ctx.child?.stderr?.destroy?.();
+                ctx.child?.stdin?.destroy?.();
+              } catch {
+                /* best-effort */
+              }
+              finalize(exitInfo?.code ?? null, exitInfo?.signal ?? null);
+            }, exitFallbackMs);
+            exitFallbackTimer.unref?.();
           });
           ctx.child.stdin?.on("error", () => {});
           ctx.child.stdin?.end(ctx.spec.prompt);

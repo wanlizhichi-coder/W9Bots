@@ -1063,3 +1063,226 @@ test("reportOutbox re-exports structured silent report helpers", async () => {
   assert.equal(decision.suppress, true);
   assert.equal(decision.cleaned, "");
 });
+
+test("B07-001 mergeDiskEntries never resurrects dirty entries missing a valid botKey and cleans them on persist", async (t) => {
+  const dataDir = await makeTempDir();
+  t.after(() => cleanupTempDir(dataDir));
+  const outboxFile = path.join(dataDir, "report-outbox.json");
+  const now = Date.parse("2026-12-24T05:00:00.000Z");
+  const logger = createSilentLogger();
+
+  // A foreign/legacy writer left dirty entries on disk: missing botKey, blank botKey,
+  // and one valid entry that must still be merged.
+  await fsp.writeFile(
+    outboxFile,
+    JSON.stringify({
+      version: 1,
+      entries: [
+        {
+          reportId: "dirty-missing-botkey",
+          eventKind: "completed",
+          createdAt: new Date(now).toISOString(),
+        },
+        { reportId: "dirty-blank-botkey", botKey: "   ", eventKind: "completed" },
+        {
+          reportId: "good-entry",
+          botKey: "kckj:bot-1",
+          eventKind: "completed",
+          createdAt: new Date(now).toISOString(),
+        },
+      ],
+    }),
+    "utf8",
+  );
+
+  const delivered = [];
+  const outbox = createReportOutbox({
+    dataDir,
+    logger,
+    nowFn: () => now,
+    deliver: async (entry) => {
+      delivered.push(entry.reportId);
+      return { ok: true };
+    },
+  });
+  t.after(() => outbox.dispose());
+
+  // enqueue() → persistUnlocked() → mergeDiskEntries(): dirty rows must be ignored.
+  await outbox.enqueue(makeSampleEntry({ reportId: "fresh-entry", botKey: "kckj:bot-1" }));
+  const ids = outbox
+    .status()
+    .entries.map((entry) => entry.reportId)
+    .sort();
+  assert.deepEqual(
+    ids,
+    ["fresh-entry", "good-entry"],
+    "dirty entries without botKey must not enter memory",
+  );
+  assert.equal(
+    outbox
+      .status()
+      .entries.every((entry) => typeof entry.botKey === "string" && entry.botKey.length > 0),
+    true,
+  );
+
+  // The rewritten payload drops the dirty rows from disk.
+  const persisted = JSON.parse(await fsp.readFile(outboxFile, "utf8"));
+  assert.deepEqual(persisted.entries.map((entry) => entry.reportId).sort(), [
+    "fresh-entry",
+    "good-entry",
+  ]);
+
+  // Dirty entries are never delivered.
+  const due = await outbox.processDue();
+  assert.equal(due.delivered, 2);
+  assert.deepEqual(delivered.sort(), ["fresh-entry", "good-entry"]);
+});
+
+test("B07-001 mergeDiskEntries does not resurrect entries already delivered or dropped by this instance", async (t) => {
+  const dataDir = await makeTempDir();
+  t.after(() => cleanupTempDir(dataDir));
+  const outboxFile = path.join(dataDir, "report-outbox.json");
+  const now = Date.parse("2026-12-24T06:00:00.000Z");
+
+  const outbox = createReportOutbox({
+    dataDir,
+    logger: createSilentLogger(),
+    nowFn: () => now,
+    deliver: async () => ({ ok: true }),
+  });
+  t.after(() => outbox.dispose());
+
+  await outbox.enqueue(makeSampleEntry({ reportId: "rep-delivered", botKey: "kckj:bot-1" }));
+  await outbox.enqueue(makeSampleEntry({ reportId: "rep-dropped", botKey: "kckj:bot-1" }));
+  assert.equal(await outbox.markDelivered("rep-delivered"), true);
+  const dropped = await outbox.markFailed("rep-dropped", "permanent");
+  assert.equal(dropped.dropped, false); // still pending under default maxAttempts
+  await outbox.markDelivered("rep-dropped");
+  assert.equal(outbox.status().pendingCount, 0);
+
+  // A stale writer puts the old delivered rows back on disk.
+  const staleEntry = {
+    reportId: "rep-delivered",
+    botKey: "kckj:bot-1",
+    eventKind: "completed",
+    createdAt: new Date(now).toISOString(),
+    updatedAt: new Date(now).toISOString(),
+    attempts: 0,
+    nextAttemptAt: now,
+    lastError: null,
+  };
+  await fsp.writeFile(
+    outboxFile,
+    JSON.stringify({
+      version: 1,
+      entries: [staleEntry, { ...staleEntry, reportId: "rep-dropped" }],
+    }),
+    "utf8",
+  );
+
+  // The next persist merges the disk snapshot but must respect removedIds.
+  await outbox.enqueue(makeSampleEntry({ reportId: "rep-new", botKey: "kckj:bot-1" }));
+  assert.deepEqual(
+    outbox.status().entries.map((entry) => entry.reportId),
+    ["rep-new"],
+  );
+  const persisted = JSON.parse(await fsp.readFile(outboxFile, "utf8"));
+  assert.deepEqual(
+    persisted.entries.map((entry) => entry.reportId),
+    ["rep-new"],
+  );
+});
+
+test("B07-002 persist failure rolls back removedIds tombstones for markDelivered and markFailed drops", async (t) => {
+  const dataDir = await makeTempDir();
+  t.after(async () => {
+    await fsp.chmod(dataDir, 0o755).catch(() => {});
+    await cleanupTempDir(dataDir);
+  });
+  const now = Date.parse("2026-12-24T07:00:00.000Z");
+  const outboxFile = path.join(dataDir, "report-outbox.json");
+
+  const outbox = createReportOutbox({
+    dataDir,
+    logger: createSilentLogger(),
+    nowFn: () => now,
+    maxAttempts: 1,
+    deliver: async () => ({ ok: true }),
+  });
+  t.after(() => outbox.dispose());
+
+  await outbox.enqueue(makeSampleEntry({ reportId: "rep-rollback-deliver", botKey: "kckj:bot-1" }));
+  await outbox.enqueue(makeSampleEntry({ reportId: "rep-rollback-drop", botKey: "kckj:bot-1" }));
+
+  // Make the data directory read-only so the next lock acquisition/persist fails.
+  await fsp.chmod(dataDir, 0o555);
+  try {
+    await assert.rejects(outbox.markDelivered("rep-rollback-deliver"));
+    assert.equal(outbox.status().pendingCount, 2, "item must be restored after failed persist");
+    assert.equal(
+      outbox.status().removedIdCount,
+      0,
+      "removedIds tombstone must roll back with the item",
+    );
+
+    await assert.rejects(outbox.markFailed("rep-rollback-drop", "permanent"));
+    assert.equal(
+      outbox.status().pendingCount,
+      2,
+      "dropped item must be restored after failed persist",
+    );
+    assert.equal(
+      outbox.status().removedIdCount,
+      0,
+      "removedIds tombstone must roll back for markFailed drops",
+    );
+    const restored = outbox
+      .status()
+      .entries.find((entry) => entry.reportId === "rep-rollback-drop");
+    assert.equal(restored.attempts, 0, "attempts counter must roll back too");
+  } finally {
+    await fsp.chmod(dataDir, 0o755);
+  }
+
+  // Once persistence works again the same operations succeed and write tombstones.
+  assert.equal(await outbox.markDelivered("rep-rollback-deliver"), true);
+  const dropped = await outbox.markFailed("rep-rollback-drop", "permanent");
+  assert.deepEqual(dropped, { dropped: true, reason: "max_attempts" });
+  assert.equal(outbox.status().pendingCount, 0);
+  assert.equal(outbox.status().removedIdCount, 2);
+  const persisted = JSON.parse(await fsp.readFile(outboxFile, "utf8"));
+  assert.deepEqual(persisted.entries, []);
+});
+
+test("B07-002 knownDiskIds and removedIds stay bounded by maxTrackedIds", async (t) => {
+  const dataDir = await makeTempDir();
+  t.after(() => cleanupTempDir(dataDir));
+  const now = Date.parse("2026-12-24T08:00:00.000Z");
+
+  const outbox = createReportOutbox({
+    dataDir,
+    logger: createSilentLogger(),
+    nowFn: () => now,
+    maxTrackedIds: 3,
+    deliver: async () => ({ ok: true }),
+  });
+  t.after(() => outbox.dispose());
+
+  for (let i = 0; i < 12; i += 1) {
+    const reportId = `rep-bounded-${i}`;
+    await outbox.enqueue(makeSampleEntry({ reportId, botKey: "kckj:bot-1" }));
+    assert.ok(
+      outbox.status().knownDiskIdCount <= 3,
+      `knownDiskIds exceeded cap after enqueue #${i}`,
+    );
+    assert.equal(await outbox.markDelivered(reportId), true);
+    assert.ok(outbox.status().removedIdCount <= 3, `removedIds exceeded cap after delivery #${i}`);
+    assert.ok(
+      outbox.status().knownDiskIdCount <= 3,
+      `knownDiskIds exceeded cap after delivery #${i}`,
+    );
+  }
+  assert.equal(outbox.status().pendingCount, 0);
+  assert.equal(outbox.status().removedIdCount, 3);
+  assert.equal(outbox.status().knownDiskIdCount <= 3, true);
+});

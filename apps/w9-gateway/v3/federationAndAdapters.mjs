@@ -3,6 +3,7 @@
 import * as NodeOS from "node:os";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
+import * as NodeDns from "node:dns";
 import * as NodePath from "node:path";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeStringDecoder from "node:string_decoder";
@@ -23,6 +24,7 @@ import {
 const os = NodeOS;
 const fs = NodeFS;
 const net = NodeNet;
+const dns = NodeDns;
 const path = NodePath;
 const { spawn: defaultSpawn } = NodeChildProcess;
 const { StringDecoder } = NodeStringDecoder;
@@ -542,6 +544,19 @@ function isBlockedWebhookHost(host) {
   return false;
 }
 
+/**
+ * [B10-001] True when a DNS-resolved IP address falls into loopback, private,
+ * link-local (incl. cloud metadata 169.254.169.254), CGNAT or reserved ranges.
+ * Unknown/non-IP answers fail closed.
+ */
+function isBlockedResolvedWebhookAddress(address) {
+  const host = normalizeWebhookHost(String(address ?? "").split("%")[0]);
+  if (!host) return true;
+  if (net.isIP(host) === 4) return isBlockedIpv4(host.split(".").map(Number));
+  if (net.isIP(host) === 6) return isBlockedIpv6(host);
+  return true;
+}
+
 function normalizeTrustedPeerList(trustedPeers) {
   const out = [];
   const list = Array.isArray(trustedPeers) ? trustedPeers : trustedPeers ? [trustedPeers] : [];
@@ -660,6 +675,9 @@ export function createA2aTaskEngine({
   trustedPeers = [],
   trustedWebhookPeers = [],
   webhookTimeoutMs = 10_000,
+  // [B10-001] Injectable DNS resolver used to block hostnames that resolve to
+  // loopback/private/link-local/metadata addresses (DNS rebinding / SSRF bypass).
+  dnsLookup = (hostname, options) => dns.promises.lookup(hostname, options),
 }) {
   if (!store || !store.db || typeof store.withWriteTx !== "function") {
     throw new W9Error("INVALID_STORE", "createA2aTaskEngine requires a v3 SQLite store", 400);
@@ -692,6 +710,69 @@ export function createA2aTaskEngine({
   }
   function checkWebhookUrl(url) {
     return validateWebhookUrl(url, { allowPrivateWebhooks, trustedPeers: activeTrustedPeers() });
+  }
+
+  /**
+   * [B10-001] Resolve the webhook hostname and reject it when any resolved IP is
+   * loopback/private/link-local/reserved (including 169.254.169.254) unless the
+   * target origin is explicitly trusted (trusted peer or allowPrivateWebhooks).
+   * Resolution failures fail closed.
+   */
+  async function assertWebhookDnsSafe(url) {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl must be a valid absolute URL", 400);
+    }
+    const trusted = normalizeTrustedPeerList(activeTrustedPeers()).includes(
+      parsed.origin.toLowerCase(),
+    );
+    if (allowPrivateWebhooks || trusted) return;
+    const host = normalizeWebhookHost(parsed.hostname);
+    if (net.isIP(host) !== 0) {
+      // Literal IPs were already vetted synchronously; re-check defensively.
+      if (isBlockedWebhookHost(host)) {
+        throw new W9Error(
+          "WEBHOOK_URL_FORBIDDEN",
+          "webhookUrl targets a private, loopback, or reserved address",
+          400,
+        );
+      }
+      return;
+    }
+    let resolved;
+    try {
+      resolved = await dnsLookup(host, { all: true });
+    } catch (err) {
+      throw new W9Error(
+        "WEBHOOK_URL_FORBIDDEN",
+        `webhookUrl hostname could not be resolved: ${err?.code || err?.message || "DNS lookup failed"}`,
+        400,
+      );
+    }
+    const records = Array.isArray(resolved)
+      ? resolved
+      : resolved && typeof resolved === "object"
+        ? [resolved]
+        : [];
+    if (records.length === 0) {
+      throw new W9Error(
+        "WEBHOOK_URL_FORBIDDEN",
+        "webhookUrl hostname did not resolve to any address",
+        400,
+      );
+    }
+    for (const record of records) {
+      const address = typeof record === "string" ? record : record?.address;
+      if (isBlockedResolvedWebhookAddress(address)) {
+        throw new W9Error(
+          "WEBHOOK_URL_FORBIDDEN",
+          `webhookUrl resolves to a private, loopback, or reserved address (${String(address ?? "unknown")})`,
+          400,
+        );
+      }
+    }
   }
 
   /** @type {Map<string, Promise<unknown>>} */
@@ -754,11 +835,15 @@ export function createA2aTaskEngine({
       .catch(() => {})
       .then(async () => {
         try {
+          // [B10-001] Re-validate DNS at send time and refuse redirects so a public
+          // hostname cannot bounce the webhook into loopback/metadata targets.
+          await assertWebhookDnsSafe(safeWebhookUrl);
           await webhookFetch(safeWebhookUrl, {
             method: "POST",
             headers,
             body: canonicalBody,
             signal: AbortSignal.timeout(webhookTimeout),
+            redirect: "error",
           });
         } catch (err) {
           if (typeof onWebhookError === "function") {

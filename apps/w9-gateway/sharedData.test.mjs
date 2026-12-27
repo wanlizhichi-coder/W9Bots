@@ -9,7 +9,7 @@ import { createSharedDataStore, SAFE_IDENTIFIER_RE } from "./sharedData.mjs";
 
 const test = NodeTest.default;
 const assert = NodeAssert.default;
-const { mkdtemp, rm, readFile, writeFile, readdir } = NodeFSP;
+const { mkdtemp, rename, rm, readFile, writeFile, readdir } = NodeFSP;
 const { tmpdir } = NodeOS;
 const path = NodePath;
 
@@ -900,7 +900,11 @@ test("failed persistence rolls back in-memory mutations", async (t) => {
   });
 
   // Replacing the directory with a file forces every persist attempt to fail.
-  await rm(dir, { recursive: true, force: true });
+  // Keep the original directory aside so we can restore it afterwards and
+  // verify the in-memory mutations were rolled back.
+  const backupDir = `${dir}.backup`;
+  await rename(dir, backupDir);
+  t.after(() => rm(backupDir, { recursive: true, force: true }));
   await writeFile(dir, "blocker", "utf8");
   const persistError = /persist|directory|file/i;
 
@@ -936,6 +940,19 @@ test("failed persistence rolls back in-memory mutations", async (t) => {
   );
   await assert.rejects(store.dropTable({ botKey: "Tibo", table: "ledger" }), persistError);
 
+  // [B07-003] While the store directory is a regular file, reads must surface
+  // the failure instead of silently serving the stale in-memory snapshot.
+  await assert.rejects(store.listTables(), /read|directory|file|store/i);
+  await assert.rejects(
+    store.queryTable({ table: "ledger", orderBy: "id", orderDir: "asc" }),
+    /read|directory|file|store/i,
+  );
+  assert.equal(await readFile(dir, "utf8"), "blocker");
+
+  // Restore the original directory: the on-disk snapshot is untouched and the
+  // rolled-back in-memory snapshot still matches it (no c=3, no a=99, no extra).
+  await rm(dir, { force: true });
+  await rename(backupDir, dir);
   const listed = await store.listTables();
   assert.deepEqual(
     listed.tables.map((tbl) => tbl.name),
@@ -956,7 +973,6 @@ test("failed persistence rolls back in-memory mutations", async (t) => {
       ["b", 2],
     ],
   );
-  assert.equal(await readFile(dir, "utf8"), "blocker");
 });
 
 test("validates constructor options", async () => {
@@ -1250,4 +1266,135 @@ test("W2 read-only listTables/queryTable reuse the (mtimeMs, size) snapshot with
   // Verify the file on disk matches the reloaded snapshot.
   const parsed = JSON.parse(await readFile(path.join(dir, "shared-data.json"), "utf8"));
   assert.ok(parsed.tables.extra);
+});
+
+test("B07-003 withReadSnapshot waits for an in-flight write instead of reading uncommitted in-memory rows", async (t) => {
+  const { store, dir } = await makeStore(t);
+  await seedItems(store, [{ sku: "A1", category: "tools", qty: 3, note: "first" }]);
+
+  const fsp = (await import("node:fs/promises")).default;
+  const { syncBuiltinESMExports } = await import("node:module");
+  const originalWriteFile = fsp.writeFile;
+  let releaseWrite;
+  let writeEnteredResolve;
+  const writeEntered = new Promise((resolve) => {
+    writeEnteredResolve = resolve;
+  });
+  const writeGate = new Promise((resolve) => {
+    releaseWrite = resolve;
+  });
+  const tempPrefix = path.join(dir, "shared-data.json");
+  let intercepted = 0;
+  fsp.writeFile = async (target, ...rest) => {
+    const name = String(target);
+    if (name.startsWith(tempPrefix) && name.endsWith(".tmp")) {
+      intercepted += 1;
+      writeEnteredResolve();
+      await writeGate;
+      throw Object.assign(new Error("injected write failure"), { code: "EIO" });
+    }
+    return originalWriteFile(target, ...rest);
+  };
+  syncBuiltinESMExports();
+  t.after(() => {
+    fsp.writeFile = originalWriteFile;
+    syncBuiltinESMExports();
+  });
+
+  let writeSettled = false;
+  const writePromise = store
+    .upsertRow({
+      botKey: "Tibo",
+      table: "items",
+      row: { sku: "B2", category: "parts", qty: 9, note: "uncommitted" },
+      keyColumn: "sku",
+    })
+    .catch((error) => {
+      writeSettled = true;
+      return error;
+    });
+
+  // The write has already mutated the in-memory tables and is blocked inside
+  // writeFile(), i.e. BEFORE the atomic rename commits it to disk.
+  await writeEntered;
+  assert.equal(intercepted, 1);
+  assert.equal(writeSettled, false);
+
+  // A concurrent read must not fast-path through the (still dirty) in-memory state.
+  const readPromise = store.queryTable({ table: "items", limit: 10 });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(writeSettled, false, "read must wait for the in-flight write to settle");
+
+  // Let the write fail: upsertRow rolls the in-memory row back.
+  releaseWrite();
+  const writeError = await writePromise;
+  assert.match(String(writeError?.message ?? ""), /persist|injected write failure/i);
+
+  const snapshot = await readPromise;
+  assert.equal(writeSettled, true, "read resolved only after the write committed or rolled back");
+  assert.equal(snapshot.total, 1, "rolled-back row must never be visible to readers");
+  assert.deepEqual(
+    snapshot.rows.map((row) => row.sku),
+    ["A1"],
+  );
+  assert.equal(
+    snapshot.rows.some((row) => row.sku === "B2"),
+    false,
+  );
+
+  // Fresh reads and disk agree after the rollback.
+  const after = await store.queryTable({ table: "items", limit: 10 });
+  assert.deepEqual(
+    after.rows.map((row) => row.sku),
+    ["A1"],
+  );
+  const onDisk = JSON.parse(await readFile(path.join(dir, "shared-data.json"), "utf8"));
+  assert.equal(onDisk.tables.items.rows.length, 1);
+});
+
+test("B07-003 reads surface an error when the store directory is replaced by a regular file or becomes unreadable", async (t) => {
+  const { chmod, rename } = await import("node:fs/promises");
+  const { store, dir } = await makeStore(t);
+  await seedItems(store, [{ sku: "A1", category: "tools", qty: 3, note: "first" }]);
+  assert.equal((await store.queryTable({ table: "items", limit: 10 })).total, 1);
+
+  // 1) Unreadable directory: EACCES must be reported, not masked with stale rows.
+  await chmod(dir, 0o000);
+  try {
+    await assert.rejects(store.listTables(), /Failed to read shared data store|EACCES|permission/i);
+    await assert.rejects(
+      store.queryTable({ table: "items", limit: 10 }),
+      /Failed to read shared data store|EACCES|permission/i,
+    );
+  } finally {
+    await chmod(dir, 0o755);
+  }
+  assert.equal(
+    (await store.queryTable({ table: "items", limit: 10 })).total,
+    1,
+    "recovers once readable again",
+  );
+
+  // 2) The directory is swapped for a regular file: reads must fail (ENOTDIR / not a directory)
+  //    instead of silently serving the previously loaded in-memory snapshot.
+  const movedDir = `${dir}.moved`;
+  await rename(dir, movedDir);
+  t.after(() => rm(movedDir, { recursive: true, force: true }));
+  await writeFile(dir, "not-a-directory", "utf8");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await assert.rejects(store.listTables(), /shared data|directory|not a directory|ENOTDIR/i);
+  await assert.rejects(
+    store.queryTable({ table: "items", limit: 10 }),
+    /shared data|directory|not a directory|ENOTDIR/i,
+  );
+  await assert.rejects(
+    store.upsertRow({ botKey: "Tibo", table: "items", row: { sku: "B2" }, keyColumn: "sku" }),
+    /directory|not a directory|ENOTDIR/i,
+  );
+  assert.equal(
+    await readFile(dir, "utf8"),
+    "not-a-directory",
+    "the blocking file must stay untouched",
+  );
 });

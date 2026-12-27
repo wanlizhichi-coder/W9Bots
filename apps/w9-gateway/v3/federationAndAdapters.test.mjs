@@ -202,6 +202,8 @@ test("A2A 8-state machine enforces Hot-Potato closureReason, terminal immutabili
     engine = createA2aTaskEngine({
       store,
       webhookFetch,
+      // Public DNS answer so the B10-001 send-time DNS guard lets the mocked webhook through.
+      dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
       onAfterListenerAttach(taskId) {
         // Inject a concurrent state transition AFTER listener attach and BEFORE snapshot read!
         if (raceHookArmed) {
@@ -895,7 +897,12 @@ test("P0-7 A2A engine rejects SSRF webhookUrl, honors allowPrivateWebhooks/trust
       calls.push({ url, init });
       return { ok: true, status: 200 };
     };
-    const engine = createA2aTaskEngine({ store, webhookFetch });
+    // Public DNS answer so the B10-001 send-time DNS guard lets the mocked public webhook through.
+    const engine = createA2aTaskEngine({
+      store,
+      webhookFetch,
+      dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
 
     for (const webhookUrl of [
       "http://127.0.0.1:8080/hook",
@@ -965,5 +972,173 @@ test("P0-7 A2A engine rejects SSRF webhookUrl, honors allowPrivateWebhooks/trust
     assert.equal(calls[2].url, "http://127.0.0.1:9100/hook");
   } finally {
     store.close();
+  }
+});
+
+test("B10-001 A2A engine blocks hostnames whose DNS answer includes loopback/private/link-local/metadata IPs and never fetches", async () => {
+  const store = openV3Database(":memory:");
+  try {
+    const calls = [];
+    const errors = [];
+    const lookups = [];
+    const answersByHost = new Map([
+      ["rebind-private.example.com", [{ address: "198.51.100.7", family: 4 }]],
+      [
+        "rebind-mixed.example.com",
+        [
+          { address: "93.184.216.34", family: 4 },
+          { address: "169.254.169.254", family: 4 },
+        ],
+      ],
+      ["rebind-loopback.example.com", [{ address: "127.0.0.1", family: 4 }]],
+      ["rebind-ula.example.com", [{ address: "fd00::1", family: 6 }]],
+      ["rebind-cgnat.example.com", [{ address: "100.64.1.2", family: 4 }]],
+      ["public.example.com", [{ address: "93.184.216.34", family: 4 }]],
+    ]);
+    const engine = createA2aTaskEngine({
+      store,
+      webhookFetch: async (url, init) => {
+        calls.push({ url, init });
+        return { ok: true, status: 200 };
+      },
+      dnsLookup: async (hostname, options) => {
+        lookups.push({ hostname, options });
+        return answersByHost.get(hostname) ?? [];
+      },
+      onWebhookError: (err, payload) => errors.push({ err, payload }),
+    });
+
+    for (const host of [
+      "rebind-private.example.com",
+      "rebind-mixed.example.com",
+      "rebind-loopback.example.com",
+      "rebind-ula.example.com",
+      "rebind-cgnat.example.com",
+    ]) {
+      engine.sendMessage({
+        taskId: `dns-${host}`,
+        targetBotId: "bot-b",
+        message: "hi",
+        webhookUrl: `https://${host}/hook`,
+      });
+      await engine.flushWebhooks(`dns-${host}`);
+    }
+    assert.equal(
+      calls.length,
+      0,
+      "webhooks resolving to private/loopback/metadata IPs must never be fetched",
+    );
+    assert.equal(errors.length, 5);
+    for (const { err } of errors) {
+      assert.equal(err.code, "WEBHOOK_URL_FORBIDDEN");
+      assert.match(String(err.message), /resolves to a private|loopback|reserved/i);
+    }
+    assert.equal(
+      lookups.every((entry) => entry.options?.all === true),
+      true,
+      "DNS lookup must request all answers (A + AAAA)",
+    );
+
+    // Unresolvable hostnames fail closed as well.
+    errors.length = 0;
+    engine.sendMessage({
+      taskId: "dns-empty",
+      targetBotId: "bot-b",
+      message: "hi",
+      webhookUrl: "https://nowhere.example.com/hook",
+    });
+    await engine.flushWebhooks("dns-empty");
+    assert.equal(calls.length, 0);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].err.code, "WEBHOOK_URL_FORBIDDEN");
+
+    // A hostname resolving only to public IPs is fetched with redirect: "error".
+    errors.length = 0;
+    engine.sendMessage({
+      taskId: "dns-public",
+      targetBotId: "bot-b",
+      message: "hi",
+      webhookUrl: "https://public.example.com/hook",
+    });
+    await engine.flushWebhooks("dns-public");
+    assert.equal(errors.length, 0);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://public.example.com/hook");
+    assert.equal(calls[0].init.redirect, "error", "webhook fetch must refuse redirects");
+
+    // Explicitly trusted peers (and allowPrivateWebhooks) bypass the DNS private-IP block.
+    const trustedErrors = [];
+    const trustedCalls = [];
+    const trustedEngine = createA2aTaskEngine({
+      store,
+      webhookFetch: async (url, init) => {
+        trustedCalls.push({ url, init });
+        return { ok: true, status: 200 };
+      },
+      dnsLookup: async () => [{ address: "127.0.0.1", family: 4 }],
+      trustedPeers: ["https://rebind-loopback.example.com"],
+      onWebhookError: (err) => trustedErrors.push(err),
+    });
+    trustedEngine.sendMessage({
+      taskId: "dns-trusted",
+      targetBotId: "bot-b",
+      message: "hi",
+      webhookUrl: "https://rebind-loopback.example.com/hook",
+    });
+    await trustedEngine.flushWebhooks("dns-trusted");
+    assert.equal(trustedErrors.length, 0);
+    assert.equal(trustedCalls.length, 1);
+    assert.equal(trustedCalls[0].init.redirect, "error");
+  } finally {
+    store.close();
+  }
+});
+
+test("B10-001 A2A engine refuses 302 redirects from a webhook endpoint and never follows them", async () => {
+  const http = await import("node:http");
+  const store = openV3Database(":memory:");
+  let redirectTargetHits = 0;
+  let hookHits = 0;
+  const redirectTarget = http.createServer((req, res) => {
+    redirectTargetHits += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const hookServer = http.createServer((req, res) => {
+    hookHits += 1;
+    res.writeHead(302, {
+      location: `http://127.0.0.1:${redirectTarget.address().port}/latest/meta-data`,
+    });
+    res.end();
+  });
+  await new Promise((resolve) => redirectTarget.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve) => hookServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const errors = [];
+    const engine = createA2aTaskEngine({
+      store,
+      // Explicit private-webhook opt-in is required for the loopback fixture;
+      // the real global fetch is used so redirect handling is exercised for real.
+      allowPrivateWebhooks: true,
+      onWebhookError: (err, payload) => errors.push({ err, payload }),
+    });
+    engine.sendMessage({
+      taskId: "redirect-302",
+      targetBotId: "bot-b",
+      message: "hi",
+      webhookUrl: `http://127.0.0.1:${hookServer.address().port}/hook`,
+    });
+    await engine.flushWebhooks("redirect-302");
+    assert.equal(hookHits, 1, "the original webhook endpoint should have been contacted");
+    assert.equal(redirectTargetHits, 0, "redirect target must never be followed");
+    assert.equal(errors.length, 1, "redirect must be reported through onWebhookError");
+    assert.match(
+      String(errors[0].err?.message ?? errors[0].err),
+      /redirect|fetch failed|unexpected/i,
+    );
+  } finally {
+    store.close();
+    await new Promise((resolve) => hookServer.close(resolve));
+    await new Promise((resolve) => redirectTarget.close(resolve));
   }
 });
