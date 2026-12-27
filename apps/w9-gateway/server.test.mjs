@@ -1077,13 +1077,21 @@ test("createT3McpClient speaks T3 Streamable HTTP MCP (JSON + SSE) and routes lo
       arguments: { action: "settle", threadId: "t-direct" },
     });
 
-    // 4. Tool isError throws cleanly
+    // 4. Tool isError throws cleanly without tearing down pooled session
     await assert.rejects(
       () => client.settleThread({ environmentId: "env-server", threadId: "fail-thread" }),
       /Thread is still running/,
     );
-    assert.equal(deletedSessions, 4, "Every MCP session should be cleaned up with DELETE");
+    const primaryInits = receivedCalls.filter((c) => c.tag === "primary" && c.body.method === "initialize");
+    const directInits = receivedCalls.filter((c) => c.tag === "direct" && c.body.method === "initialize");
+    assert.equal(primaryInits.length, 1, "Pooled primary endpoint should initialize once across 3 calls");
+    assert.equal(directInits.length, 1, "Pooled direct endpoint should initialize once");
+    assert.equal(deletedSessions, 0, "Pooled sessions stay open until explicit close()");
+    await client.close();
+    assert.equal(deletedSessions, 2, "close() should clean up every pooled MCP session with DELETE");
   } finally {
+    primaryMcp.closeAllConnections?.();
+    directMcp.closeAllConnections?.();
     primaryMcp.close();
     directMcp.close();
   }
@@ -2151,8 +2159,16 @@ test("createT3CliBridge runs t3 CLI locally and over SSH via execFile argv only,
   const readRemote = await bridge.readThread({ environmentId: "env-remote", threadId: "thr-1" });
   assert.equal(calls.length, 2);
   assert.equal(calls[1].cmd, "ssh");
+  const controlPathOpt = calls[1].args.find((a) => typeof a === "string" && a.startsWith("ControlPath="));
+  assert.ok(controlPathOpt, "remote ssh call must include ControlPath");
+  assert.ok(
+    Buffer.byteLength(controlPathOpt.slice("ControlPath=".length), "utf8") <= 96,
+    "ControlPath must stay safely under Unix socket path length limit",
+  );
   assert.deepEqual(calls[1].args, [
-    "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "dev@100.70.1.2", "/usr/local/bin/t3",
+    "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+    "-o", "ControlMaster=auto", "-o", controlPathOpt, "-o", "ControlPersist=120s",
+    "dev@100.70.1.2", "/usr/local/bin/t3",
     "thread", "show", "thr-1", "--messages", "20", "--json",
   ]);
   assert.equal(readRemote.routeMode, "remote");
@@ -2164,7 +2180,9 @@ test("createT3CliBridge runs t3 CLI locally and over SSH via execFile argv only,
   });
   assert.equal(calls.length, 3);
   assert.deepEqual(calls[2].args, [
-    "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "dev@100.70.1.2", "/usr/local/bin/t3",
+    "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+    "-o", "ControlMaster=auto", "-o", controlPathOpt, "-o", "ControlPersist=120s",
+    "dev@100.70.1.2", "/usr/local/bin/t3",
     "thread", "send", "thr-1", "-", "--json",
   ]);
   assert.equal(calls[2].stdin, "执行巡检并回报");
@@ -4600,7 +4618,9 @@ test("I1 P0-2 sendToThread surfaces delivery/requestId (CLI + MCP) and gateway f
     assert.equal(sentMcp.requestId, "req-mcp-1");
     assert.equal(sentMcp.runId, "r-mcp-1");
     assert.equal(sentMcp.raw.delivery, "answered");
+    await mcpClient.close();
   } finally {
+    mockMcp.closeAllConnections?.();
     await new Promise((resolve) => mockMcp.close(resolve));
   }
 
@@ -7419,11 +7439,19 @@ test("M1 P0-3 official t3 thread settle: createT3CliBridge().settleThread (local
 
   const remoteRes = await bridge.settleThread({ environmentId: "env-remote", threadId: "thread-rem", timeoutMs: 5000 });
   assert.equal(calls[1].cmd, "ssh");
+  const settleControlPath = calls[1].args.find((a) => typeof a === "string" && a.startsWith("ControlPath="));
+  assert.ok(settleControlPath, "remote ssh settle must include ControlPath");
   assert.deepEqual(calls[1].args, [
     "-o",
     "BatchMode=yes",
     "-o",
     "ConnectTimeout=6",
+    "-o",
+    "ControlMaster=auto",
+    "-o",
+    settleControlPath,
+    "-o",
+    "ControlPersist=120s",
     "dev@100.64.0.12",
     "/home/frank/.t3/bin/t3",
     "thread",
@@ -9750,6 +9778,319 @@ test("W1 P1 empty-promise repair call reuses the 400 param fallback, never retri
     await new Promise((resolve) => server.close(resolve));
     upstream.closeAllConnections?.();
     await new Promise((resolve) => upstream.close(resolve));
+    await fs.rm(testDir, { recursive: true, force: true });
+  }
+});
+
+// ===========================================================================
+// P5: TOOL CALL WINS — MCP Session Pooling, SSH ControlMaster, Bounded Poll
+// ===========================================================================
+
+test("P5 MCP session pool: reuses session across sequential + concurrent RPCs, auto-reconnects once on 404/transport error, and respects W9_T3_MCP_POOL=0", async () => {
+  let initCount = 0;
+  let initializedCount = 0;
+  let toolCallCount = 0;
+  let deleteCount = 0;
+  let sessionSeq = 0;
+  const activeSessionIds = new Set();
+  let forceAll404 = false;
+
+  const mockMcp = http.createServer(async (req, res) => {
+    if (req.method === "DELETE") {
+      deleteCount += 1;
+      const sid = req.headers["mcp-session-id"];
+      if (sid) activeSessionIds.delete(sid);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+    if (body.method === "initialize") {
+      initCount += 1;
+      const sid = `pooled-sess-${++sessionSeq}`;
+      activeSessionIds.add(sid);
+      res.writeHead(200, { "content-type": "application/json", "mcp-session-id": sid });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "mock-t3", version: "1.0" } },
+        }),
+      );
+      return;
+    }
+    if (body.method === "notifications/initialized") {
+      initializedCount += 1;
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (body.method === "tools/call") {
+      toolCallCount += 1;
+      const sid = req.headers["mcp-session-id"];
+      if (forceAll404 || !sid || !activeSessionIds.has(sid)) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Session not found" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json", "mcp-session-id": sid });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            structuredContent: {
+              thread: { threadId: body.params?.arguments?.threadId, status: "completed", settled: false },
+              recentRuns: [],
+              items: [],
+              sessionUsed: sid,
+            },
+          },
+        }),
+      );
+      return;
+    }
+    res.writeHead(400);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockMcp.listen(0, "127.0.0.1", resolve));
+  const mcpUrl = `http://127.0.0.1:${mockMcp.address().port}/mcp`;
+  const prevPoolEnv = process.env.W9_T3_MCP_POOL;
+
+  try {
+    delete process.env.W9_T3_MCP_POOL;
+    const client = createT3McpClient({ mcpUrl, token: "tok-pool", localEnvironmentId: "env-a" });
+
+    // 1. Concurrent cold calls coalesce onto a SINGLE initialize handshake
+    const batch = await Promise.all([
+      client.readThread({ environmentId: "env-a", threadId: "t-1" }),
+      client.readThread({ environmentId: "env-a", threadId: "t-2" }),
+      client.readThread({ environmentId: "env-a", threadId: "t-3" }),
+    ]);
+    assert.equal(initCount, 1, "concurrent cold calls must coalesce into 1 initialize");
+    assert.equal(initializedCount, 1, "concurrent cold calls must coalesce into 1 notifications/initialized");
+    assert.equal(toolCallCount, 3);
+    assert.equal(deleteCount, 0, "pooled session must stay open");
+    assert.deepEqual(
+      batch.map((r) => r.sessionUsed),
+      ["pooled-sess-1", "pooled-sess-1", "pooled-sess-1"],
+    );
+
+    // 2. Subsequent RPC reuses cached session (1 HTTP request, 0 extra initialize)
+    const r4 = await client.readThread({ environmentId: "env-a", threadId: "t-4" });
+    assert.equal(r4.sessionUsed, "pooled-sess-1");
+    assert.equal(initCount, 1);
+    assert.equal(toolCallCount, 4);
+
+    // 3. Server expires session (404) -> client auto-invalidates and reconnects ONCE
+    activeSessionIds.clear();
+    const r5 = await client.readThread({ environmentId: "env-a", threadId: "t-5" });
+    assert.equal(r5.sessionUsed, "pooled-sess-2", "expired session must seamlessly reconnect");
+    assert.equal(initCount, 2, "404 expiry must trigger exactly 1 re-initialize");
+    assert.equal(client.getPoolStats().reconnects, 1);
+
+    // 4. Persistent 404 stops after 1 retry (never loops infinitely)
+    forceAll404 = true;
+    await assert.rejects(
+      () => client.readThread({ environmentId: "env-a", threadId: "t-fail" }),
+      /T3 MCP HTTP 404/,
+    );
+    assert.equal(initCount, 3, "persistent 404 must retry at most once");
+    forceAll404 = false;
+
+    // 5. Explicit close() sends DELETE for cached session
+    await client.readThread({ environmentId: "env-a", threadId: "t-6" });
+    await client.close();
+    assert.equal(deleteCount, 1, "close() must DELETE the active pooled session");
+    assert.equal(client.getPoolStats().size, 0);
+
+    // 6. Transport error on cached session triggers 1 reconnect
+    let failFirstTransport = true;
+    let transportInits = 0;
+    const flakyFetch = async (url, init) => {
+      const parsed = init?.body ? JSON.parse(init.body) : null;
+      if (parsed?.method === "initialize") transportInits += 1;
+      if (parsed?.method === "tools/call" && failFirstTransport) {
+        failFirstTransport = false;
+        throw new TypeError("fetch failed: socket hang up");
+      }
+      return fetch(url, init);
+    };
+    const flakyClient = createT3McpClient({
+      mcpUrl,
+      token: "tok-pool",
+      localEnvironmentId: "env-a",
+      fetchImpl: flakyFetch,
+    });
+    const f1 = await flakyClient.readThread({ environmentId: "env-a", threadId: "t-flaky" });
+    assert.equal(f1.thread.threadId, "t-flaky");
+    assert.equal(transportInits, 2, "transport error on tools/call must trigger 1 reconnect");
+    await flakyClient.close();
+
+    // 7. W9_T3_MCP_POOL=0 reverts immediately to legacy 4-HTTP-per-call mode
+    process.env.W9_T3_MCP_POOL = "0";
+    const beforeInit = initCount;
+    const beforeDel = deleteCount;
+    const unpooled = createT3McpClient({ mcpUrl, token: "tok-pool", localEnvironmentId: "env-a" });
+    await unpooled.readThread({ environmentId: "env-a", threadId: "u-1" });
+    await unpooled.readThread({ environmentId: "env-a", threadId: "u-2" });
+    assert.equal(initCount - beforeInit, 2, "W9_T3_MCP_POOL=0 must initialize on every call");
+    assert.equal(deleteCount - beforeDel, 2, "W9_T3_MCP_POOL=0 must DELETE after every call");
+    assert.equal(unpooled.getPoolStats().enabled, false);
+  } finally {
+    if (prevPoolEnv === undefined) delete process.env.W9_T3_MCP_POOL;
+    else process.env.W9_T3_MCP_POOL = prevPoolEnv;
+    mockMcp.closeAllConnections?.();
+    await new Promise((resolve) => mockMcp.close(resolve));
+  }
+});
+
+test("P5 SSH ControlMaster: enables safe per-process ControlPath under tmpdir and disables cleanly with W9_T3_MCP_POOL=0", async () => {
+  const prevPoolEnv = process.env.W9_T3_MCP_POOL;
+  const calls = [];
+  const execFileImpl = async (cmd, args) => {
+    calls.push({ cmd, args: [...args] });
+    return { stdout: JSON.stringify({ thread: { threadId: "t-1", status: "running" }, messages: [] }), stderr: "" };
+  };
+  try {
+    delete process.env.W9_T3_MCP_POOL;
+    const bridge = createT3CliBridge({
+      localEnvironmentId: "env-local",
+      cliHosts: {
+        "env-r1": { ssh: "runner@192.0.2.10", t3Bin: "/usr/local/bin/t3" },
+        "env-r2": { ssh: "runner@192.0.2.20", t3Bin: "/usr/local/bin/t3" },
+      },
+      execFileImpl,
+    });
+    await bridge.readThread({ environmentId: "env-r1", threadId: "t-1" });
+    await bridge.readThread({ environmentId: "env-r1", threadId: "t-2" });
+    await bridge.readThread({ environmentId: "env-r2", threadId: "t-3" });
+
+    const cp1 = calls[0].args.find((a) => a.startsWith("ControlPath="));
+    const cp2 = calls[1].args.find((a) => a.startsWith("ControlPath="));
+    const cp3 = calls[2].args.find((a) => a.startsWith("ControlPath="));
+    assert.ok(calls[0].args.includes("ControlMaster=auto"));
+    assert.ok(calls[0].args.includes("ControlPersist=120s"));
+    assert.ok(cp1 && cp1 === cp2, "same SSH host must reuse the same ControlPath");
+    assert.notEqual(cp1, cp3, "different SSH hosts must use distinct ControlPaths");
+    const rawPath = cp1.slice("ControlPath=".length);
+    assert.ok(rawPath.includes(`w9s-${process.pid}-`), "ControlPath must be scoped per process");
+    assert.ok(Buffer.byteLength(rawPath, "utf8") <= 96, "ControlPath must stay <= 96 bytes");
+    assert.ok(
+      rawPath.startsWith(os.tmpdir()) || rawPath.startsWith("/tmp/"),
+      "ControlPath must reside under os.tmpdir() (or /tmp fallback)",
+    );
+
+    // W9_T3_MCP_POOL=0 omits ControlMaster/ControlPath/ControlPersist
+    process.env.W9_T3_MCP_POOL = "0";
+    await bridge.readThread({ environmentId: "env-r1", threadId: "t-rollback" });
+    assert.equal(
+      calls[3].args.some((a) => a.startsWith("ControlMaster=") || a.startsWith("ControlPath=") || a.startsWith("ControlPersist=")),
+      false,
+      "W9_T3_MCP_POOL=0 must disable SSH ControlMaster multiplexing",
+    );
+  } finally {
+    if (prevPoolEnv === undefined) delete process.env.W9_T3_MCP_POOL;
+    else process.env.W9_T3_MCP_POOL = prevPoolEnv;
+  }
+});
+
+test("P5 bounded concurrent intra-env worker polling (concurrency=3): parallelizes same-env reads, isolates errors, and reverts to serial with W9_T3_MCP_POOL=0", async () => {
+  const prevPoolEnv = process.env.W9_T3_MCP_POOL;
+  const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-p5-poll-conc-"));
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const seenThreads = [];
+
+  const readWorkerThread = async ({ threadId }) => {
+    inFlight += 1;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    seenThreads.push(threadId);
+    try {
+      await new Promise((r) => setTimeout(r, 35));
+      if (threadId === "w-bad-thread") {
+        throw new Error("T3 MCP t3_thread_read tool error: thread not found");
+      }
+      return {
+        thread: {
+          threadId,
+          title: `Task ${threadId}`,
+          archived: false,
+          settled: false,
+          activeRunId: null,
+          latestRunId: `run-${threadId}`,
+          pendingRequestCount: 0,
+          status: "completed",
+        },
+        recentRuns: [{ runId: `run-${threadId}`, status: "completed", ordinal: 1 }],
+        items: [{ type: "assistant_message", runId: `run-${threadId}`, text: `Done ${threadId}` }],
+      };
+    } finally {
+      inFlight -= 1;
+    }
+  };
+
+  const settledIds = [];
+  const server = createGatewayServer({
+    dataDir: testDir,
+    apiKey: "",
+    enableMemoryReviewer: false,
+    readWorkerThread,
+    settleWorkerThread: async ({ threadId }) => {
+      settledIds.push(threadId);
+      return { ok: true, settled: true, via: "mock" };
+    },
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    delete process.env.W9_T3_MCP_POOL;
+    // Register 8 healthy workers + 1 failing worker in the SAME environment
+    const workerIds = ["w-1", "w-2", "w-3", "w-bad-thread", "w-4", "w-5", "w-6", "w-7", "w-8"];
+    for (let i = 0; i < workerIds.length; i += 1) {
+      const tid = workerIds[i];
+      await registerDispatchedWorker(base, "env-same:home-main", {
+        messageId: `m-${i}`,
+        actionId: `a-${i}`,
+        threadId: tid,
+        environmentId: "env-same",
+        title: `Worker ${tid}`,
+      });
+    }
+
+    const summary = await server.pollActiveDispatchedWorkersOnce();
+    assert.equal(summary.checked, 9, "all 9 same-env workers must be checked");
+    assert.equal(summary.reported, 8, "all 8 healthy workers must report despite 1 failing sibling");
+    assert.equal(summary.settled, 8, "all 8 healthy workers must auto-settle");
+    assert.equal(maxInFlight, 3, "intra-env concurrency must ramp to 3 and never exceed 3");
+    assert.equal(settledIds.length, 8);
+    assert.ok(!settledIds.includes("w-bad-thread"));
+
+    // Rollback switch: W9_T3_MCP_POOL=0 forces serial intra-env polling (maxInFlight === 1)
+    process.env.W9_T3_MCP_POOL = "0";
+    maxInFlight = 0;
+    for (let i = 0; i < 4; i += 1) {
+      await registerDispatchedWorker(base, "env-same:home-main", {
+        messageId: `m-ser-${i}`,
+        actionId: `a-ser-${i}`,
+        threadId: `w-ser-${i}`,
+        environmentId: "env-same",
+        title: `Serial ${i}`,
+      });
+    }
+    const serialSummary = await server.pollActiveDispatchedWorkersOnce();
+    assert.equal(serialSummary.checked, 4);
+    assert.equal(serialSummary.reported, 4);
+    assert.equal(maxInFlight, 1, "W9_T3_MCP_POOL=0 must revert intra-env polling to concurrency=1");
+  } finally {
+    if (prevPoolEnv === undefined) delete process.env.W9_T3_MCP_POOL;
+    else process.env.W9_T3_MCP_POOL = prevPoolEnv;
+    await new Promise((resolve) => server.close(resolve));
     await fs.rm(testDir, { recursive: true, force: true });
   }
 });
