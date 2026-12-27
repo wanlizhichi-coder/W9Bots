@@ -833,23 +833,38 @@ test("e2e: agent-card, /api/v3/metrics (agentPool + snapshot), and clean close w
     const firstChunk = await reader.read();
     assert.equal(firstChunk.done, false);
 
-    const closeResult = await Promise.race([
+    const raceWithTimeout = async (promise, ms, timeoutValue) => {
+      let timer = null;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(timeoutValue), ms);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const closeResult = await raceWithTimeout(
       new Promise((resolve) => server.close(() => resolve("closed"))),
-      new Promise((resolve) => setTimeout(() => resolve("timeout"), 3_000)),
-    ]);
+      3_000,
+      "timeout",
+    );
     assert.equal(closeResult, "closed", "server.close() must resolve promptly even with an open v3 SSE client");
     assert.equal(server.listening, false);
 
     // The tracked SSE client was terminated by v3Runtime.close().
-    const drain = await Promise.race([
+    const drain = await raceWithTimeout(
       (async () => {
         while (true) {
           const { done } = await reader.read();
           if (done) return "ended";
         }
       })(),
-      new Promise((resolve) => setTimeout(() => resolve("still-open"), 1_500)),
-    ]);
+      1_500,
+      "still-open",
+    );
     assert.equal(drain, "ended");
   } finally {
     sseAbort.abort();

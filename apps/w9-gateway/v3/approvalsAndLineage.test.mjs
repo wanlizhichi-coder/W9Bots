@@ -1360,9 +1360,6 @@ test("checkpointer: putWrites uses OR IGNORE for regular channels and OR REPLACE
       aRows.map((w) => w.idx),
       [-2, 0, 1],
     );
-    // Code point order differs from UTF-16 code unit order here:
-    assert.ok("\uFF5E".codePointAt(0) < "\u{1F600}".codePointAt(0));
-    assert.ok("\uFF5E".charCodeAt(0) > "\u{1F600}".charCodeAt(0));
   } finally {
     s.close();
   }

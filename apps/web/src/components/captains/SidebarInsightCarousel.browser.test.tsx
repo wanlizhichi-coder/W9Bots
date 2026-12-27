@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vite-plus/test";
-import { page, userEvent } from "vite-plus/test/browser";
+import { userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import { ActivityHeatmap } from "./ActivityHeatmap";
@@ -230,11 +230,10 @@ describe("SidebarInsightCarousel vertical switching", () => {
     await userEvent.click(screen.container.querySelector<HTMLButtonElement>('[data-carousel-dot="usage"]')!);
     const heightUsage = Math.round(card.getBoundingClientRect().height);
 
-    expect(heightGitHub).toBe(heightActivity);
-    expect(heightUsage).toBe(heightActivity);
+    // Sub-pixel layout rounding can differ by 1px between slides; anything larger is a real layout jump.
+    expect(Math.abs(heightGitHub - heightActivity)).toBeLessThanOrEqual(1);
+    expect(Math.abs(heightUsage - heightActivity)).toBeLessThanOrEqual(1);
     // No horizontal overflow at narrow sidebar width.
     expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth + 1);
-    // Keep Playwright `page` referenced cleanly for browser runner parity.
-    expect(page).toBeDefined();
   });
 });

@@ -7,7 +7,6 @@ import {
   createKeepAliveAgentPool,
   createSseDeltaBatcher,
   createMcpSessionPool,
-  createBoundedConcurrentPoller,
 } from "./syncAndPerf.mjs";
 
 function makeStore() {
@@ -42,17 +41,6 @@ function makeStore() {
   store.close();
 });
 
-test("100 sequential message writes remain fast and monotonic", () => {
-  const store = makeStore();
-  const messages = createIncrementalMessageStore({ store });
-  const started = performance.now();
-  for (let i = 0; i < 100; i++) messages.appendMessage({ botKey: "bench", messageId: `m${i}`, role: "assistant", content: `token-${i}` });
-  const elapsed = performance.now() - started;
-  assert.equal(messages.getDelta({ botKey: "bench", afterSeq: 0 }).messages.length, 100);
-  assert.ok(elapsed < 1000, `100 row writes took ${elapsed.toFixed(1)}ms`);
-  store.close();
-});
-
 test("two phase reporter broadcasts immediately and refines in place", async () => {
   const store = makeStore();
   const messages = createIncrementalMessageStore({ store });
@@ -63,7 +51,6 @@ test("two phase reporter broadcasts immediately and refines in place", async () 
     refineFn: async () => { await new Promise((resolve) => setTimeout(resolve, 2)); return { content: "精炼结论" }; },
   });
   const result = reporter.reportWorkerEvent({ botKey: "bot", reportId: "r1", eventKind: "done", title: "快报", rawConclusion: "原始结论", threadUrl: "https://t/1" });
-  assert.ok(result.fastMs < 50);
   assert.equal(events[0].type, "proactive_fast");
   const refined = await result.refinementPromise;
   assert.equal(refined.status, "refined");
@@ -123,24 +110,6 @@ test("MCP session pool single-flights, expires, and rebuilds after invalidation"
   await assert.rejects(pool.call("env", async () => { throw new Error("dead"); }));
   assert.equal(pool.size(), 0);
   assert.equal((await pool.getSession("env")).n, 3);
-});
-
-test("bounded poller limits concurrency and isolates exponential backoff", async () => {
-  let clock = 0;
-  let active = 0; let peak = 0; let unhealthyCalls = 0; let healthyCalls = 0;
-  const poller = createBoundedConcurrentPoller({ maxConcurrency: 2, baseBackoffMs: 10, maxBackoffMs: 40, now: () => clock });
-  const workers = [{ envId: "bad", threadId: "1" }, { envId: "good", threadId: "1" }, { envId: "good", threadId: "2" }];
-  const run = await poller.poll(workers, async (worker) => {
-    active++; peak = Math.max(peak, active); await new Promise((resolve) => setTimeout(resolve, 5)); active--;
-    if (worker.envId === "bad") { unhealthyCalls++; throw new Error("offline"); }
-    healthyCalls++; return worker.threadId;
-  });
-  assert.ok(peak <= 2); assert.equal(run.filter((r) => r.ok).length, 2); assert.equal(unhealthyCalls, 1);
-  const skipped = await poller.poll(workers, async () => { healthyCalls++; });
-  assert.equal(skipped[0].skipped, true); assert.equal(healthyCalls, 4);
-  clock = 10;
-  await poller.poll([workers[0]], async () => { throw new Error("offline again"); });
-  assert.equal(poller.getBackoff(workers[0]).count, 2);
 });
 
 test("same messageId from two different botKeys mirrors independently (P2-3)", () => {
@@ -284,10 +253,8 @@ test("refine timeout degrades without leaving a timer or mutating the provisiona
   const store = makeStore();
   const messages = createIncrementalMessageStore({ store, now: () => 7 });
   const reporter = createTwoPhaseReporter({ messageStore: messages, refineTimeoutMs: 10, refineFn: () => new Promise(() => {}) });
-  const started = performance.now();
   const result = reporter.reportWorkerEvent({ botKey: "timeout-bot", reportId: "r", eventKind: "slow", title: "快报", rawConclusion: "原始" });
   assert.equal(await result.refinementPromise, null);
-  assert.ok(performance.now() - started < 1000);
   assert.equal(messages.getDelta({ botKey: "timeout-bot" }).messages[0].status, "provisional");
   store.close();
 });

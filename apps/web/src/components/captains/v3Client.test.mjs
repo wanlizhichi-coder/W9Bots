@@ -67,8 +67,9 @@ beforeEach(() => {
 });
 
 describe("1. Happy Eyeballs parallel gateway racing (raceFastestGatewayUrl)", () => {
-  it("races candidates in parallel: picks 10ms fast node over 500ms slow node in <150ms, aborts slow node, and caches winner", async () => {
+  it("races candidates in parallel: picks the fast node without waiting for the slow node, aborts the slow probe, and caches the winner", async () => {
     let slowAborted = false;
+    let slowSettled = false;
     let probeCount = 0;
 
     const mockFetch = (url, init = {}) => {
@@ -76,9 +77,12 @@ describe("1. Happy Eyeballs parallel gateway racing (raceFastestGatewayUrl)", ()
       const u = String(url);
       return new Promise((resolve, reject) => {
         if (u.startsWith("http://slow.local:8319/health")) {
+          // The slow node would only answer far in the future; a racing client
+          // must return before this timer fires and abort the pending probe.
           const timer = setTimeout(() => {
+            slowSettled = true;
             resolve(new Response("ok", { status: 200 }));
-          }, 500);
+          }, 5_000);
           init.signal?.addEventListener(
             "abort",
             () => {
@@ -97,7 +101,7 @@ describe("1. Happy Eyeballs parallel gateway racing (raceFastestGatewayUrl)", ()
         if (u.startsWith("http://fast.local:8319/health")) {
           const timer = setTimeout(() => {
             resolve(new Response("ok", { status: 200 }));
-          }, 10);
+          }, 0);
           init.signal?.addEventListener(
             "abort",
             () => {
@@ -112,7 +116,6 @@ describe("1. Happy Eyeballs parallel gateway racing (raceFastestGatewayUrl)", ()
       });
     };
 
-    const started = performance.now();
     const winner = await raceFastestGatewayUrl(
       [
         "http://slow.local:8319/",
@@ -121,22 +124,19 @@ describe("1. Happy Eyeballs parallel gateway racing (raceFastestGatewayUrl)", ()
       ],
       { fetchImpl: mockFetch, timeoutMs: 1000 },
     );
-    const elapsedMs = performance.now() - started;
 
     assert.equal(winner, "http://fast.local:8319");
-    assert.ok(elapsedMs < 150, `Expected <150ms parallel race, took ${elapsedMs.toFixed(1)}ms`);
+    assert.equal(slowSettled, false, "Winner must be returned before the slow node answers");
     assert.equal(slowAborted, true, "Slow candidate probe should be aborted once fast node wins");
     assert.equal(probeCount, 3);
 
     // Second call with same candidates & fetchImpl must hit cache with 0 extra probes
-    const cachedStart = performance.now();
     const cachedWinner = await raceFastestGatewayUrl(
       ["http://slow.local:8319", "http://dead.local:8319", "http://fast.local:8319"],
       { fetchImpl: mockFetch },
     );
     assert.equal(cachedWinner, "http://fast.local:8319");
     assert.equal(probeCount, 3, "Cached route should not trigger additional /health probes");
-    assert.ok(performance.now() - cachedStart < 10);
   });
 
   it("rejects with V3GatewayError when all candidates fail or time out", async () => {
