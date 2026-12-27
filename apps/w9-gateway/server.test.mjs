@@ -8722,7 +8722,18 @@ test("W1 P0-1 upstream failure/timeout error bubbles, deterministic 400 fast-fai
     // 1) Deterministic 400: NO reasoning_effort retry; redacted error bubble persisted/mirrored/broadcast.
     const bot1 = "env-w1up:home-deterministic";
     const r1 = await chat(bot1, "DETERMINISTIC_400");
-    assert.equal(upstreamCalls.filter((c) => c.mode === "DETERMINISTIC_400").length, 1, "deterministic 400 must not be retried");
+    const deterministicCalls = upstreamCalls.filter((c) => c.mode === "DETERMINISTIC_400");
+    assert.equal(
+      deterministicCalls.length,
+      2,
+      "deterministic 400 is never retried with the same model; CW-04 switches once to an allowed fallback model",
+    );
+    assert.deepEqual(
+      deterministicCalls.map((c) => c.body.model),
+      ["gpt-6.2-sol", "claude-sonnet-5-6"],
+    );
+    assert.equal(r1.done.message.meta?.fallbackFrom, "gpt-6.2-sol");
+    assert.equal(r1.done.message.meta?.fallbackTo, "claude-sonnet-5-6");
     assert.match(r1.done.message.content, /^⚠️ 请求失败：上游模型返回 400：.*unknown provider/);
     assert.match(r1.done.message.content, /（请稍后重试或切换其他可用模型）$/);
     assert.equal(r1.done.message.content.includes("sk-proj-"), false, "error bubble must be redacted");
@@ -9741,11 +9752,16 @@ test("W1 P1 empty-promise repair call reuses the 400 param fallback, never retri
     assert.equal(act.status, "dispatched");
     assert.equal(act.v3WorkerId, "env-w1rep:home-retry:tc-repair-w1");
 
-    // 2) Deterministic repair 400 (unknown provider) → no retry, honest notice, intent counted.
+    // 2) Deterministic repair 400 (unknown provider) → no same-model retry; CW-04 switches once to
+    //    the allowed fallback model, which also fails → honest notice, intent counted.
     repairMode = "deterministic";
     repairRequests.length = 0;
     const r2 = await chat("env-w1rep:home-det", "帮我查一下日志文件报错的原因");
-    assert.equal(repairRequests.length, 1, "deterministic repair 400 must not be retried");
+    assert.deepEqual(
+      repairRequests.map((r) => r.model),
+      ["gpt-6.2-sol", "claude-sonnet-5-6"],
+      "deterministic repair 400 must not retry the same model; exactly one fallback switch",
+    );
     assert.match(r2.done.message.content, /刚才尚未触发后台派发/);
     assert.equal(sendCalls.length, 1, "no dispatch may happen when the repair failed");
     assert.equal(server.metricsTracker.snapshot().unfulfilledToolIntentCount, 1);

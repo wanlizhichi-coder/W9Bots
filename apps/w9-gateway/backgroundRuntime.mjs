@@ -264,21 +264,78 @@ const DISALLOWED_MODELS = new Set([
   "fable-5.2",
   "fable",
 ]);
+/** Env var that extends the built-in disallowed-model list (comma separated). */
+export const DISALLOWED_MODELS_ENV = "W9_DISALLOWED_MODELS";
 
-/** Match the gateway's model policy, including provider-qualified and spacing/separator variants. */
-export function isDisallowedModel(model) {
+function canonicalModelToken(value) {
+  return String(value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_.-]+/g, "");
+}
+
+function parseModelListEnv(value) {
+  if (Array.isArray(value)) {
+    return value.filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean);
+  }
+  if (typeof value !== "string") return [];
+  return value.split(",").map((item) => item.trim()).filter(Boolean);
+}
+
+/**
+ * Match the gateway's model policy, including provider-qualified and spacing/separator variants.
+ * `opts.env` (defaults to process.env) may extend the built-in denylist via `W9_DISALLOWED_MODELS`.
+ */
+export function isDisallowedModel(model, opts = {}) {
   if (!model || typeof model !== "string") return false;
   const normalized = model.trim().toLowerCase();
   const base = normalized.includes("/") ? normalized.split("/").at(-1) : normalized;
-  const canonical = base.replace(/[\s_.-]+/g, "");
-  return (
+  const canonical = canonicalModelToken(base);
+  if (
     DISALLOWED_MODELS.has(normalized) ||
     DISALLOWED_MODELS.has(base) ||
     base.startsWith("claude-fable-5-2") ||
     base.startsWith("claude-fable-5.2") ||
     canonical === "fable" ||
     canonical.includes("fable52")
-  );
+  ) {
+    return true;
+  }
+  const env = opts && opts.env && typeof opts.env === "object" ? opts.env : process.env;
+  const extraRaw = env && Object.prototype.hasOwnProperty.call(env, DISALLOWED_MODELS_ENV)
+    ? env[DISALLOWED_MODELS_ENV]
+    : process.env[DISALLOWED_MODELS_ENV];
+  for (const entry of parseModelListEnv(extraRaw)) {
+    const entryNormalized = entry.toLowerCase();
+    const entryBase = entryNormalized.includes("/") ? entryNormalized.split("/").at(-1) : entryNormalized;
+    const entryCanonical = canonicalModelToken(entryBase);
+    if (!entryCanonical) continue;
+    if (
+      normalized === entryNormalized ||
+      base === entryBase ||
+      base.startsWith(entryBase) ||
+      canonical === entryCanonical ||
+      canonical.startsWith(entryCanonical)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolve the default background model. `W9_DEFAULT_BACKGROUND_MODEL` can override the built-in
+ * default (e.g. when the shipped default becomes unavailable); disallowed values are ignored.
+ */
+export function resolveDefaultBackgroundModel(opts = {}) {
+  const envObject = opts && opts.env && typeof opts.env === "object" ? opts.env : undefined;
+  const candidate =
+    envObject && Object.prototype.hasOwnProperty.call(envObject, "W9_DEFAULT_BACKGROUND_MODEL")
+      ? envObject.W9_DEFAULT_BACKGROUND_MODEL
+      : process.env.W9_DEFAULT_BACKGROUND_MODEL;
+  const model = typeof candidate === "string" ? candidate.trim() : "";
+  if (!model || isDisallowedModel(model, { env: envObject || process.env })) return DEFAULT_BACKGROUND_MODEL;
+  return model;
 }
 
 /**
@@ -295,7 +352,9 @@ export function selectBackgroundModel(mainModel, opts = {}) {
       ? envObject.W9_BACKGROUND_MODEL
       : process.env.W9_BACKGROUND_MODEL;
   const model = typeof candidate === "string" ? candidate.trim() : "";
-  if (!model || isDisallowedModel(model)) return DEFAULT_BACKGROUND_MODEL;
+  if (!model || isDisallowedModel(model, { env: envObject || process.env })) {
+    return resolveDefaultBackgroundModel({ env: envObject });
+  }
   return model;
 }
 
