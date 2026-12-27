@@ -9374,7 +9374,7 @@ test("W1 P0-3 subagentRunner hardening: UTF-8 safe truncation, PATH, process-gro
   // --- reapOrphanedSubagentProcess kills the remote PROCESS GROUP ---
   const sshCalls = [];
   const reapRes = await reapOrphanedSubagentProcess(
-    { expectedCmd: "claude", remotePidFile: "/tmp/w9_subagent_sub_x.pid", sshTarget: "mac-mini-client" },
+    { expectedCmd: "claude", remotePidFile: "/tmp/w9_subagent_sub_x.pid", sshTarget: "remote-worker-1" },
     {
       execFileFn: async (file, args) => {
         sshCalls.push({ file, args });
