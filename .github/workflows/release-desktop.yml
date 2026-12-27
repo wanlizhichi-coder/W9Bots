@@ -130,7 +130,12 @@ permissions:
 jobs:
   build:
     name: Build ${{ inputs.label }}
-    runs-on: ${{ inputs.runner }}
+    # Dual-mode guard: release.yml already resolves the runner label. A caller
+    # that still passes a raw Blacksmith label only schedules on Blacksmith when
+    # this repository sets W9_CI_RUNNER_PROFILE=blacksmith; otherwise the job
+    # falls back to a GitHub-hosted runner for the target's platform and
+    # architecture instead of queueing forever on a label it cannot schedule.
+    runs-on: ${{ (vars.W9_CI_RUNNER_PROFILE == 'blacksmith' || !startsWith(inputs.runner, 'blacksmith-')) && inputs.runner || (inputs.platform == 'mac' && 'macos-latest') || (inputs.platform == 'linux' && inputs.arch == 'arm64' && 'ubuntu-24.04-arm') || 'ubuntu-latest' }}
     # Windows waits for the Linux CLI archive inside its own budget (see
     # "Wait for Linux CLI archive"), so it gets that wait on top of the usual 30.
     timeout-minutes: ${{ inputs.platform == 'win' && 70 || 30 }}
