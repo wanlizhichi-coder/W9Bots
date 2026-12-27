@@ -156,6 +156,23 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
     }
   }
 
+  /**
+   * CW-10: unconditional expired-ticket sweep for the periodic maintenance task (bypasses the
+   * 60s lazy-sweep throttle). Returns the number of expired tickets removed.
+   */
+  function purgeExpiredSseTickets(at = Number(now())) {
+    const atMs = Number.isFinite(Number(at)) ? Number(at) : Number(now());
+    let removed = 0;
+    for (const [key, entry] of sseTickets) {
+      if (!entry || entry.expiresAtMs <= atMs) {
+        sseTickets.delete(key);
+        removed += 1;
+      }
+    }
+    lastSseTicketSweepAt = atMs;
+    return removed;
+  }
+
   function checkOrigin(req = {}) {
     const origin = header(req, "origin");
     const method = requestMethod(req);
@@ -452,7 +469,7 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
     return safeEqual(expected, sig) ? result(true, { botHash, fileName: safe, exp: expiry }) : result(false, { code: "MEDIA_INVALID" });
   }
 
-  return { checkOrigin, applySecurityHeaders, mintPairingCode, exchangePairingCode, issueSseTicket, authenticateRequest, revokeDevice, revokeAllDevices, getDevice, authorizeAction, signMediaUrl, verifyMediaUrl, detectImageMagic, safeAttachmentName };
+  return { checkOrigin, applySecurityHeaders, mintPairingCode, exchangePairingCode, issueSseTicket, authenticateRequest, revokeDevice, revokeAllDevices, getDevice, authorizeAction, signMediaUrl, verifyMediaUrl, detectImageMagic, safeAttachmentName, purgeExpiredSseTickets };
 }
 
 export function createCredentialVault({ cliProxyBase = "http://127.0.0.1:8317", cliProxyKey = "", allowedT3Hosts = [], allowedMcpTools = [] } = {}) {

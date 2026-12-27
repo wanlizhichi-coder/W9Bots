@@ -669,11 +669,13 @@ export function createIdleMemoryReviewer(options = {}) {
   const withBotLock = options.withBotLock || (async (_botKey, fn) => fn());
   const callLlm = options.callLlm;
   const logger = options.logger || defaultLogger();
-  const idleMs = Number.isFinite(options.idleMs) ? Math.max(0, options.idleMs) : 15 * 60 * 1000;
+  // CW-05: raised idle threshold (120s) and minimum substantive turn count (8) so the legacy
+  // reviewer only fires after a meaningful idle backlog; callers can still override via options.
+  const idleMs = Number.isFinite(options.idleMs) ? Math.max(0, options.idleMs) : 120 * 1000;
   const turnInterval = Number.isFinite(options.turnInterval) ? Math.max(1, options.turnInterval) : 12;
-  const minTurnsForIdle = Number.isFinite(options.minTurnsForIdle) ? Math.max(0, options.minTurnsForIdle) : 3;
+  const minTurnsForIdle = Number.isFinite(options.minTurnsForIdle) ? Math.max(0, options.minTurnsForIdle) : 8;
   const maxMemoryItems = Number.isFinite(options.maxMemoryItems) ? Math.max(0, options.maxMemoryItems) : 80;
-  const enabled = typeof options.enabled === "boolean" ? options.enabled : process.env.W9_DISABLE_BACKGROUND_LLM !== "1";
+  let enabled = typeof options.enabled === "boolean" ? options.enabled : process.env.W9_DISABLE_BACKGROUND_LLM !== "1";
   const states = new Map();
   let disposed = false;
   const stats = { runs: 0, factsAdded: 0, errors: 0 };
@@ -821,6 +823,19 @@ export function createIdleMemoryReviewer(options = {}) {
   return {
     notifyTurnEnded,
     runReviewNow,
+    /**
+     * CW-05: runtime enable/disable switch. When v3 `memoryDream` is active the gateway turns the
+     * legacy reviewer off (dedupe) while keeping the fallback reachable via configuration.
+     */
+    setEnabled(next) {
+      enabled = Boolean(next);
+      if (!enabled) {
+        for (const state of states.values()) clearTimer(state);
+      }
+    },
+    isEnabled() {
+      return enabled;
+    },
     status() {
       let activeTimers = 0;
       let inFlightBots = 0;
