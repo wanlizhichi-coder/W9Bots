@@ -31,8 +31,9 @@ runs:
         echo "node=$(jq -r '.engines.node' package.json)" >> "$GITHUB_OUTPUT"
         echo "pnpm=$(jq -r '.packageManager' package.json)" >> "$GITHUB_OUTPUT"
 
-    # Restore only: "Save Vite+" below writes the toolchain before this job
-    # installs or runs project code.
+    # Restore only: pull requests read shared caches without writing branch-scoped
+    # tarballs into the 10 GB repository cache quota. Only pushes to w9-main/main
+    # save new entries below.
     # Pinned because release-desktop.yml signs builds with this action in the job.
     - name: Restore Vite+
       id: vp_cache
@@ -73,7 +74,11 @@ runs:
       run: vp pm cache dir
 
     - name: Save Vite+
-      if: steps.vp.outputs.version != '' && steps.vp_cache.outputs.cache-hit != 'true'
+      if: >-
+        github.event_name == 'push' &&
+        (github.ref == 'refs/heads/w9-main' || github.ref == 'refs/heads/main') &&
+        steps.vp.outputs.version != '' &&
+        steps.vp_cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.vite-plus
@@ -135,21 +140,26 @@ runs:
       run: vp install $INSTALL_ARGS
 
     - name: Save lockfile verification
-      if: inputs.install == 'true' && steps.pnpm_verified.outputs.cache-hit != 'true'
+      if: >-
+        inputs.install == 'true' &&
+        github.event_name == 'push' &&
+        (github.ref == 'refs/heads/w9-main' || github.ref == 'refs/heads/main') &&
+        steps.pnpm_verified.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.pnpm_store.outputs.verified }}
         key: ${{ steps.pnpm_verified.outputs.cache-primary-key }}
 
-    # A filtered install that started from the current full store adds nothing
-    # worth a second copy of it. A stacked PR, based on a branch other than the
-    # default, saves a ~1 GB store only its own reruns can read, so it only restores.
+    # PRs and non-default branches restore only: writing ~1 GB pnpm store tarballs
+    # on PR branches evicts shared entries from the 10 GB repository cache pool.
+    # Only pushes to w9-main (or main) publish new shared pnpm store entries.
     # Concurrent jobs with the same install args reserve one key, so the losers
     # compress the store for nothing; all but one pass save-pnpm-store: false.
     - name: Save pnpm store
       if: >-
         inputs.install == 'true' && inputs.save-pnpm-store == 'true' &&
-        (github.event_name != 'pull_request' || github.base_ref == github.event.repository.default_branch) &&
+        github.event_name == 'push' &&
+        (github.ref == 'refs/heads/w9-main' || github.ref == 'refs/heads/main') &&
         steps.pnpm_cache.outputs.cache-hit != 'true' &&
         (steps.pnpm_store.outputs.namespace == 'full' ||
           steps.pnpm_cache.outputs.cache-matched-key != format('pnpm-full-v1-{0}-{1}-{2}', runner.os, runner.arch, hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json')))
@@ -169,7 +179,7 @@ runs:
         T3_TASK_CACHE_READ_TOKEN: ${{ inputs.task-cache-read-token }}
       run: |
         node infra/task-cache/scripts/install-ci.ts
-        if [[ ( "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_BASE_REF" == main ) || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ) ]]; then
+        if [[ "$GITHUB_EVENT_NAME" == push && ( "$GITHUB_REF" == refs/heads/w9-main || "$GITHUB_REF" == refs/heads/main ) ]]; then
           echo 'VP_REMOTE_CACHE=read-write' >> "$GITHUB_ENV"
         else
           echo 'VP_REMOTE_CACHE=read' >> "$GITHUB_ENV"
