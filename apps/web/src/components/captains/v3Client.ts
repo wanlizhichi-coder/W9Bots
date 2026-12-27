@@ -2491,6 +2491,32 @@ export function shouldAutoDismissDockTask(task: V3DockTask, nowMs?: number): boo
   return current - task.completedAtMs >= AUTO_DISMISS_DELAY_MS;
 }
 
+/**
+ * Computes the earliest timestamp (`completedAtMs + AUTO_DISMISS_DELAY_MS`) at which
+ * any currently-visible auto-dismissable success task will expire, or `null` when
+ * no task is awaiting auto-dismissal (allowing callers to schedule zero idle timers).
+ */
+export function getNextDockAutoDismissAtMs(
+  tasks: readonly V3DockTask[],
+  visibleAsOfMs: number,
+): number | null {
+  let earliestDismissAt: number | null = null;
+  for (const task of tasks) {
+    if (!task || task.status !== "success") continue;
+    if (task.hasResult === true) continue;
+    if (typeof task.error === "string" && task.error.trim().length > 0) continue;
+    if (typeof task.completedAtMs !== "number" || !Number.isFinite(task.completedAtMs)) {
+      continue;
+    }
+    if (shouldAutoDismissDockTask(task, visibleAsOfMs)) continue;
+    const dismissAt = task.completedAtMs + AUTO_DISMISS_DELAY_MS;
+    if (earliestDismissAt === null || dismissAt < earliestDismissAt) {
+      earliestDismissAt = dismissAt;
+    }
+  }
+  return earliestDismissAt;
+}
+
 // ============================================================================
 // Memory & Dream API
 // ============================================================================
