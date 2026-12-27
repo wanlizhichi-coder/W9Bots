@@ -18,6 +18,12 @@ const RUNS_EVERYTHING = [
   /^apps\/mobile\/deps\//,
 ];
 
+// W9 gateway and bots are zero-dependency Node code outside the pnpm workspace.
+// They have their own fast-lane workflow (.github/workflows/w9-fast-ci.yml), so a
+// change there must not pull in the workspace's full rebuild.
+const W9_SCOPE = "w9";
+const W9 = [/^apps\/w9-gateway\//, /^bots\//];
+
 // Includes cross-package reads absent from package.json dependencies.
 const EXTRA_OWNERS = [
   // Vite configs and tsconfigs of these apps import scripts/lib directly.
@@ -124,6 +130,9 @@ function readWorkspace() {
 function ownersOf(file, roots) {
   const extra = EXTRA_OWNERS.flatMap(([pattern, names]) => (pattern.test(file) ? names : []));
   if (INERT.some((pattern) => pattern.test(file))) return extra;
+  // Checked before package.json: a manifest inside these directories stays in the
+  // W9 fast lane, which owns their dependencies and tests.
+  if (W9.some((pattern) => pattern.test(file))) return [W9_SCOPE, ...extra];
   // A manifest can change dependencies or versions other packages read.
   if (path.posix.basename(file) === "package.json") return null;
   if (RUNS_EVERYTHING.some((pattern) => pattern.test(file))) return null;
@@ -201,6 +210,8 @@ function decide(files, packages, full) {
       rust: everything || rust,
       release_smoke: scriptsChanged,
       mobile_native: files === null || files.some((file) => MOBILE_NATIVE.test(file)),
+      // W9 gateway/bots scope: tested by w9-fast-ci.yml, not by the workspace jobs.
+      w9: everything || has(W9_SCOPE),
     },
   };
 }
@@ -224,4 +235,124 @@ function main() {
 
 module.exports = { readWorkspace, decide };
 
-if (require.main === module) main();
+// `node .github/scripts/ci-changes.cjs --self-test` runs the regression tests for
+// the W9 scope. The W9 fast-lane workflow (.github/workflows/w9-fast-ci.yml) runs
+// them on every W9 change; the workspace CI keeps running its own script tests.
+function selfTest() {
+  const assert = require("node:assert/strict");
+  const { test } = require("node:test");
+  const packages = readWorkspace();
+  const run = (files, full = false) => {
+    const logged = [];
+    const original = console.error;
+    console.error = (line) => logged.push(String(line));
+    try {
+      return { ...decide(files, packages, full), logged };
+    } finally {
+      console.error = original;
+    }
+  };
+  const w9Only = {
+    affected: ["w9"],
+    outputs: {
+      build: false,
+      desktop_launch: false,
+      test: false,
+      test_packages: "",
+      test_web: false,
+      test_server: false,
+      rust: false,
+      release_smoke: false,
+      mobile_native: false,
+      w9: true,
+    },
+  };
+
+  test("W9 gateway and bots files are an independent W9 scope, not a full rebuild", () => {
+    for (const file of [
+      "apps/w9-gateway/server.mjs",
+      "apps/w9-gateway/v3/db.mjs",
+      "apps/w9-gateway/v3/db.test.mjs",
+      "apps/w9-gateway/v3-prod-smoke.test.mjs",
+      "bots/chief-of-staff/AGENTS.md",
+      "bots/chief-of-staff/scripts/ops-check.sh",
+    ]) {
+      const { affected, outputs, logged } = run([file]);
+      assert.deepEqual(affected, w9Only.affected, file);
+      assert.deepEqual(outputs, w9Only.outputs, file);
+      assert.deepEqual(logged, [], `${file} must not log "Runs everything"`);
+    }
+  });
+
+  test("W9 changes combine with workspace changes without widening to every package", () => {
+    const web = run(["apps/w9-gateway/server.mjs", "apps/web/src/App.tsx"]);
+    assert.deepEqual(web.affected, ["@t3tools/scripts", "@t3tools/web", "w9"]);
+    assert.equal(web.outputs.build, true);
+    assert.equal(web.outputs.test, true);
+    assert.equal(web.outputs.test_web, true);
+    assert.equal(web.outputs.test_server, false);
+    assert.equal(web.outputs.rust, false);
+    assert.equal(web.outputs.release_smoke, false);
+    assert.equal(web.outputs.w9, true);
+    assert.deepEqual(web.logged, []);
+  });
+
+  test("workspace, root config, and unknown paths keep their existing decisions", () => {
+    const web = run(["apps/web/src/components/captains/v3Client.test.mjs"]);
+    assert.deepEqual(web.affected, ["@t3tools/scripts", "@t3tools/web"]);
+    assert.equal(web.outputs.test_web, true);
+    assert.equal(web.outputs.w9, false);
+
+    const server = run(["apps/server/src/server.ts"]);
+    assert.deepEqual(server.affected, ["@t3tools/evals", "@t3tools/scripts", "t3"]);
+    assert.equal(server.outputs.test_server, true);
+    assert.equal(server.outputs.test_web, false);
+    assert.equal(server.outputs.w9, false);
+
+    const docs = run(["docs/readme.md"]);
+    assert.deepEqual(docs.affected, []);
+    assert.equal(docs.outputs.test, false);
+    assert.equal(docs.outputs.w9, false);
+    assert.deepEqual(docs.logged, []);
+
+    for (const file of [
+      "package.json",
+      "pnpm-workspace.yaml",
+      "random/unknown.txt",
+      "packages/shared/src/HostProcess.ts",
+    ]) {
+      const full = run([file]);
+      assert.equal(full.affected.length, packages.length, file);
+      assert.equal(full.outputs.test_packages, "", file);
+      assert.equal(full.outputs.test_web, true, file);
+      assert.equal(full.outputs.test_server, true, file);
+      assert.equal(full.outputs.rust, true, file);
+      assert.equal(full.outputs.release_smoke, true, file);
+      assert.equal(full.outputs.w9, true, file);
+      assert.ok(
+        full.logged.some((line) => line.startsWith("Runs everything:")),
+        `${file} must log "Runs everything"`,
+      );
+    }
+  });
+
+  test("W9 files still run every job when mixed with a root config edit or forced full", () => {
+    for (const [files, full] of [
+      [["apps/w9-gateway/server.mjs", "package.json"], false],
+      [["bots/chief-of-staff/AGENTS.md"], true],
+      [null, false],
+    ]) {
+      const { affected, outputs } = run(files, full);
+      assert.equal(affected.length, packages.length);
+      assert.equal(outputs.test_packages, "");
+      assert.equal(outputs.test_web, true);
+      assert.equal(outputs.test_server, true);
+      assert.equal(outputs.w9, true);
+    }
+  });
+}
+
+if (require.main === module) {
+  if (process.argv.includes("--self-test")) selfTest();
+  else main();
+}
