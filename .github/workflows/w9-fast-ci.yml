@@ -1,0 +1,92 @@
+name: W9 Fast CI
+
+# W9 gateway and bots are zero-dependency Node code outside the pnpm workspace.
+# This lane runs their node:test suites directly on Node 26 (built-in
+# node:sqlite and TypeScript type stripping) with no `pnpm install`.
+# .github/scripts/ci-changes.cjs keeps these paths out of the workspace rebuild,
+# so the heavy CI jobs skip W9-only changes.
+#
+# Runners: public repositories run free on GitHub-hosted `ubuntu-latest`.
+# Set the repository variable W9_CI_RUNNER_PROFILE=blacksmith to use Blacksmith.
+on:
+  push:
+    branches:
+      - w9-main
+      - feat/multi-agent-v3
+    paths:
+      - apps/w9-gateway/**
+      - apps/web/src/components/captains/v3Client.test.mjs
+      - bots/**
+      - .github/workflows/w9-fast-ci.yml
+  pull_request:
+    paths:
+      - apps/w9-gateway/**
+      - apps/web/src/components/captains/v3Client.test.mjs
+      - bots/**
+      - .github/workflows/w9-fast-ci.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: w9-fast-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Guards the split: a W9-only change must never trigger the workspace's
+  # 56-package rebuild. Runs the regression tests inside ci-changes.cjs.
+  scope-guard:
+    name: W9 scope guard
+    runs-on: ${{ vars.W9_CI_RUNNER_PROFILE == 'blacksmith' && 'blacksmith-4vcpu-2404' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /.github/scripts/ci-changes.cjs
+            /pnpm-workspace.yaml
+            /*/package.json
+            /*/*/package.json
+            /apps/mobile-nitro/Modules/*/package.json
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "26"
+
+      - name: Check W9 paths stay out of the workspace rebuild
+        run: node .github/scripts/ci-changes.cjs --self-test
+
+  test:
+    name: W9 tests (${{ matrix.group }})
+    runs-on: ${{ vars.W9_CI_RUNNER_PROFILE == 'blacksmith' && 'blacksmith-4vcpu-2404' || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: gateway
+            files: apps/w9-gateway/*.test.mjs
+          - group: gateway-v3
+            files: apps/w9-gateway/v3/*.test.mjs
+          - group: v3Client
+            files: apps/web/src/components/captains/v3Client.test.mjs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "26"
+
+      # No `pnpm install`: these suites import only node: builtins and repo files.
+      - name: Run node:test suites
+        run: node --test ${{ matrix.files }}
