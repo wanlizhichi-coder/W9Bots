@@ -1,14 +1,18 @@
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
+import crypto from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
-import { spawn as spawnProcess, execFileSync, execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn as spawnProcess, execFile } from "node:child_process";
 import { isDisallowedModel, redactSecretsText } from "./backgroundRuntime.mjs";
 
 export { isDisallowedModel };
 
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
+const DEFAULT_COMMAND_CACHE_TTL_MS = 30_000;
+const MAX_COMMAND_CACHE_ENTRIES = 256;
+const MAX_SSH_CONTROL_PATH_BYTES = 96;
+const DEFAULT_SSH_CONTROL_PERSIST = "120s";
 
 const DEFAULT_ROUTES = [
   { aliases: ["local", "server", "default", "本机"], mode: "local", machineLabel: "Local Host", environmentId: process.env.W9_T3_LOCAL_ENV_ID || "local", defaultHome: os.homedir() },
@@ -120,6 +124,103 @@ export function truncateUtf8Tail(text, maxBytes) {
   return buf.subarray(start).toString("utf8");
 }
 
+/**
+ * O(N) byte-counted chunk ring buffer capped at `maxBytes`.
+ * Avoids per-chunk string concatenation and full-buffer UTF-8 re-encoding; concatenates and
+ * skips leading UTF-8 continuation bytes (`10xxxxxx`) lazily when read.
+ */
+export function createByteRingCapture(maxBytes = MAX_CAPTURE_BYTES) {
+  const parsed = Number(maxBytes);
+  const limit = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+  let chunks = [];
+  let head = 0;
+  let totalBytes = 0;
+  let truncated = false;
+  let cachedText = "";
+
+  function append(value) {
+    if (limit <= 0 || value === null || value === undefined || value === "") return;
+    let buf;
+    if (Buffer.isBuffer(value)) {
+      buf = value;
+    } else if (value instanceof Uint8Array) {
+      buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+    } else {
+      const str = String(value);
+      if (!str) return;
+      buf = Buffer.from(str, "utf8");
+    }
+    if (buf.length === 0) return;
+    cachedText = null;
+
+    if (buf.length >= limit) {
+      if (totalBytes > 0 || buf.length > limit) truncated = true;
+      chunks = [buf.length === limit ? buf : buf.subarray(buf.length - limit)];
+      head = 0;
+      totalBytes = limit;
+      return;
+    }
+
+    chunks.push(buf);
+    totalBytes += buf.length;
+
+    if (totalBytes > limit) {
+      truncated = true;
+      while (head < chunks.length - 1 && totalBytes - chunks[head].length >= limit) {
+        totalBytes -= chunks[head].length;
+        chunks[head] = null;
+        head += 1;
+      }
+      if (totalBytes > limit) {
+        const excess = totalBytes - limit;
+        chunks[head] = chunks[head].subarray(excess);
+        totalBytes = limit;
+      }
+      if (head >= 1024 && head * 2 >= chunks.length) {
+        chunks = chunks.slice(head);
+        head = 0;
+      }
+    }
+  }
+
+  function toBuffer() {
+    if (totalBytes === 0 || head >= chunks.length) return Buffer.alloc(0);
+    const liveCount = chunks.length - head;
+    const merged =
+      liveCount === 1
+        ? chunks[head]
+        : Buffer.concat(head === 0 ? chunks : chunks.slice(head), totalBytes);
+    chunks = [merged];
+    head = 0;
+    if (!truncated) return merged;
+    let start = 0;
+    while (start < merged.length && (merged[start] & 0xc0) === 0x80) start += 1;
+    return start === 0 ? merged : merged.subarray(start);
+  }
+
+  function toString() {
+    if (cachedText !== null) return cachedText;
+    if (totalBytes === 0) {
+      cachedText = "";
+      return cachedText;
+    }
+    cachedText = toBuffer().toString("utf8");
+    return cachedText;
+  }
+
+  return {
+    append,
+    toBuffer,
+    toString,
+    get byteLength() {
+      return totalBytes;
+    },
+    get truncated() {
+      return truncated;
+    },
+  };
+}
+
 function routesWithOverrides() {
   const overrides = routeOverrides();
   const matchedKeys = new Set();
@@ -217,10 +318,159 @@ export function resolveSubagentTarget(input = {}) {
   return { ...route, cwd, projectName: input.projectName || "" };
 }
 
-function commandExists(command) {
-  if (path.isAbsolute(command)) return fs.existsSync(command);
-  const env = sanitizeSubagentEnv(process.env, { PATH: buildSubagentLocalPath(process.env) });
-  try { execFileSync("which", [command], { stdio: "ignore", env }); return true; } catch { return false; }
+const commandExistsCache = new Map();
+
+export function clearCommandExistsCache() {
+  commandExistsCache.clear();
+}
+
+function setCommandCache(key, exists, expiresAt) {
+  if (commandExistsCache.has(key)) {
+    commandExistsCache.delete(key);
+  } else if (commandExistsCache.size >= MAX_COMMAND_CACHE_ENTRIES) {
+    const oldestKey = commandExistsCache.keys().next().value;
+    if (oldestKey !== undefined) commandExistsCache.delete(oldestKey);
+  }
+  commandExistsCache.set(key, { exists, expiresAt });
+}
+
+function isExecutableFile(candidate) {
+  try {
+    fs.accessSync(candidate, fs.constants.X_OK);
+    const st = fs.statSync(candidate);
+    return st.isFile() && (st.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+export function commandExists(command, options = {}) {
+  if (typeof command !== "string") return false;
+  const cmd = command.trim();
+  if (!cmd || cmd.includes("\0")) return false;
+
+  const opts = options && typeof options === "object" ? options : {};
+  const baseEnv = opts.env && typeof opts.env === "object" ? opts.env : process.env;
+  const rawTtl = opts.ttlMs ?? baseEnv.W9_SUBAGENT_COMMAND_CACHE_TTL_MS;
+  const parsedTtl = rawTtl !== undefined && rawTtl !== "" ? Number(rawTtl) : DEFAULT_COMMAND_CACHE_TTL_MS;
+  const ttlMs = Number.isFinite(parsedTtl) ? Math.max(0, parsedTtl) : DEFAULT_COMMAND_CACHE_TTL_MS;
+  const now = typeof opts.now === "function" ? opts.now() : Date.now();
+  const useCache = !opts.bypassCache && ttlMs > 0;
+
+  const hasPathSep = path.isAbsolute(cmd) || cmd.includes("/") || (path.sep !== "/" && cmd.includes(path.sep));
+  if (hasPathSep) {
+    const resolved = path.isAbsolute(cmd) ? cmd : path.resolve(cmd);
+    const cacheKey = `abs\0${resolved}`;
+    if (useCache) {
+      const cached = commandExistsCache.get(cacheKey);
+      if (cached && now < cached.expiresAt) return cached.exists;
+    }
+    const exists = isExecutableFile(resolved);
+    if (useCache) setCommandCache(cacheKey, exists, now + ttlMs);
+    return exists;
+  }
+
+  const hasExplicitPath = typeof opts.path === "string";
+  const rawPath = hasExplicitPath ? opts.path : typeof baseEnv.PATH === "string" ? baseEnv.PATH : "";
+  const rawHome = hasExplicitPath ? "" : typeof baseEnv.HOME === "string" ? baseEnv.HOME : os.homedir();
+  const cacheKey = `${hasExplicitPath ? "p" : "e"}\0${rawHome}\0${rawPath}\0${cmd}`;
+  if (useCache) {
+    const cached = commandExistsCache.get(cacheKey);
+    if (cached && now < cached.expiresAt) return cached.exists;
+  }
+
+  const effectivePath = hasExplicitPath ? opts.path : buildSubagentLocalPath(baseEnv);
+  let exists = false;
+  for (const dir of effectivePath.split(path.delimiter)) {
+    if (!dir) continue;
+    if (isExecutableFile(path.join(dir, cmd))) {
+      exists = true;
+      break;
+    }
+  }
+  if (useCache) setCommandCache(cacheKey, exists, now + ttlMs);
+  return exists;
+}
+
+export function isSshControlMasterEnabled(env = process.env) {
+  const raw = String(env?.W9_SSH_CONTROL_MASTER ?? "").trim().toLowerCase();
+  if (!raw) return true;
+  return !["0", "false", "off", "no", "disabled"].includes(raw);
+}
+
+function ensurePrivateMuxDir(dirPath) {
+  try {
+    fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    const st = fs.lstatSync(dirPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
+    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
+      fs.chmodSync(dirPath, 0o700);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveSshControlPath(sshHost, options = {}) {
+  const target = String(sshHost || "").trim();
+  if (!target) return "";
+  const opts = options && typeof options === "object" ? options : {};
+  const uidNum = opts.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
+  const pidNum = opts.pid ?? process.pid;
+  const uidTag = Math.max(0, Number(uidNum) || 0).toString(36);
+  const pidTag = Math.max(0, Number(pidNum) || 0).toString(36);
+  const digest = crypto.createHash("sha256").update(`${uidNum}:${pidNum}:${target}`).digest("hex").slice(0, 12);
+
+  const dirName = `w9s-${uidTag}`;
+  const sockName = `${pidTag}-${digest}`;
+  const preferredTmp = path.resolve(opts.tmpDir || os.tmpdir());
+  const roots = [preferredTmp];
+  if (preferredTmp !== "/tmp") roots.push("/tmp");
+
+  for (const root of roots) {
+    if (!root || /\s/.test(root)) continue;
+    const muxDir = path.join(root, dirName);
+    const candidate = path.join(muxDir, sockName);
+    if (Buffer.byteLength(candidate, "utf8") > MAX_SSH_CONTROL_PATH_BYTES) continue;
+    if (opts.ensureDir !== false && !ensurePrivateMuxDir(muxDir)) continue;
+    return candidate;
+  }
+  return "";
+}
+
+export function buildSshControlMasterArgs(sshHost, options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const env = opts.env && typeof opts.env === "object" ? opts.env : process.env;
+  if (!isSshControlMasterEnabled(env)) return [];
+  const controlPath = resolveSshControlPath(sshHost, opts);
+  if (!controlPath) return [];
+  return [
+    "-o",
+    "ControlMaster=auto",
+    "-o",
+    `ControlPersist=${DEFAULT_SSH_CONTROL_PERSIST}`,
+    "-o",
+    `ControlPath=${controlPath}`,
+  ];
+}
+
+function buildSshSpawnArgs(sshHost, remoteCommand, env = process.env) {
+  return [
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=30",
+    "-o",
+    "ServerAliveCountMax=3",
+    ...buildSshControlMasterArgs(sshHost, { env }),
+    "--",
+    sshHost,
+    remoteCommand,
+  ];
 }
 
 export function resolveSubagentAgentAndModel(input = {}) {
@@ -309,7 +559,7 @@ export function buildSubagentCommandSpec(input = {}) {
     command = target.mode === "ssh" ? "ssh" : bin;
     if (target.mode === "ssh") {
       const remote = buildRemoteShellCommand({ bin, args, cwd: target.cwd, pidfile: remotePidfile });
-      args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3", "--", target.sshHost, remote];
+      args = buildSshSpawnArgs(target.sshHost, remote);
     }
   } else {
     const bin = process.env.W9_SUBAGENT_CLAUDE_BIN || "claude";
@@ -317,11 +567,33 @@ export function buildSubagentCommandSpec(input = {}) {
     command = target.mode === "ssh" ? "ssh" : bin;
     if (target.mode === "ssh") {
       const remote = buildRemoteShellCommand({ bin, args, cwd: target.cwd, pidfile: remotePidfile });
-      args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3", "--", target.sshHost, remote];
+      args = buildSshSpawnArgs(target.sshHost, remote);
     }
   }
   const env = sanitizeSubagentEnv(process.env, { PATH: buildSubagentLocalPath(process.env) });
   return { command, args, cwd: target.mode === "local" ? target.cwd : undefined, env, prompt, agent, model, target, readOnly, title: input.title || "后台任务", remotePidfile };
+}
+
+function extractStructuredEventText(ev, agent = "") {
+  if (!ev || typeof ev !== "object") return null;
+  if (agent === "claude") {
+    if (typeof ev.result === "string" && ev.result.trim()) return ev.result;
+    if (Array.isArray(ev.content)) {
+      const joined = ev.content.map((x) => (typeof x === "string" ? x : x?.text || "")).join("\n");
+      if (joined.trim()) return joined;
+    }
+    if (typeof ev.content === "string" && ev.content.trim()) return ev.content;
+  }
+  const item = ev.item || ev.msg || ev;
+  if (item?.type === "agent_message" && typeof item.text === "string") return item.text;
+  if (item?.type === "agent_message" && typeof item.message === "string") return item.message;
+  if (item?.type === "message" && item?.role !== "user" && typeof item.message === "string") return item.message;
+  if (item?.type === "message" && item?.role !== "user" && typeof item.text === "string") return item.text;
+  if (ev.type === "response.output_text.done" && typeof ev.text === "string") return ev.text;
+  if (ev.type === "response.output_text.done" && typeof ev.output_text === "string") return ev.output_text;
+  if (ev.type === "item.completed" && typeof ev.item?.text === "string") return ev.item.text;
+  if (ev.type === "result" && typeof ev.result === "string") return ev.result;
+  return null;
 }
 
 export function extractSubagentOutput(agentOrResult, maybeStdout = "") {
@@ -332,7 +604,13 @@ export function extractSubagentOutput(agentOrResult, maybeStdout = "") {
   }
   const texts = [];
   for (const line of stdout.split(/\r?\n/)) {
-    try { const ev = JSON.parse(line); const item = ev?.item || ev?.msg || ev; if (item?.type === "agent_message" && typeof item.text === "string") texts.push(item.text); else if (item?.type === "agent_message" && typeof item.message === "string") texts.push(item.message); else if (item?.type === "message" && typeof item.message === "string") texts.push(item.message); else if (item?.type === "message" && typeof item.text === "string") texts.push(item.text); else if (ev?.type === "response.output_text.done" && typeof ev.text === "string") texts.push(ev.text); else if (ev?.type === "response.output_text.done" && typeof ev.output_text === "string") texts.push(ev.output_text); else if (ev?.type === "item.completed" && typeof ev?.item?.text === "string") texts.push(ev.item.text); } catch {}
+    const trimmed = line.trim();
+    if (trimmed.length < 2 || trimmed.charCodeAt(0) !== 0x7b || trimmed.charCodeAt(trimmed.length - 1) !== 0x7d) continue;
+    try {
+      const ev = JSON.parse(trimmed);
+      const candidate = extractStructuredEventText(ev, agent);
+      if (typeof candidate === "string") texts.push(candidate);
+    } catch {}
   }
   return (texts.length ? texts.at(-1) : stdout.replace(/^\s*data:\s*/gm, "").trim()).trim();
 }
@@ -373,7 +651,20 @@ export async function reapOrphanedSubagentProcess(record, options = {}) {
     const termKill = `kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true`;
     const forceKill = `kill -KILL -- -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true`;
     const cmd = `if [ -s ${shellQuote(pidFile)} ]; then pid=$(cat ${shellQuote(pidFile)}); case "$pid" in (*[!0-9]*|'') exit 2;; esac; line=$(ps -o command= -p "$pid" 2>/dev/null || true); case "$line" in ${expectedPattern}) ${termKill}; sleep 0.2; ${forceKill};; (*) exit 3;; esac; rm -f ${shellQuote(pidFile)}; fi`;
-    await execFileFn("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", record.sshTarget, cmd], { encoding: "utf8" });
+    await execFileFn(
+      "ssh",
+      [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        ...buildSshControlMasterArgs(record.sshTarget, { env: options.env || process.env }),
+        "--",
+        record.sshTarget,
+        cmd,
+      ],
+      { encoding: "utf8" },
+    );
     return { ok: true, remote: true, sshTarget: record.sshTarget };
   } catch (error) { return { ok: false, reason: "remote_reap_failed", error: error?.message || String(error) }; }
 }
@@ -401,17 +692,116 @@ export function createSubagentManager(options = {}) {
   let onComplete = typeof options.onComplete === "function" ? options.onComplete : null;
   let disposed = false;
 
-  function appendCapture(ctx, stream, value) {
-    const decoder = stream === "stdout" ? ctx.stdoutDecoder : ctx.stderrDecoder;
-    const text = Buffer.isBuffer(value) ? decoder.write(value) : String(value ?? ""); if (!text) return;
-    const current = ctx[stream]; const combined = current + text;
-    // W1: tail truncation skips UTF-8 continuation bytes so Chinese text is never cut in half.
-    ctx[stream] = truncateUtf8Tail(combined, MAX_CAPTURE_BYTES);
-    if (stream === "stdout") {
-      ctx.stdoutLines += text; if (Buffer.byteLength(ctx.stdoutLines, "utf8") > MAX_CAPTURE_BYTES) ctx.stdoutLines = truncateUtf8Tail(ctx.stdoutLines, MAX_CAPTURE_BYTES); const lines = ctx.stdoutLines.split(/\r?\n/); ctx.stdoutLines = lines.pop() || "";
-      for (const line of lines) { try { const ev = JSON.parse(line); const item = ev?.item || ev?.msg || ev; const candidate = item?.type === "agent_message" ? (item.text || item.message) : ev?.type === "response.output_text.done" ? (ev.text || ev.output_text) : ev?.type === "item.completed" ? ev.item?.text : null; if (typeof candidate === "string" && candidate.trim()) ctx.latestStructuredText = candidate.trim(); } catch {} }
+  function parseStructuredJsonlLine(ctx, rawLine) {
+    if (!rawLine) return;
+    const trimmed = rawLine.trim();
+    if (trimmed.length < 2 || trimmed.charCodeAt(0) !== 0x7b || trimmed.charCodeAt(trimmed.length - 1) !== 0x7d) {
+      return;
+    }
+    try {
+      const ev = JSON.parse(trimmed);
+      const candidate = extractStructuredEventText(ev, ctx.spec?.agent);
+      if (typeof candidate === "string" && candidate.trim()) {
+        ctx.latestStructuredText = candidate.trim();
+      }
+    } catch {
+      // ignore non-JSON lines
     }
   }
+
+  function appendStdoutJsonlText(ctx, text) {
+    if (!text) return;
+    if (text.indexOf("\n") === -1) {
+      if (ctx.stdoutLineOverflowed) return;
+      const chunkBytes = Buffer.byteLength(text, "utf8");
+      if (ctx.stdoutLineBytes + chunkBytes > MAX_CAPTURE_BYTES) {
+        ctx.stdoutLineParts.length = 0;
+        ctx.stdoutLineBytes = 0;
+        ctx.stdoutLineOverflowed = true;
+        return;
+      }
+      ctx.stdoutLineParts.push(text);
+      ctx.stdoutLineBytes += chunkBytes;
+      return;
+    }
+
+    const segments = text.split(/\r?\n/);
+    if (!ctx.stdoutLineOverflowed) {
+      const firstSeg = segments[0];
+      const firstBytes = Buffer.byteLength(firstSeg, "utf8");
+      if (ctx.stdoutLineBytes + firstBytes <= MAX_CAPTURE_BYTES) {
+        const firstLine =
+          ctx.stdoutLineParts.length === 0
+            ? firstSeg
+            : (ctx.stdoutLineParts.push(firstSeg), ctx.stdoutLineParts.join(""));
+        parseStructuredJsonlLine(ctx, firstLine);
+      }
+    }
+    ctx.stdoutLineParts.length = 0;
+    ctx.stdoutLineBytes = 0;
+    ctx.stdoutLineOverflowed = false;
+
+    for (let i = 1; i < segments.length - 1; i += 1) {
+      const seg = segments[i];
+      if (seg && Buffer.byteLength(seg, "utf8") <= MAX_CAPTURE_BYTES) {
+        parseStructuredJsonlLine(ctx, seg);
+      }
+    }
+
+    const tail = segments[segments.length - 1];
+    if (tail) {
+      const tailBytes = Buffer.byteLength(tail, "utf8");
+      if (tailBytes <= MAX_CAPTURE_BYTES) {
+        ctx.stdoutLineParts.push(tail);
+        ctx.stdoutLineBytes = tailBytes;
+      } else {
+        ctx.stdoutLineOverflowed = true;
+      }
+    }
+  }
+
+  function appendCapture(ctx, stream, value) {
+    if (value === null || value === undefined || value === "") return;
+    const capture = stream === "stdout" ? ctx.stdoutCapture : ctx.stderrCapture;
+    if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+      const buf = Buffer.isBuffer(value)
+        ? value
+        : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      if (buf.length === 0) return;
+      capture.append(buf);
+      if (stream === "stdout") {
+        const decoded = ctx.stdoutDecoder.write(buf);
+        if (decoded) appendStdoutJsonlText(ctx, decoded);
+      }
+      return;
+    }
+    const text = String(value);
+    if (!text) return;
+    capture.append(text);
+    if (stream === "stdout") {
+      const pending = ctx.stdoutDecoder.end();
+      if (pending) appendStdoutJsonlText(ctx, pending);
+      appendStdoutJsonlText(ctx, text);
+    }
+  }
+
+  function flushCapture(ctx) {
+    if (!ctx.decoderEnded) {
+      ctx.decoderEnded = true;
+      const rem = ctx.stdoutDecoder.end();
+      if (rem) appendStdoutJsonlText(ctx, rem);
+    }
+    if (!ctx.stdoutLineOverflowed && ctx.stdoutLineParts.length > 0) {
+      const trailingLine =
+        ctx.stdoutLineParts.length === 1
+          ? ctx.stdoutLineParts[0]
+          : ctx.stdoutLineParts.join("");
+      ctx.stdoutLineParts.length = 0;
+      ctx.stdoutLineBytes = 0;
+      parseStructuredJsonlLine(ctx, trailingLine);
+    }
+  }
+
   function killProcess(ctx, signal) { const pid = ctx.child?.pid; if (!pid) return; let sent = false; if (ctx.spec.target?.mode === "local") { try { process.kill(-pid, signal); sent = true; } catch {} } if (!sent) { try { ctx.child.kill(signal); } catch {} } }
   function scheduleKill(ctx, finishTimeout = false) { if (ctx.killTimer || ctx.settled) return; if (graceMs <= 0) { killProcess(ctx, "SIGKILL"); if (finishTimeout && executor) finish(ctx, "timeout", { error: "子代理超时" }); return; } ctx.killTimer = setTimeout(() => { ctx.killTimer = null; if (!ctx.settled) { killProcess(ctx, "SIGKILL"); if (finishTimeout && executor) finish(ctx, "timeout", { error: "子代理超时" }); } }, graceMs); ctx.killTimer.unref?.(); }
   /**
@@ -457,8 +847,9 @@ export function createSubagentManager(options = {}) {
 
   function finish(ctx, status, data = {}) {
     if (ctx.settled) return; ctx.settled = true; if (ctx.timer) clearTimeout(ctx.timer); if (ctx.killTimer) clearTimeout(ctx.killTimer);
+    flushCapture(ctx);
     active.delete(ctx.record.subagentId); activeSubagentIds.delete(ctx.record.subagentId);
-    const finishedAt = new Date().toISOString(); const durationMs = Date.now() - ctx.startedMs; const output = (typeof data.output === "string" && data.output.trim() ? data.output : "") || (ctx.latestStructuredText && ctx.latestStructuredText.trim() ? ctx.latestStructuredText : "") || extractSubagentOutput({ agent: ctx.spec.agent, stdout: ctx.stdout }); const error = data.error ? String(data.error) : (status === "failed" ? String(ctx.stderr || "子代理执行失败").trim() : "");
+    const finishedAt = new Date().toISOString(); const durationMs = Date.now() - ctx.startedMs; const output = (typeof data.output === "string" && data.output.trim() ? data.output : "") || (ctx.latestStructuredText && ctx.latestStructuredText.trim() ? ctx.latestStructuredText : "") || extractSubagentOutput({ agent: ctx.spec.agent, stdout: ctx.stdoutCapture.toString() }); const error = data.error ? String(data.error) : (status === "failed" ? String(ctx.stderrCapture.toString() || "子代理执行失败").trim() : "");
     // W1: summary / outputPreview / error are always redacted before they leave the runner.
     Object.assign(ctx.record, { status, finishedAt, durationMs, exitCode: data.exitCode ?? (status === "completed" ? 0 : null), summary: redactSecretsText(output.slice(0, 4000)), outputPreview: redactSecretsText(output.slice(-2000)), error: error ? redactSecretsText(error) || undefined : undefined, updatedAt: finishedAt });
     ctx.completionPromise = onComplete && !disposed ? Promise.resolve(onComplete({ ...ctx.record }, data)).catch(() => {}) : Promise.resolve(); ctx.resolve?.({ ...ctx.record });
@@ -472,13 +863,13 @@ export function createSubagentManager(options = {}) {
       else {
         if (ctx.cancelled) return finish(ctx, "cancelled", { error: "子代理已取消" });
         ctx.child = spawnProcess(ctx.spec.command, ctx.spec.args, { cwd: ctx.spec.cwd, env: ctx.spec.env, detached: ctx.spec.target?.mode === "local", stdio: ["pipe", "pipe", "pipe"] }); ctx.record.pid = ctx.child.pid; ctx.record.pgid = ctx.spec.target?.mode === "local" && ctx.child.pid ? -ctx.child.pid : undefined; ctx.record.updatedAt = new Date().toISOString(); options.onState?.({ ...ctx.record }); ctx.child.stdout?.on("data", (chunk) => appendCapture(ctx, "stdout", chunk)); ctx.child.stderr?.on("data", (chunk) => appendCapture(ctx, "stderr", chunk));
-        result = await new Promise((resolve, reject) => { ctx.child.once("error", reject); ctx.child.once("close", (code, signal) => { appendCapture(ctx, "stdout", ctx.stdoutDecoder.end()); appendCapture(ctx, "stderr", ctx.stderrDecoder.end()); resolve({ exitCode: code, signal, stdout: ctx.stdout, stderr: ctx.stderr }); }); ctx.child.stdin?.on("error", () => {}); ctx.child.stdin?.end(ctx.spec.prompt); });
+        result = await new Promise((resolve, reject) => { ctx.child.once("error", reject); ctx.child.once("close", (code, signal) => { flushCapture(ctx); resolve({ exitCode: code, signal }); }); ctx.child.stdin?.on("error", () => {}); ctx.child.stdin?.end(ctx.spec.prompt); });
       }
       if (ctx.settled) return; if (ctx.timedOut) return finish(ctx, "timeout", { error: `子代理超时（${Math.round(timeout.sec)} 秒）` }); if (ctx.cancelled || result?.status === "cancelled" || result?.cancelled) return finish(ctx, "cancelled", result); if (result?.status === "timeout") return finish(ctx, "timeout", result);
-      const exitCode = result?.exitCode ?? result?.code; if (result?.stdout && result.stdout !== ctx.stdout) appendCapture(ctx, "stdout", result.stdout); if (result?.stderr && result.stderr !== ctx.stderr) appendCapture(ctx, "stderr", result.stderr); const output = result?.output || ctx.latestStructuredText || extractSubagentOutput({ agent: ctx.spec.agent, stdout: ctx.stdout }); const signal = result?.signal; const failed = result?.status === "failed" || result?.status === "error" || result?.ok === false || signal || exitCode === null || (exitCode !== undefined && Number(exitCode) !== 0); const signalError = signal ? `子代理被信号 ${signal} 终止` : ""; finish(ctx, failed ? "failed" : "completed", { ...result, output, exitCode: exitCode ?? (failed ? null : 0), error: result?.error || signalError || (failed ? ctx.stderr : "") });
-    } catch (err) { if (ctx.settled) return; if (ctx.timedOut || ctx.abortController.signal.reason?.message === "timeout") return finish(ctx, "timeout", { error: `子代理超时（${Math.round(timeout.sec)} 秒）`, output: ctx.latestStructuredText || extractSubagentOutput({ agent: ctx.spec.agent, stdout: ctx.stdout }) }); if (ctx.cancelled) return finish(ctx, "cancelled", { error: "子代理已取消" }); finish(ctx, "failed", { error: err instanceof Error ? err.message : String(err), output: ctx.latestStructuredText || extractSubagentOutput({ agent: ctx.spec.agent, stdout: ctx.stdout }) }); }
+      const exitCode = result?.exitCode ?? result?.code; if (executor && result?.stdout && result.stdout !== ctx.stdoutCapture.toString()) appendCapture(ctx, "stdout", result.stdout); if (executor && result?.stderr && result.stderr !== ctx.stderrCapture.toString()) appendCapture(ctx, "stderr", result.stderr); flushCapture(ctx); const output = result?.output || ctx.latestStructuredText || extractSubagentOutput({ agent: ctx.spec.agent, stdout: ctx.stdoutCapture.toString() }); const signal = result?.signal; const failed = result?.status === "failed" || result?.status === "error" || result?.ok === false || signal || exitCode === null || (exitCode !== undefined && Number(exitCode) !== 0); const signalError = signal ? `子代理被信号 ${signal} 终止` : ""; finish(ctx, failed ? "failed" : "completed", { ...result, output, exitCode: exitCode ?? (failed ? null : 0), error: result?.error || signalError || (failed ? ctx.stderrCapture.toString() : "") });
+    } catch (err) { if (ctx.settled) return; flushCapture(ctx); if (ctx.timedOut || ctx.abortController.signal.reason?.message === "timeout") return finish(ctx, "timeout", { error: `子代理超时（${Math.round(timeout.sec)} 秒）`, output: ctx.latestStructuredText || extractSubagentOutput({ agent: ctx.spec.agent, stdout: ctx.stdoutCapture.toString() }) }); if (ctx.cancelled) return finish(ctx, "cancelled", { error: "子代理已取消" }); finish(ctx, "failed", { error: err instanceof Error ? err.message : String(err), output: ctx.latestStructuredText || extractSubagentOutput({ agent: ctx.spec.agent, stdout: ctx.stdoutCapture.toString() }) }); }
   }
-  function spawn(input = {}) { if (disposed) throw new Error("子代理管理器已关闭"); if (active.size >= maxConcurrent) throw new Error(`子代理并发数已达上限（${maxConcurrent}）`); const subagentId = `subagent_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`; const target = resolveSubagentTarget(input); const spec = buildSubagentCommandSpec({ ...input, subagentId, target }); const now = new Date().toISOString(); const timeout = normalizedTimeout(input, minTimeoutMs); const record = { subagentId, botKey: input.botKey || "", sourceMessageId: input.sourceMessageId || "", sourceActionId: input.sourceActionId || "", title: String(input.title || "后台任务"), brief: String(input.brief || input.task || ""), status: "starting", startedAt: now, updatedAt: now, agent: spec.agent, model: spec.model, targetMachine: target.machineLabel, machineLabel: target.machineLabel, environmentId: target.environmentId, projectName: input.projectName || "", cwd: target.cwd, readOnly: input.readOnly === true, timeoutSec: timeout.sec, expectedCmd: spec.agent, remotePidFile: target.mode === "ssh" ? spec.remotePidfile : undefined, sshTarget: target.mode === "ssh" ? target.sshHost : undefined }; const ctx = { input, spec, record, startedMs: Date.now(), abortController: new AbortController(), stdout: "", stderr: "", stdoutLines: "", latestStructuredText: "", stdoutDecoder: new StringDecoder("utf8"), stderrDecoder: new StringDecoder("utf8"), child: null, settled: false, timedOut: false, cancelled: false, timer: null, killTimer: null, remoteCleanupTimer: null, completionPromise: Promise.resolve(), resolve: null }; ctx.promise = new Promise((resolve) => { ctx.resolve = resolve; }); active.set(subagentId, ctx); activeSubagentIds.add(subagentId); void run(ctx); return { ...record, promise: ctx.promise, completionPromise: ctx.promise.then(() => ctx.completionPromise) }; }
+  function spawn(input = {}) { if (disposed) throw new Error("子代理管理器已关闭"); if (active.size >= maxConcurrent) throw new Error(`子代理并发数已达上限（${maxConcurrent}）`); const subagentId = `subagent_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`; const target = resolveSubagentTarget(input); const spec = buildSubagentCommandSpec({ ...input, subagentId, target }); const now = new Date().toISOString(); const timeout = normalizedTimeout(input, minTimeoutMs); const record = { subagentId, botKey: input.botKey || "", sourceMessageId: input.sourceMessageId || "", sourceActionId: input.sourceActionId || "", title: String(input.title || "后台任务"), brief: String(input.brief || input.task || ""), status: "starting", startedAt: now, updatedAt: now, agent: spec.agent, model: spec.model, targetMachine: target.machineLabel, machineLabel: target.machineLabel, environmentId: target.environmentId, projectName: input.projectName || "", cwd: target.cwd, readOnly: input.readOnly === true, timeoutSec: timeout.sec, expectedCmd: spec.agent, remotePidFile: target.mode === "ssh" ? spec.remotePidfile : undefined, sshTarget: target.mode === "ssh" ? target.sshHost : undefined }; const ctx = { input, spec, record, startedMs: Date.now(), abortController: new AbortController(), stdoutCapture: createByteRingCapture(MAX_CAPTURE_BYTES), stderrCapture: createByteRingCapture(MAX_CAPTURE_BYTES), stdoutLineParts: [], stdoutLineBytes: 0, stdoutLineOverflowed: false, latestStructuredText: "", stdoutDecoder: new StringDecoder("utf8"), decoderEnded: false, child: null, settled: false, timedOut: false, cancelled: false, timer: null, killTimer: null, remoteCleanupTimer: null, completionPromise: Promise.resolve(), resolve: null }; ctx.promise = new Promise((resolve) => { ctx.resolve = resolve; }); active.set(subagentId, ctx); activeSubagentIds.add(subagentId); void run(ctx); return { ...record, promise: ctx.promise, completionPromise: ctx.promise.then(() => ctx.completionPromise) }; }
   function cancel(subagentId) { const ctx = active.get(subagentId); if (!ctx) return { cancelled: false, record: null, completionPromise: Promise.resolve() }; ctx.cancelled = true; killProcess(ctx, "SIGTERM"); remoteCleanup(ctx); scheduleKill(ctx); try { ctx.abortController.abort(new Error("cancelled")); } catch { ctx.abortController.abort(); } if (executor || !ctx.child) finish(ctx, "cancelled", { error: "子代理已取消" }); const completionPromise = ctx.settled ? ctx.completionPromise : ctx.promise.then(() => ctx.completionPromise); return { cancelled: true, record: { ...ctx.record, status: "cancelled" }, completionPromise }; }
   function dispose() { disposed = true; for (const id of [...active.keys()]) cancel(id); }
   return { spawn, cancel, dispose, get activeCount() { return active.size; }, get activeSubagents() { return [...active.values()].map((x) => ({ ...x.record })); }, has: (id) => active.has(id), set _onComplete(handler) { onComplete = typeof handler === "function" ? handler : null; }, set _onState(handler) { options.onState = typeof handler === "function" ? handler : null; } };
