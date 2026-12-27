@@ -25,6 +25,7 @@ import {
   ensureBotAutoSettleState,
   evaluateAutoSettleEligibility,
   inspectThreadReadForProactiveReport,
+  isT3McpPoolEnabled,
   nextAutoSettleRetryState,
   normalizeProactiveEventKind,
   parseBotKey,
@@ -4269,8 +4270,17 @@ export function createGatewayServer(options = {}) {
         }
       }
 
-      // Phase B: group by environment. Bounded concurrency across environments (max 3),
-      // sequential inside an environment, one readExec per (environmentId, threadId) per round.
+      // Phase B: group by environment. Bounded concurrency across environments (max 3) AND
+      // bounded concurrency inside each environment (default 3; 1 when W9_T3_MCP_POOL=0),
+      // with circuit-aware ramp-up and in-flight read deduplication per (environmentId, threadId).
+      const perEnvConcurrency = (() => {
+        const opt = Number(options.workerPollConcurrency);
+        if (Number.isFinite(opt) && opt >= 1) return Math.min(16, Math.floor(opt));
+        if (!isT3McpPoolEnabled()) return 1;
+        const envRaw = Number(process.env.W9_WORKER_POLL_CONCURRENCY);
+        if (Number.isFinite(envRaw) && envRaw >= 1) return Math.min(16, Math.floor(envRaw));
+        return 3;
+      })();
       const groups = new Map();
       for (const task of activeTasks) {
         const envId = typeof task.entry.environmentId === "string" ? task.entry.environmentId : "";
@@ -4281,15 +4291,15 @@ export function createGatewayServer(options = {}) {
       const readCache = new Map();
       const recordEnvReadSuccess = (envId) => {
         const cur = envBackoff.get(envId);
-        if (cur && ((cur.failures || 0) !== 0 || (cur.openUntilMs || 0) !== 0)) {
-          envBackoff.set(envId, { failures: 0, openUntilMs: 0 });
+        if (!cur || !cur.healthy || (cur.failures || 0) !== 0 || (cur.openUntilMs || 0) !== 0) {
+          envBackoff.set(envId, { failures: 0, openUntilMs: 0, healthy: true });
         }
       };
       const recordEnvReadFailure = (envId) => {
-        const cur = envBackoff.get(envId) || { failures: 0, openUntilMs: 0 };
+        const cur = envBackoff.get(envId) || { failures: 0, openUntilMs: 0, healthy: false };
         const failures = (cur.failures || 0) + 1;
         const openUntilMs = failures >= 2 ? Date.now() + envPollBackoffMs : 0;
-        envBackoff.set(envId, { failures, openUntilMs });
+        envBackoff.set(envId, { failures, openUntilMs, healthy: false });
         if (openUntilMs) {
           logger.warn?.(
             `[W9Bots Gateway] worker poll circuit OPEN for env ${envId} (${failures} consecutive read failures, backoff ${envPollBackoffMs}ms)`,
@@ -4399,34 +4409,38 @@ export function createGatewayServer(options = {}) {
         const readExec = resolveReadExecutor(envId);
         if (!readExec) return;
         const cacheKey = `${envId}::${entry.threadId}`;
-        let readResult;
-        if (readCache.has(cacheKey)) {
-          readResult = readCache.get(cacheKey);
-        } else {
-          try {
-            checked += 1;
-            readResult = await readExec({
-              environmentId: envId,
-              threadId: entry.threadId,
-              limit: 20,
-            });
-            readCache.set(cacheKey, readResult);
-            recordEnvReadSuccess(envId);
-            recordThreadReadSuccess(envId, entry.threadId);
-          } catch (err) {
-            lastError = err instanceof Error ? err.message : String(err);
-            const errorKind = classifyWorkerReadError(err);
-            if (errorKind === "transport") {
-              recordEnvReadFailure(envId);
-            } else {
-              recordThreadReadFailure(envId, entry.threadId);
+        let readPromise = readCache.get(cacheKey);
+        if (!readPromise) {
+          checked += 1;
+          readPromise = (async () => {
+            try {
+              const res = await readExec({
+                environmentId: envId,
+                threadId: entry.threadId,
+                limit: 20,
+              });
+              recordEnvReadSuccess(envId);
+              recordThreadReadSuccess(envId, entry.threadId);
+              return { ok: true, value: res };
+            } catch (err) {
+              lastError = err instanceof Error ? err.message : String(err);
+              const errorKind = classifyWorkerReadError(err);
+              if (errorKind === "transport") {
+                recordEnvReadFailure(envId);
+              } else {
+                recordThreadReadFailure(envId, entry.threadId);
+              }
+              logger.warn?.(
+                `[W9Bots Gateway] worker poll read failed (${errorKind}) for ${envId}:${entry.threadId}: ${lastError}`,
+              );
+              return { ok: false };
             }
-            logger.warn?.(
-              `[W9Bots Gateway] worker poll read failed (${errorKind}) for ${envId}:${entry.threadId}: ${lastError}`,
-            );
-            return;
-          }
+          })();
+          readCache.set(cacheKey, readPromise);
         }
+        const cachedRead = await readPromise;
+        if (!cachedRead.ok) return;
+        const readResult = cachedRead.value;
 
         const inspected = inspectThreadReadForProactiveReport(readResult);
         if (inspected.state === "running" || inspected.state === "idle" || inspected.state === "unknown") {
@@ -4642,6 +4656,63 @@ export function createGatewayServer(options = {}) {
         }
       };
 
+      const getEffectiveEnvConcurrency = (envId) => {
+        if (perEnvConcurrency <= 1) return 1;
+        const state = envBackoff.get(envId);
+        if (state && (state.failures || 0) > 0) {
+          // Degraded or half-open: probe one worker at a time so half-open retries never overshoot.
+          return 1;
+        }
+        if (state && state.healthy === true) {
+          return perEnvConcurrency;
+        }
+        // Cold/unverified env: start with at most 2 in-flight probes so a 2-failure circuit breaker
+        // never overshoots 2 attempts on an offline host; ramps to perEnvConcurrency on first success.
+        return Math.min(perEnvConcurrency, 2);
+      };
+
+      const runEnvGroup = async (envId, group) => {
+        if (isEnvCircuitOpen(envId) || group.length === 0) return;
+        let nextIdx = 0;
+        let inFlight = 0;
+        await new Promise((resolve) => {
+          const schedule = () => {
+            if (isEnvCircuitOpen(envId)) {
+              if (inFlight === 0) resolve();
+              return;
+            }
+            while (nextIdx < group.length && !isEnvCircuitOpen(envId)) {
+              const task = group[nextIdx];
+              if (isThreadReadBackoffOpen(envId, task.entry.threadId)) {
+                nextIdx += 1;
+                continue;
+              }
+              const limit = getEffectiveEnvConcurrency(envId);
+              if (inFlight >= limit) break;
+              nextIdx += 1;
+              inFlight += 1;
+              (async () => {
+                try {
+                  await processActiveTask(task);
+                } catch (err) {
+                  lastError = err instanceof Error ? err.message : String(err);
+                  logger.error?.(
+                    `[W9Bots Gateway] worker poll task failed for ${envId}:${task.entry.threadId}: ${lastError}`,
+                  );
+                } finally {
+                  inFlight -= 1;
+                  schedule();
+                }
+              })();
+            }
+            if (inFlight === 0 && (nextIdx >= group.length || isEnvCircuitOpen(envId))) {
+              resolve();
+            }
+          };
+          schedule();
+        });
+      };
+
       const envQueue = [...groups.entries()];
       const runnerCount = Math.min(3, envQueue.length);
       const envRunners = [];
@@ -4650,19 +4721,7 @@ export function createGatewayServer(options = {}) {
           (async () => {
             while (envQueue.length > 0) {
               const [envId, group] = envQueue.shift();
-              if (isEnvCircuitOpen(envId)) continue;
-              for (const task of group) {
-                if (isEnvCircuitOpen(envId)) break;
-                if (isThreadReadBackoffOpen(envId, task.entry.threadId)) continue;
-                try {
-                  await processActiveTask(task);
-                } catch (err) {
-                  lastError = err instanceof Error ? err.message : String(err);
-                  logger.error?.(
-                    `[W9Bots Gateway] worker poll task failed for ${envId}:${task.entry.threadId}: ${lastError}`,
-                  );
-                }
-              }
+              await runEnvGroup(envId, group);
             }
           })(),
         );
@@ -7087,6 +7146,7 @@ export function createGatewayServer(options = {}) {
 
   server.pollActiveDispatchedWorkersOnce = pollActiveDispatchedWorkersOnce;
   server.startWorkerPoller = startWorkerPoller;
+  server.t3McpClient = t3McpClient;
   server.t3CliBridge = t3CliBridge;
   server.metricsTracker = metricsTracker;
   server.botFileCache = botFileCache;
@@ -7181,6 +7241,16 @@ export function createGatewayServer(options = {}) {
       pollerStats.timerActive = pollerShared.timers > 0;
     }
     pollerStats.running = Boolean(pollerStats.timerActive) || pollerShared.pollRunning;
+    try {
+      void t3McpClient?.close?.().catch?.(() => {});
+    } catch {
+      // ignore
+    }
+    try {
+      void t3CliBridge?.close?.().catch?.(() => {});
+    } catch {
+      // ignore
+    }
     pendingActionPatchesMap.clear();
     pendingActionMetaMap.clear();
     if (pool) {
