@@ -8,20 +8,6 @@
   filter: saturate(0.82);
 }
 
-/* While something is dragged, the rows under it show no hover actions and open no cards. */
-[data-sidebar-drag] :is([data-thread-item], [data-drop-captain] button) {
-  pointer-events: none;
-}
-
-[data-sidebar-drag],
-[data-sidebar-drag] * {
-  cursor: grabbing !important;
-}
-
-[data-drag-source] {
-  opacity: 0.35;
-}
-
 @media (prefers-reduced-motion: no-preference) {
   .bloom-avatar[data-mood="working"] {
     will-change: transform;
@@ -36,10 +22,6 @@
   .bloom-avatar[data-mood="asleep"] {
     will-change: transform;
     animation: bloom-breathe 4.8s ease-in-out infinite;
-  }
-
-  .captain-ghost {
-    animation: captain-lift 0.16s ease-out both;
   }
 
   .captain-glow {
@@ -83,17 +65,6 @@
 
   50% {
     transform: translateY(2.5%) scaleY(0.97);
-  }
-}
-
-@keyframes captain-lift {
-  from {
-    opacity: 0;
-    transform: scale(0.94);
-  }
-
-  to {
-    transform: rotate(-1.2deg);
   }
 }
 

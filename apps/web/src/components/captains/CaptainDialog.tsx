@@ -3,7 +3,6 @@ import {
   clampManagedRuntimeMode,
   type EnvironmentId,
   type ModelSelection,
-  type ProjectIconColor,
   resolveEnvironmentMachineKind,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -11,7 +10,6 @@ import { createModelSelection } from "@t3tools/shared/model";
 import { type KeyboardEvent, type ReactNode, useRef, useState } from "react";
 
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { ThreadGroupIcon } from "../ProjectFavicon";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { useScratchProject } from "../../hooks/useScratchProject";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
@@ -36,15 +34,12 @@ import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Textarea } from "../ui/textarea";
-import { cn } from "~/lib/utils";
 import { captainDefaultModel, isDisallowedBotModel } from "./defaultModel";
 import {
   type Captain,
   cleanLabel,
   type CaptainLook,
   MAX_ROLE_LENGTH,
-  MAX_SECTION_LENGTH,
-  sectionKeyOf,
 } from "./captains.logic";
 import { PixelAvatar, spriteFor } from "./PixelAvatar";
 import {
@@ -54,7 +49,7 @@ import {
   useScheduleLabel,
 } from "./RoutineFields";
 import { type RoutineDraft, routineSchedule } from "./routines";
-import { BLOOM_COLOR_MAP, BLOOM_PICKER_COLORS, LOOK_COLORS, SPRITES } from "./sprites";
+import { BLOOM_COLOR_MAP, BLOOM_PICKER_COLORS, SPRITES } from "./sprites";
 import { type Starter, STARTERS } from "./starters";
 import { useCaptainActions } from "./useCaptainActions";
 
@@ -101,8 +96,6 @@ function Field(props: { label: string; htmlFor?: string; hint?: string; children
     </div>
   );
 }
-
-const COLORS = Object.entries(LOOK_COLORS) as ReadonlyArray<[ProjectIconColor, string]>;
 
 const randomLook = (): CaptainLook => ({
   name: SPRITES[Math.floor(Math.random() * SPRITES.length)]!.icon,
@@ -550,146 +543,6 @@ export function CaptainDialog(props: {
             </Button>
             <Button type="submit" disabled={!ready}>
               {captain ? "保存" : busy ? "处理中…" : promoted ? "设为 Bot" : "新建 Bot"}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogPopup>
-    </Dialog>
-  );
-}
-
-const SECTION_ICONS = [
-  "rocket",
-  "telescope",
-  "handshake",
-  "flask-conical",
-  "megaphone",
-  "clapperboard",
-  "palette",
-  "code",
-  "bug",
-  "wrench",
-  "chart-column",
-  "wallet",
-  "graduation-cap",
-  "heart",
-  "house",
-  "star",
-  "zap",
-];
-
-/** Creates a section, or edits the name, icon and color of `current`. */
-export function SectionDialog(props: {
-  readonly current: { readonly name: string; readonly icon: CaptainLook | undefined } | null;
-  readonly taken: ReadonlyArray<string>;
-  readonly onSubmit: (name: string, icon: CaptainLook | undefined) => void;
-  readonly onClose: () => void;
-}) {
-  const { current } = props;
-  const [name, setName] = useState(current?.name ?? "");
-  const [icon, setIcon] = useState(current?.icon);
-  const ime = useImeFormGuard();
-  const color = icon?.color ?? "blue";
-  const clean = cleanLabel(name, MAX_SECTION_LENGTH);
-  const duplicate =
-    clean !== null &&
-    sectionKeyOf(clean) !== sectionKeyOf(current?.name ?? "") &&
-    props.taken.some((name) => sectionKeyOf(name) === sectionKeyOf(clean));
-  const icons =
-    icon && !SECTION_ICONS.includes(icon.name) ? [icon.name, ...SECTION_ICONS] : SECTION_ICONS;
-  const swatch =
-    "cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring";
-  return (
-    <Dialog open onOpenChange={(open) => !open && props.onClose()}>
-      <DialogPopup className="sm:max-w-sm">
-        <form
-          className="flex min-h-0 flex-col"
-          {...ime.formProps}
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (ime.isComposing() || clean === null || duplicate) return;
-            props.onSubmit(clean, icon);
-            props.onClose();
-          }}
-        >
-          <DialogHeader>
-            <DialogTitle>{current === null ? "新建分组" : "编辑分组"}</DialogTitle>
-          </DialogHeader>
-          <DialogPanel>
-            <div
-              className="mb-4 flex h-8 items-center gap-2"
-              style={{ color: icon ? LOOK_COLORS[color] : undefined }}
-            >
-              {icon ? (
-                <ThreadGroupIcon icon={{ kind: "lucide", ...icon }} className="size-4 shrink-0" />
-              ) : null}
-              <span className="truncate font-semibold text-xs uppercase tracking-widest" dir="auto">
-                {clean ?? "分组"}
-              </span>
-              <span className="h-px flex-1 bg-current opacity-30" />
-            </div>
-            <Input
-              aria-label="分组名称"
-              dir="auto"
-              autoFocus
-              maxLength={MAX_SECTION_LENGTH}
-              placeholder="例如：增长"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-            />
-            {duplicate ? (
-              <p className="text-destructive text-xs">该分组已存在。</p>
-            ) : null}
-            <div role="group" aria-label="图标" className="grid grid-cols-9 gap-1">
-              <button
-                type="button"
-                aria-pressed={icon === undefined}
-                aria-label="无图标"
-                onClick={() => setIcon(undefined)}
-                className={cn(swatch, "h-8 text-xs aria-pressed:bg-accent hover:bg-accent")}
-              >
-                无
-              </button>
-              {icons.map((entry, index) => (
-                <button
-                  key={entry}
-                  type="button"
-                  aria-label={`图标 ${index + 1}`}
-                  aria-pressed={icon?.name === entry}
-                  onClick={() => setIcon({ name: entry, color })}
-                  className={cn(
-                    swatch,
-                    "flex h-8 items-center justify-center aria-pressed:bg-accent hover:bg-accent",
-                  )}
-                >
-                  <ThreadGroupIcon
-                    icon={{ kind: "lucide", name: entry, color }}
-                    className="size-4"
-                  />
-                </button>
-              ))}
-            </div>
-            <div role="group" aria-label="颜色" className="flex flex-wrap gap-1.5">
-              {COLORS.map(([entry, hex], index) => (
-                <button
-                  key={entry}
-                  type="button"
-                  aria-label={`颜色 ${index + 1}`}
-                  aria-pressed={icon?.color === entry}
-                  onClick={() => setIcon({ name: icon?.name ?? SECTION_ICONS[0]!, color: entry })}
-                  className="size-4.5 cursor-pointer rounded-full p-0.5 outline-none ring-foreground focus-visible:ring-2 aria-pressed:ring-1"
-                >
-                  <span className="block size-full rounded-full" style={{ backgroundColor: hex }} />
-                </button>
-              ))}
-            </div>
-          </DialogPanel>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={props.onClose}>
-              取消
-            </Button>
-            <Button type="submit" disabled={clean === null || duplicate}>
-              {current === null ? "新建分组" : "保存"}
             </Button>
           </DialogFooter>
         </form>

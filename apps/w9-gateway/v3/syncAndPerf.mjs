@@ -413,16 +413,17 @@ export function createKeepAliveAgentPool({ maxSockets = 16, keepAliveMsecs = 30_
   }
   function summarize(rows) {
     const n = rows.length;
+    const okCount = rows.reduce((sum, row) => sum + (row.ok ? 1 : 0), 0);
+    const totals = rows.map((row) => row.totalMs);
+    const ttfts = rows.map((row) => row.ttftMs);
     return {
       count: n,
-      okCount: rows.reduce((sum, row) => sum + (row.ok ? 1 : 0), 0),
-      successRate: n ? rows.reduce((sum, row) => sum + (row.ok ? 1 : 0), 0) / n : 0,
-      p50Ms: percentile(rows.map((row) => row.totalMs), 0.5),
-      p95Ms: percentile(rows.map((row) => row.totalMs), 0.95),
-      p50: percentile(rows.map((row) => row.totalMs), 0.5),
-      p95: percentile(rows.map((row) => row.totalMs), 0.95),
-      ttftP50Ms: percentile(rows.map((row) => row.ttftMs), 0.5),
-      ttftP95Ms: percentile(rows.map((row) => row.ttftMs), 0.95),
+      okCount,
+      successRate: n ? okCount / n : 0,
+      p50Ms: percentile(totals, 0.5),
+      p95Ms: percentile(totals, 0.95),
+      ttftP50Ms: percentile(ttfts, 0.5),
+      ttftP95Ms: percentile(ttfts, 0.95),
     };
   }
   function getStats() {
@@ -503,55 +504,5 @@ export function createMcpSessionPool({ createSession, ttlMs = 300_000, now = () 
     try { return await fn(session); } catch (error) { invalidate(key); throw error; }
   }
   function clear() { sessions.clear(); pending.clear(); }
-  return { getSession, get: getSession, getOrCreate: getSession, acquire: getSession, call, withSession: call, execute: call, invalidate, clear, size: () => sessions.size };
-}
-
-/** Bounded concurrent worker polling with per-worker exponential backoff. */
-export function createBoundedConcurrentPoller({ maxConcurrency = 4, baseBackoffMs = 5_000, maxBackoffMs = 120_000, now = () => Date.now() } = {}) {
-  const concurrency = Math.max(1, finiteInt(maxConcurrency, 4, 1));
-  const base = Math.max(1, finiteInt(baseBackoffMs, 5_000, 1));
-  const max = Math.max(base, finiteInt(maxBackoffMs, 120_000, base));
-  const failures = new Map();
-  const keyOf = (worker) => String(worker?.key ?? `${worker?.envId ?? worker?.environmentId ?? ""}:${worker?.threadId ?? ""}`);
-  async function poll(workers, workerFn) {
-    if (!Array.isArray(workers)) throw new TypeError("workers must be an array");
-    if (typeof workerFn !== "function") throw new TypeError("workerFn is required");
-    const output = new Array(workers.length);
-    let cursor = 0;
-    async function consume() {
-      while (true) {
-        const index = cursor++;
-        if (index >= workers.length) return;
-        const worker = workers[index];
-        const key = keyOf(worker);
-        const state = failures.get(key) || { count: 0, nextAt: 0 };
-        const currentTime = Number(now());
-        if (currentTime < state.nextAt) {
-          output[index] = { worker, skipped: true, retryAtMs: state.nextAt };
-          continue;
-        }
-        try {
-          const value = await workerFn(worker);
-          failures.delete(key);
-          output[index] = { worker, ok: true, value };
-        } catch (error) {
-          const count = state.count + 1;
-          const delay = Math.min(max, base * (2 ** Math.min(count - 1, 30)));
-          failures.set(key, { count, nextAt: Number(now()) + delay, lastError: error });
-          output[index] = { worker, ok: false, error, retryAtMs: Number(now()) + delay };
-        }
-      }
-    }
-    await Promise.all(Array.from({ length: Math.min(concurrency, workers.length) }, () => consume()));
-    return output;
-  }
-  return {
-    poll,
-    pollWorkers: poll,
-    run: poll,
-    scan: poll,
-    getBackoff(worker) { return failures.get(keyOf(worker)) || { count: 0, nextAt: 0 }; },
-    reset(worker) { failures.delete(keyOf(worker)); },
-    resetAll() { failures.clear(); },
-  };
+  return { getSession, call, invalidate, clear, size: () => sessions.size };
 }

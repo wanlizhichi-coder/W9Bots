@@ -15,14 +15,11 @@
  *          readEventsAfter, subscribeStream, attachSseResponse }
  *   createBotActorQueue({ store, leaseMs, now })
  *     -> { enqueue, claimNext, heartbeat, complete, fail, recoverStaleJobs, getJob,
- *          listJobs, setActiveHandlers, registerSteerHandler, isTerminalStatus, leaseMs }
- *   createActorRunner({ queue, botKey, handler, onSteer, onCancel, ownerPid, autoHeartbeat })
- *     -> { submit, stop, isBusy, botKey }
+ *          listJobs, setActiveHandlers, leaseMs }
  */
 
 import { W9Error, randomId } from "./contracts.mjs";
 
-const TERMINAL_JOB_STATUSES = new Set(["completed", "failed", "canceled", "interrupted"]);
 const VALID_CLOSE_STATES = new Set(["completed", "errored", "canceled"]);
 const REPLAY_PAGE_SIZE = 200;
 
@@ -900,10 +897,6 @@ function rowToJob(r) {
   };
 }
 
-function isTerminalJobStatus(status) {
-  return TERMINAL_JOB_STATUSES.has(status);
-}
-
 export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.now() } = {}) {
   if (!store || !store.db || typeof store.withWriteTx !== "function") {
     throw new W9Error("INVALID_STORE", "createBotActorQueue requires a store from openV3Database()", 400);
@@ -916,9 +909,6 @@ export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.
   const cancelLedger = new Map();
 
   const getJobStmt = (db) => db.prepare("SELECT * FROM bot_jobs WHERE job_id = ?");
-
-  // Late-bound handle so the queue can expose `queue.createActorRunner(...)`.
-  let api = null;
 
   function queuePosition(db, botKey, priorityTime) {
     return db
@@ -1372,24 +1362,7 @@ export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.
     };
   }
 
-  /** Standalone steer callback registration (for runners that don't use createActorRunner). */
-  function registerSteerHandler(botKey, fn) {
-    const cur = activeHandlers.get(botKey);
-    if (cur) {
-      const prev = cur.onSteer;
-      cur.onSteer = fn;
-      return () => {
-        if (activeHandlers.get(botKey) === cur) cur.onSteer = prev;
-      };
-    }
-    const token = { jobId: null, generation: null, onSteer: fn, onCancel: null, pid: process.pid };
-    activeHandlers.set(botKey, token);
-    return () => {
-      if (activeHandlers.get(botKey) === token) activeHandlers.delete(botKey);
-    };
-  }
-
-  api = {
+  return {
     enqueue,
     claimNext,
     heartbeat,
@@ -1399,265 +1372,6 @@ export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.
     getJob,
     listJobs,
     setActiveHandlers,
-    registerSteerHandler,
-    isTerminalStatus: isTerminalJobStatus,
     leaseMs: lease,
-    /** Convenience: bind an actor runner to this queue. */
-    createActorRunner(opts = {}) {
-      return createActorRunner({ queue: api, ...opts });
-    },
-  };
-  return api;
-}
-
-// ============================================================================
-// 3. Per-Bot Single-Thread Serial Actor Runner
-// ============================================================================
-
-export function createActorRunner({
-  queue = null,
-  store = null,
-  botKey,
-  handler,
-  onSteer = null,
-  onCancel = null,
-  ownerPid = process.pid,
-  autoHeartbeat = true,
-} = {}) {
-  if (!queue && store) queue = createBotActorQueue({ store });
-  if (!queue || typeof queue.enqueue !== "function" || typeof queue.claimNext !== "function") {
-    throw new W9Error("INVALID_QUEUE", "createActorRunner requires a queue from createBotActorQueue() (or a store)", 400);
-  }
-  if (!botKey || typeof botKey !== "string") {
-    throw new W9Error("INVALID_BOT_KEY", "botKey is required", 400);
-  }
-  if (typeof handler !== "function") {
-    throw new W9Error("INVALID_HANDLER", "handler must be a function", 400);
-  }
-  const leaseMs = toInt(queue.leaseMs, 30_000);
-
-  /** jobId -> Array<(job) => void> */
-  const waiters = new Map();
-  /** jobId -> per-submit onSteer override */
-  const jobSteerCallbacks = new Map();
-  let pumpPromise = null;
-  let stopMode = null; // null | "afterCurrent" | "drain"
-
-  function addWaiter(jobId) {
-    return new Promise((resolve) => {
-      let list = waiters.get(jobId);
-      if (!list) {
-        list = [];
-        waiters.set(jobId, list);
-      }
-      list.push(resolve);
-    });
-  }
-
-  function resolveWaiters(jobId, job) {
-    const list = waiters.get(jobId);
-    if (!list) return;
-    waiters.delete(jobId);
-    jobSteerCallbacks.delete(jobId);
-    for (const resolve of list) resolve(job);
-  }
-
-  function resolveOrphanWaiters() {
-    for (const jobId of [...waiters.keys()]) {
-      resolveWaiters(jobId, queue.getJob(jobId));
-    }
-  }
-
-  async function runJob(job) {
-    const controller = new AbortController();
-    const perJobSteer = jobSteerCallbacks.get(job.jobId) || null;
-    const steerFn = (steerPayload, extra = {}) => {
-      const ctx = { job, jobId: job.jobId, targetJobId: job.jobId, signal: controller.signal, ...extra };
-      let out;
-      if (typeof perJobSteer === "function") out = perJobSteer(steerPayload, ctx);
-      if (typeof onSteer === "function") {
-        const o = onSteer(steerPayload, ctx);
-        if (out === undefined) out = o;
-      }
-      return out;
-    };
-    const cancelFn = (reason, extra = {}) => {
-      try {
-        controller.abort(reason ?? "canceled");
-      } catch {
-        // ignore
-      }
-      if (typeof onCancel === "function") {
-        try {
-          onCancel(reason ?? "canceled", { job, jobId: job.jobId, signal: controller.signal, ...extra });
-        } catch {
-          // ignore
-        }
-      }
-    };
-
-    const unregister = queue.setActiveHandlers(botKey, {
-      jobId: job.jobId,
-      generation: job.generation,
-      onSteer: steerFn,
-      onCancel: cancelFn,
-      pid: ownerPid,
-    });
-
-    let hbTimer = null;
-    if (autoHeartbeat) {
-      const interval = Math.max(25, Math.floor(leaseMs / 3));
-      hbTimer = setInterval(() => {
-        try {
-          queue.heartbeat(job.jobId, job.generation);
-        } catch (err) {
-          if (err && err.code === "CLAIM_LOST") {
-            try {
-              controller.abort("CLAIM_LOST");
-            } catch {
-              // ignore
-            }
-          }
-        }
-      }, interval);
-      if (typeof hbTimer.unref === "function") hbTimer.unref();
-    }
-
-    const ctx = {
-      job,
-      jobId: job.jobId,
-      botKey,
-      attempt: job.attempts,
-      signal: controller.signal,
-      heartbeat: () => queue.heartbeat(job.jobId, job.generation),
-      steer: (p, extra) => steerFn(p, extra),
-    };
-
-    let thrown = null;
-    let result;
-    let finalJob = null;
-    let requeued = false;
-    try {
-      result = await handler(job.payload, ctx);
-    } catch (err) {
-      thrown = err;
-    } finally {
-      if (hbTimer) clearInterval(hbTimer);
-      unregister();
-    }
-
-    const aborted = controller.signal.aborted || (thrown && thrown.name === "AbortError");
-    if (aborted) {
-      finalJob = queue.getJob(job.jobId);
-      if (finalJob && finalJob.status === "running") {
-        // Aborted without an explicit DB cancel (e.g. lease lost): settle defensively.
-        try {
-          const r = queue.fail(job.jobId, job.generation, thrown?.message || String(controller.signal.reason || "aborted"));
-          finalJob = r.job;
-          requeued = r.requeued;
-        } catch {
-          finalJob = queue.getJob(job.jobId) || finalJob;
-        }
-      }
-    } else if (thrown) {
-      try {
-        const r = queue.fail(job.jobId, job.generation, thrown?.message || String(thrown));
-        finalJob = r.job;
-        requeued = r.requeued;
-      } catch (err) {
-        if (err && err.code === "CLAIM_LOST") finalJob = queue.getJob(job.jobId) || job;
-        else throw err;
-      }
-    } else {
-      try {
-        finalJob = queue.complete(job.jobId, job.generation, result === undefined ? null : result);
-      } catch (err) {
-        if (err && err.code === "CLAIM_LOST") finalJob = queue.getJob(job.jobId) || job;
-        else throw err;
-      }
-    }
-
-    if (!requeued) resolveWaiters(job.jobId, finalJob);
-    return { job: finalJob, requeued };
-  }
-
-  function kick() {
-    if (pumpPromise) return pumpPromise;
-    let settled = false;
-    let p;
-    p = (async () => {
-      try {
-        while (true) {
-          if (stopMode === "afterCurrent") break;
-          const job = queue.claimNext(botKey, { ownerPid });
-          if (!job) break;
-          try {
-            await runJob(job);
-          } catch {
-            resolveWaiters(job.jobId, queue.getJob(job.jobId) || job);
-          }
-        }
-      } finally {
-        settled = true;
-        if (pumpPromise === p) pumpPromise = null;
-      }
-    })();
-    if (!settled) pumpPromise = p;
-    return p;
-  }
-
-  function submit({
-    kind = "chat",
-    payload = {},
-    mode = "enqueue",
-    idempotencyKey = null,
-    singleflightKey = null,
-    maxAttempts = 3,
-    onSteer: perJobOnSteer = null,
-  } = {}) {
-    const res = queue.enqueue({ botKey, kind, payload, mode, idempotencyKey, singleflightKey, maxAttempts });
-    if (mode === "cancel") return Promise.resolve(res);
-    const job = res.job;
-    if (!job) return Promise.resolve(res);
-    if (isTerminalJobStatus(job.status)) return Promise.resolve(job);
-    // Deduplicated onto a job actively owned by another process: cannot await its completion here.
-    if (res.deduplicated && job.status === "running" && job.ownerPid !== ownerPid) {
-      return Promise.resolve(job);
-    }
-    if (typeof perJobOnSteer === "function") jobSteerCallbacks.set(job.jobId, perJobOnSteer);
-    const p = addWaiter(job.jobId);
-    kick();
-    return p;
-  }
-
-  async function stop({ drain = true } = {}) {
-    stopMode = drain ? "drain" : "afterCurrent";
-    try {
-      if (pumpPromise) {
-        await pumpPromise;
-      }
-      if (drain) {
-        // Drain anything already queued for this bot (unless a new stop arrived).
-        if (stopMode === "drain") await kick();
-      }
-    } finally {
-      stopMode = null;
-      resolveOrphanWaiters();
-    }
-  }
-
-  function isBusy() {
-    return pumpPromise != null;
-  }
-
-  return {
-    botKey,
-    submit,
-    stop,
-    isBusy,
-    /** Await the current pump (if running); resolves when idle. */
-    whenIdle() {
-      return pumpPromise || Promise.resolve();
-    },
   };
 }

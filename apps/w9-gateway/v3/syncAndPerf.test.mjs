@@ -7,7 +7,6 @@ import {
   createKeepAliveAgentPool,
   createSseDeltaBatcher,
   createMcpSessionPool,
-  createBoundedConcurrentPoller,
 } from "./syncAndPerf.mjs";
 
 function makeStore() {
@@ -123,24 +122,6 @@ test("MCP session pool single-flights, expires, and rebuilds after invalidation"
   await assert.rejects(pool.call("env", async () => { throw new Error("dead"); }));
   assert.equal(pool.size(), 0);
   assert.equal((await pool.getSession("env")).n, 3);
-});
-
-test("bounded poller limits concurrency and isolates exponential backoff", async () => {
-  let clock = 0;
-  let active = 0; let peak = 0; let unhealthyCalls = 0; let healthyCalls = 0;
-  const poller = createBoundedConcurrentPoller({ maxConcurrency: 2, baseBackoffMs: 10, maxBackoffMs: 40, now: () => clock });
-  const workers = [{ envId: "bad", threadId: "1" }, { envId: "good", threadId: "1" }, { envId: "good", threadId: "2" }];
-  const run = await poller.poll(workers, async (worker) => {
-    active++; peak = Math.max(peak, active); await new Promise((resolve) => setTimeout(resolve, 5)); active--;
-    if (worker.envId === "bad") { unhealthyCalls++; throw new Error("offline"); }
-    healthyCalls++; return worker.threadId;
-  });
-  assert.ok(peak <= 2); assert.equal(run.filter((r) => r.ok).length, 2); assert.equal(unhealthyCalls, 1);
-  const skipped = await poller.poll(workers, async () => { healthyCalls++; });
-  assert.equal(skipped[0].skipped, true); assert.equal(healthyCalls, 4);
-  clock = 10;
-  await poller.poll([workers[0]], async () => { throw new Error("offline again"); });
-  assert.equal(poller.getBackoff(workers[0]).count, 2);
 });
 
 test("same messageId from two different botKeys mirrors independently (P2-3)", () => {

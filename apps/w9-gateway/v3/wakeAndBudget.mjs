@@ -1,21 +1,17 @@
 /**
  * W9Bots v3 Phase 1 — Wake Queue, 3-Layer Budget Hard-Stop, Signal-Coverage Watchdog,
- * Unified SQLite Routine Scheduler & Derived-Key Run-Scoped HS256 JWT.
+ * Unified SQLite Routine Scheduler & Reporting Chain Validation.
  *
  * Zero external npm dependencies (Node.js v26 built-ins only).
  * Clean-room implementation inspired by Paperclip (MIT) and Agent-Orchestrator patterns.
  */
 
-import crypto from "node:crypto";
 import {
-  PRINCIPAL_ROLES,
   SIGNAL_COVERAGE,
   TASK_STATUS,
   TASK_TERMINAL_STATUSES,
   W9Error,
-  hmacSha256Base64Url,
   randomId,
-  timingSafeEqualStr,
 } from "./contracts.mjs";
 
 const ACTIVE_RUN_STATUSES = new Set(["queued", "running"]);
@@ -71,170 +67,8 @@ function startOfUtcMonthMs(ts) {
 }
 
 // ============================================================================
-// 1. Zero-Dependency Run-Scoped HS256 JWT + Reporting Chain Validation
+// 1. Reporting Chain Validation
 // ============================================================================
-
-/**
- * Derive an instance- and bot-isolated signing key from the master secret:
- *   HMAC-SHA256(masterSecret, "jwt:" + instanceId + ":" + botId)
- */
-export function deriveRunJwtKey(masterSecret, instanceId, botId) {
-  const secretBuf = Buffer.isBuffer(masterSecret)
-    ? masterSecret
-    : Buffer.from(String(masterSecret ?? ""), "utf8");
-  if (secretBuf.length === 0) {
-    throw new W9Error("INVALID_JWT_SECRET", "masterSecret must be non-empty", 400);
-  }
-  const inst = String(instanceId ?? "").trim();
-  const bot = String(botId ?? "").trim();
-  if (!inst || !bot) {
-    throw new W9Error("INVALID_JWT_PARAMS", "instanceId and botId are required", 400);
-  }
-  return crypto.createHmac("sha256", secretBuf).update(`jwt:${inst}:${bot}`).digest();
-}
-
-/**
- * Sign a run-scoped HS256 JWT using a derived key isolated by (instanceId, botId).
- */
-export function signRunJwt({
-  masterSecret,
-  instanceId,
-  botId,
-  runId,
-  scopes = ["bot:self"],
-  ttlSec = 48 * 3600,
-  nowSec,
-} = {}) {
-  const inst = String(instanceId ?? "").trim();
-  const bot = String(botId ?? "").trim();
-  const run = String(runId ?? "").trim();
-  if (!inst || !bot || !run) {
-    throw new W9Error(
-      "INVALID_JWT_PARAMS",
-      "instanceId, botId, and runId are required to sign a run JWT",
-      400,
-    );
-  }
-  const ttl = Number(ttlSec);
-  if (!Number.isFinite(ttl) || ttl <= 0) {
-    throw new W9Error("INVALID_JWT_PARAMS", "ttlSec must be a positive number", 400);
-  }
-  const iat = Number.isFinite(nowSec) ? Math.floor(nowSec) : Math.floor(Date.now() / 1000);
-  const exp = iat + Math.floor(ttl);
-
-  const header = { alg: "HS256", typ: "JWT" };
-  const claims = {
-    sub: bot,
-    bot_id: bot,
-    run_id: run,
-    instance_id: inst,
-    role: PRINCIPAL_ROLES.BOT_RUN,
-    scopes: Array.isArray(scopes) ? [...scopes] : ["bot:self"],
-    iat,
-    exp,
-  };
-
-  const headerB64 = Buffer.from(JSON.stringify(header), "utf8").toString("base64url");
-  const payloadB64 = Buffer.from(JSON.stringify(claims), "utf8").toString("base64url");
-  const signingInput = `${headerB64}.${payloadB64}`;
-  const derivedKey = deriveRunJwtKey(masterSecret, inst, bot);
-  const signature = hmacSha256Base64Url(derivedKey, signingInput);
-
-  return `${signingInput}.${signature}`;
-}
-
-/**
- * Verify a run-scoped HS256 JWT with constant-time signature comparison,
- * cross-instance cryptographic isolation, expiration checks, and optional run_id binding.
- */
-export function verifyRunJwt({
-  token,
-  masterSecret,
-  instanceId,
-  expectedRunId = null,
-  expectedBotId = null,
-  nowSec,
-} = {}) {
-  if (typeof token !== "string" || !token) {
-    throw new W9Error("INVALID_JWT_FORMAT", "JWT token must be a non-empty string", 401);
-  }
-  const parts = token.split(".");
-  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
-    throw new W9Error("INVALID_JWT_FORMAT", "Malformed JWT structure", 401);
-  }
-  const [headerB64, payloadB64, sigB64] = parts;
-
-  let header;
-  let claims;
-  try {
-    header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"));
-    claims = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
-  } catch {
-    throw new W9Error("INVALID_JWT_FORMAT", "Failed to decode JWT JSON segments", 401);
-  }
-
-  if (!header || header.alg !== "HS256" || (header.typ && header.typ !== "JWT")) {
-    throw new W9Error("INVALID_JWT_ALG", "Unsupported JWT algorithm or header", 401);
-  }
-  if (!claims || typeof claims !== "object") {
-    throw new W9Error("INVALID_JWT_CLAIMS", "Invalid JWT claims object", 401);
-  }
-
-  const claimedBotId = String(claims.bot_id || claims.sub || "").trim();
-  const claimedRunId = String(claims.run_id || "").trim();
-  if (!claimedBotId || !claimedRunId) {
-    throw new W9Error("INVALID_JWT_CLAIMS", "JWT missing required bot_id or run_id claim", 401);
-  }
-
-  const inst = String(instanceId ?? "").trim();
-  if (!inst) {
-    throw new W9Error("INVALID_JWT_PARAMS", "instanceId is required to verify a run JWT", 400);
-  }
-
-  const derivedKey = deriveRunJwtKey(masterSecret, inst, claimedBotId);
-  const expectedSig = hmacSha256Base64Url(derivedKey, `${headerB64}.${payloadB64}`);
-  if (!timingSafeEqualStr(expectedSig, sigB64)) {
-    throw new W9Error(
-      "INVALID_JWT_SIGNATURE",
-      "JWT signature verification failed (invalid secret, instance, or bot scope)",
-      401,
-    );
-  }
-
-  if (claims.instance_id !== inst) {
-    throw new W9Error(
-      "INSTANCE_ID_MISMATCH",
-      `JWT instance_id "${claims.instance_id}" does not match expected "${inst}"`,
-      403,
-    );
-  }
-
-  const now = Number.isFinite(nowSec) ? Math.floor(nowSec) : Math.floor(Date.now() / 1000);
-  if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp) || now >= claims.exp) {
-    throw new W9Error("JWT_EXPIRED", "JWT token has expired", 401);
-  }
-  if (typeof claims.nbf === "number" && Number.isFinite(claims.nbf) && now < claims.nbf) {
-    throw new W9Error("JWT_NOT_ACTIVE", "JWT token is not active yet", 401);
-  }
-
-  if (expectedBotId !== null && expectedBotId !== undefined && claimedBotId !== expectedBotId) {
-    throw new W9Error(
-      "BOT_ID_MISMATCH",
-      `JWT bot_id "${claimedBotId}" does not match expected "${expectedBotId}"`,
-      403,
-    );
-  }
-
-  if (expectedRunId !== null && expectedRunId !== undefined && claimedRunId !== expectedRunId) {
-    throw new W9Error(
-      "RUN_ID_MISMATCH",
-      `JWT run_id "${claimedRunId}" does not match expected "${expectedRunId}"`,
-      403,
-    );
-  }
-
-  return claims;
-}
 
 /**
  * Walk `v3_bots.reports_to` upward from `botId` and assert:
@@ -749,29 +583,11 @@ export function createWakeQueue({ store, now = () => Date.now(), enforceReportin
     return store.db.prepare("SELECT * FROM bot_runs WHERE run_id = ?").get(runId) ?? null;
   }
 
-  function listWakeups({ botId = null, status = null } = {}) {
-    const clauses = [];
-    const params = [];
-    if (botId) {
-      clauses.push("bot_id = ?");
-      params.push(botId);
-    }
-    if (status) {
-      clauses.push("status = ?");
-      params.push(status);
-    }
-    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    return store.db
-      .prepare(`SELECT * FROM wakeup_requests ${where} ORDER BY requested_at_ms ASC, wake_id ASC`)
-      .all(...params);
-  }
-
   return {
     enqueueWakeup,
     markRunRunning,
     releaseAndDrain,
     getRun,
-    listWakeups,
   };
 }
 

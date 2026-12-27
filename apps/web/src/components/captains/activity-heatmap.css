@@ -426,14 +426,6 @@
   overflow: hidden;
 }
 
-.ah-legend {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
-  line-height: 1;
-}
-
 .ah-legend-label {
   color: var(--ah-meta);
   font-size: 0.6875rem;
@@ -443,34 +435,6 @@
 
 .ah-legend-label:first-child {
   margin-right: 2px;
-}
-
-.ah-legend-label:last-child {
-  margin-left: 2px;
-}
-
-.ah-legend-swatch {
-  flex: none;
-  width: 9px;
-  height: 9px;
-  border-radius: 2px;
-  background: var(--ah-cell-0);
-}
-
-.ah-legend-swatch[data-level="1"] {
-  background: var(--ah-cell-1);
-}
-
-.ah-legend-swatch[data-level="2"] {
-  background: var(--ah-cell-2);
-}
-
-.ah-legend-swatch[data-level="3"] {
-  background: var(--ah-cell-3);
-}
-
-.ah-legend-swatch[data-level="4"] {
-  background: var(--ah-cell-4);
 }
 
 /* GitHub inline account switch icon button in header & compact setup state. */

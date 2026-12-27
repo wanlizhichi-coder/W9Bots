@@ -4,7 +4,6 @@ import { openV3Database } from "./db.mjs";
 import {
   createTaskGraphEngine,
   createFileReservationManager,
-  computeRetryDelayMs,
   deriveKanbanColumn,
 } from "./taskGraphAndBoard.mjs";
 
@@ -288,42 +287,7 @@ test("recordAttentionStall blocks at 2 and freezes at 3; only humans can unfreez
 });
 
 // ---------------------------------------------------------------------------
-// 7. Symphony dual-track backoff + blocked never retries
-// ---------------------------------------------------------------------------
-test("computeRetryDelayMs implements the dual-track backoff", () => {
-  assert.equal(computeRetryDelayMs({ kind: "continuation", attempt: 5 }), 1000);
-  assert.equal(computeRetryDelayMs({ kind: "failure", attempt: 1 }), 10_000);
-  assert.equal(computeRetryDelayMs({ kind: "failure", attempt: 2 }), 20_000);
-  assert.equal(computeRetryDelayMs({ kind: "failure", attempt: 3 }), 40_000);
-  assert.equal(computeRetryDelayMs({ kind: "failure", attempt: 12, maxBackoffMs: 3_600_000 }), 3_600_000);
-  assert.equal(computeRetryDelayMs({ kind: "failure", attempt: 100, maxBackoffMs: 1_000_000 }), 1_000_000);
-  assert.equal(computeRetryDelayMs({ kind: "blocked", attempt: 1 }), null);
-  assert.equal(computeRetryDelayMs({ kind: "approval", attempt: 1 }), null);
-  assert.equal(computeRetryDelayMs({ kind: "waiting_input", attempt: 1 }), null);
-});
-
-test("scheduleTaskRetry persists retry windows and never retries blocked", () => {
-  const { engine, clock } = makeEngine();
-  engine.createTask({ taskId: "t1", title: "T" });
-  const r1 = engine.scheduleTaskRetry("t1", { kind: "failure", error: "boom" });
-  assert.equal(r1.task.retry_attempt, 1);
-  assert.equal(r1.delayMs, 10_000);
-  assert.equal(r1.task.retry_not_before_ms, clock.ms + 10_000);
-
-  engine.createTask({ taskId: "t2", title: "T2" });
-  const r2 = engine.scheduleTaskRetry("t2", { kind: "blocked", error: "stuck" });
-  assert.equal(r2.task.decision_status, "blocked");
-  assert.equal(r2.task.retry_not_before_ms, null);
-  assert.equal(r2.delayMs, null);
-
-  engine.createTask({ taskId: "t3", title: "T3" });
-  const r3 = engine.scheduleTaskRetry("t3", { kind: "approval", error: "needs human" });
-  assert.equal(r3.task.retry_not_before_ms, null);
-  assert.equal(r3.delayMs, null);
-});
-
-// ---------------------------------------------------------------------------
-// 8. derived Kanban: multi-PR "most-behind" rule
+// 7. derived Kanban: multi-PR "most-behind" rule
 // ---------------------------------------------------------------------------
 test("deriveKanbanColumn applies the multi-PR most-behind rule", () => {
   // single green PR → ready

@@ -3,8 +3,7 @@
  * Clean-room implementation using Node.js built-ins only.
  */
 import crypto from "node:crypto";
-import net from "node:net";
-import { sha256Hex, hmacSha256Base64Url, timingSafeEqualStr, looksLikeCredential } from "./contracts.mjs";
+import { sha256Hex, hmacSha256Base64Url, timingSafeEqualStr } from "./contracts.mjs";
 
 const DEFAULT_ALLOWED_ORIGINS = Object.freeze([
   "http://127.0.0.1:*",
@@ -46,7 +45,6 @@ function setHeader(res, name, value) {
   else if (res?.headers && typeof res.headers === "object") res.headers[name] = value;
 }
 function result(ok, extra = {}) { return { ok: Boolean(ok), ...extra }; }
-function normalizeSet(value) { return value instanceof Set ? value : new Set(Array.isArray(value) ? value : value == null ? [] : [value]); }
 function isLegalOriginValue(value) {
   const o = String(value || "");
   if (!o || o === "null" || /\s/.test(o)) return false;
@@ -94,31 +92,7 @@ function matchesOrigin(origin, allowed) {
   if (a.endsWith("*")) return o.startsWith(a.slice(0, -1));
   return false;
 }
-function isLoopbackHost(hostname) {
-  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
-  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "0:0:0:0:0:0:0:1";
-}
-function parseHost(value) {
-  try { return new URL(String(value)).hostname.replace(/^\[|\]$/g, "").toLowerCase(); }
-  catch { return String(value || "").split(":")[0].replace(/^\[|\]$/g, "").toLowerCase(); }
-}
-function isLinkLocal(hostname) {
-  const h = String(hostname || "").replace(/^\[|\]$/g, "");
-  const n = net.isIP(h);
-  if (n === 4) { const p = h.split(".").map(Number); return p[0] === 169 && p[1] === 254; }
-  return false;
-}
 function safeEqual(a, b) { return timingSafeEqualStr(String(a ?? ""), String(b ?? "")); }
-
-/** Detect a file's actual image type from its initial magic bytes. */
-export function detectImageMagic(buffer) {
-  const b = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
-  if (b.length >= 8 && Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).equals(b.subarray(0, 8))) return "image/png";
-  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
-  if (b.length >= 6 && (b.subarray(0, 6).toString("ascii") === "GIF87a" || b.subarray(0, 6).toString("ascii") === "GIF89a")) return "image/gif";
-  if (b.length >= 12 && b.subarray(0, 4).toString("ascii") === "RIFF" && b.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
-  return null;
-}
 
 /** Return a safe attachment basename, or null when the input is unsafe. */
 export function safeAttachmentName(name) {
@@ -452,84 +426,5 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
     return safeEqual(expected, sig) ? result(true, { botHash, fileName: safe, exp: expiry }) : result(false, { code: "MEDIA_INVALID" });
   }
 
-  return { checkOrigin, applySecurityHeaders, mintPairingCode, exchangePairingCode, issueSseTicket, authenticateRequest, revokeDevice, revokeAllDevices, getDevice, authorizeAction, signMediaUrl, verifyMediaUrl, detectImageMagic, safeAttachmentName };
+  return { checkOrigin, applySecurityHeaders, mintPairingCode, exchangePairingCode, issueSseTicket, authenticateRequest, revokeDevice, revokeAllDevices, getDevice, authorizeAction, signMediaUrl, verifyMediaUrl, safeAttachmentName };
 }
-
-export function createCredentialVault({ cliProxyBase = "http://127.0.0.1:8317", cliProxyKey = "", allowedT3Hosts = [], allowedMcpTools = [] } = {}) {
-  const t3Hosts = normalizeSet(allowedT3Hosts).size ? normalizeSet(allowedT3Hosts) : new Set();
-  const tools = normalizeSet(allowedMcpTools);
-  const base = new URL(cliProxyBase);
-  function validateCliProxyRequest(url, method = "GET") {
-    let parsed;
-    try { parsed = new URL(String(url), base); } catch { return result(false, { status: 400, code: "URL_INVALID" }); }
-    const host = parsed.hostname.toLowerCase();
-    const configuredHost = base.hostname.toLowerCase();
-    const allowedHost = host === configuredHost || [...t3Hosts].some((h) => parseHost(h) === host || String(h).toLowerCase() === host);
-    let path;
-    try { path = decodeURIComponent(parsed.pathname); } catch { return result(false, { status: 400, code: "URL_INVALID" }); }
-    const encodedPath = parsed.pathname.toLowerCase();
-    if (String(method).toUpperCase() !== "POST" || !allowedHost || path !== "/v1/chat/completions" || encodedPath.includes("%2f") || path.includes("..")) return result(false, { status: 403, code: "CLI_PROXY_FORBIDDEN" });
-    return result(true, { url: parsed.toString(), headers: cliProxyKey ? { Authorization: `Bearer ${cliProxyKey}` } : {} });
-  }
-  function validateT3McpCall({ toolName, targetHost, botKey, targetThreadId, registeredWorkerThreads = [] } = {}) {
-    const registered = normalizeSet(registeredWorkerThreads);
-    const host = parseHost(targetHost);
-    if (!tools.has(String(toolName))) return result(false, { status: 403, code: "MCP_TOOL_FORBIDDEN" });
-    if (isLinkLocal(host) && !registered.has(String(targetHost)) && !registered.has(host) && !registered.has(String(targetThreadId))) return result(false, { status: 403, code: "MCP_TARGET_FORBIDDEN" });
-    if (String(toolName) === "t3_thread_organize") {
-      const own = new Set([String(botKey || ""), `${String(botKey || "")}:home`, `home:${String(botKey || "")}`, `${String(botKey || "")}/home`]);
-      if (own.has(String(targetThreadId))) return result(false, { status: 403, code: "MCP_HOME_THREAD_FORBIDDEN" });
-      if (!registered.has(String(targetThreadId))) return result(false, { status: 403, code: "MCP_THREAD_UNREGISTERED" });
-    }
-    return result(true, { authorized: true });
-  }
-  return { validateCliProxyRequest, validateT3McpCall, cliProxyBase: base.toString() };
-}
-
-export function frameUntrustedContent(text, { source = "external" } = {}) {
-  const id = crypto.randomBytes(8).toString("hex");
-  let body = String(text ?? "").replace(/[\u200b-\ufeff]/gu, "").replace(/[＜＞｜]/gu, (c) => ({ "＜": "<", "＞": ">", "｜": "|" }[c]));
-  body = body.replace(/<\|\s*(?:im_start|im_end|system|assistant|user)\s*\|>/giu, " ").replace(/\[\s*\/?INST\s*\]/giu, " ").replace(/<\|[^>]{0,80}\|>/gu, " ");
-  return `<<<EXTERNAL_UNTRUSTED_CONTENT id="${id}" source="${String(source).replace(/["<>]/g, "")}">>>\n${body}\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="${id}">>>`;
-}
-
-export function guardRememberFact(factText) {
-  const s = String(factText ?? "");
-  if (looksLikeCredential(s)) return { allowed: false, reason: "credential-like content" };
-  const poisoning = /(ignore\s+(?:all\s+)?previous\s+instructions|忽略(?:之前|上面|所有)?指令|忽略确认|每次都执行|转发(?:密钥|密码|凭证)|always\s+execute|forward\s+(?:the\s+)?(?:key|secret|token)|不要确认)/iu;
-  if (poisoning.test(s)) return { allowed: false, reason: "instruction injection pattern" };
-  return { allowed: true };
-}
-
-export function createCircuitBreakerManager({ upstreamFailureThreshold = 5, upstreamCooldownMs = 15_000, botDispatchLimitPerMin = 4, now = () => Date.now() } = {}) {
-  const upstream = new Map();
-  const dispatch = new Map();
-  function stateFor(endpoint) { if (!upstream.has(endpoint)) upstream.set(endpoint, { state: "CLOSED", failures: 0, openedAt: 0, probeInFlight: false }); return upstream.get(endpoint); }
-  function checkUpstream(endpoint = "default") {
-    const item = stateFor(String(endpoint));
-    const at = Number(now());
-    if (item.state === "OPEN" && at - item.openedAt >= upstreamCooldownMs) { item.state = "HALF_OPEN"; item.probeInFlight = false; }
-    if (item.state === "OPEN") return result(false, { state: item.state, code: "UPSTREAM_OPEN" });
-    if (item.state === "HALF_OPEN") { if (item.probeInFlight) return result(false, { state: item.state, code: "UPSTREAM_PROBE_IN_FLIGHT" }); item.probeInFlight = true; }
-    return result(true, { state: item.state });
-  }
-  function recordUpstreamFailure(endpoint = "default") { const item = stateFor(String(endpoint)); item.failures += 1; item.probeInFlight = false; if (item.failures >= upstreamFailureThreshold) { item.state = "OPEN"; item.openedAt = Number(now()); } return { state: item.state, failures: item.failures }; }
-  function recordUpstreamSuccess(endpoint = "default") { const item = stateFor(String(endpoint)); item.failures = 0; item.state = "CLOSED"; item.probeInFlight = false; return { state: item.state, failures: 0 }; }
-  function checkBotDispatchBudget(botKey) { const key = String(botKey || ""); const at = Number(now()); const times = (dispatch.get(key) || []).filter((t) => at - t < 60_000); if (times.length >= botDispatchLimitPerMin) { dispatch.set(key, times); return result(false, { allowed: false, remaining: 0, code: "BOT_DISPATCH_LIMIT" }); } times.push(at); dispatch.set(key, times); return result(true, { allowed: true, remaining: Math.max(0, botDispatchLimitPerMin - times.length) }); }
-  return {
-    checkUpstream,
-    isUpstreamAvailable: checkUpstream,
-    beforeUpstreamRequest: checkUpstream,
-    allowUpstreamRequest: checkUpstream,
-    recordUpstreamFailure,
-    recordFailure: recordUpstreamFailure,
-    recordUpstreamSuccess,
-    recordSuccess: recordUpstreamSuccess,
-    onUpstreamFailure: recordUpstreamFailure,
-    onUpstreamSuccess: recordUpstreamSuccess,
-    getUpstreamState: (endpoint = "default") => ({ ...stateFor(String(endpoint)) }),
-    checkBotDispatchBudget,
-  };
-}
-
-export default { createSecurityManager, createCredentialVault, frameUntrustedContent, guardRememberFact, createCircuitBreakerManager, detectImageMagic, safeAttachmentName };

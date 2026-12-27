@@ -7,9 +7,8 @@
  *   1. AgentTeams 9-state Chief-of-Staff task machine + Beads DAG dependency
  *      graph with cycle/deadlock detection, optimistic-locking leases
  *      (claim / heartbeat / CAS release / expiry reclaim).
- *   2. Symphony dual-track exponential backoff calculator.
- *   3. Agent-Orchestrator derived Kanban reducer (multi-PR "most-behind" rule).
- *   4. Advisory file & memory lease manager (glob-prefix conflict detection).
+ *   2. Agent-Orchestrator derived Kanban reducer (multi-PR "most-behind" rule).
+ *   3. Advisory file & memory lease manager (glob-prefix conflict detection).
  *
  * Clean-room implementation. Only the shared `contracts.mjs` helpers and the
  * `db.mjs` schema/tables are reused; no third-party or restricted code.
@@ -91,32 +90,6 @@ function parseJson(text, fallback) {
 function normalizePrChecks(prChecks) {
   if (Array.isArray(prChecks)) return prChecks;
   return parseJson(prChecks, []);
-}
-
-/**
- * Symphony dual-track exponential backoff.
- *
- * - "continuation"  → 1000 ms (steady continuation cadence).
- * - "failure"       → 10_000 * 2^min(max(attempt-1,0),10), capped at maxBackoffMs.
- * - "blocked" | "approval" | "waiting_input" → null (never blind-retry).
- *
- * Pure function.
- */
-export function computeRetryDelayMs({ kind, attempt, maxBackoffMs = 3_600_000 } = {}) {
-  switch (kind) {
-    case "continuation":
-      return 1000;
-    case "failure": {
-      const exp = Math.min(Math.max((attempt ?? 1) - 1, 0), 10);
-      return Math.min(maxBackoffMs, 10_000 * Math.pow(2, exp));
-    }
-    case "blocked":
-    case "approval":
-    case "waiting_input":
-      return null;
-    default:
-      return null;
-  }
 }
 
 /**
@@ -840,7 +813,7 @@ export function createTaskGraphEngine({
 
     /**
      * Review gate. Approve → completed and auto-unlock downstream; reject →
-     * terminal revision. Returns newly-unblocked downstream task ids.
+     * revision (editable/claimable for rework). Returns newly-unblocked downstream task ids.
      */
     reviewTask(taskId, { reviewerId, reviewerRole, submissionId, approve, reason = "" } = {}) {
       if (!reviewerId) throw fail("REVIEWER_ID_REQUIRED", "reviewerId is required", 400);
@@ -957,45 +930,6 @@ export function createTaskGraphEngine({
           history_json: pushHistory(task.history_json, entry),
         });
         return getTask(taskId);
-      });
-    },
-
-    /** Persist a retry window per the Symphony backoff; blocked never retries. */
-    scheduleTaskRetry(taskId, { kind, error } = {}) {
-      return store.withWriteTx(() => {
-        const task = getTask(taskId);
-        if (!task) throw fail("NOT_FOUND", `task ${taskId} not found`, 404);
-        const attempt = (task.retry_attempt ?? 0) + 1;
-        const delayMs = computeRetryDelayMs({ kind, attempt });
-        let retryNotBefore = null;
-        let decision = task.decision_status;
-        if (kind === "blocked") {
-          decision = "blocked";
-          retryNotBefore = null;
-        } else if (delayMs === null) {
-          retryNotBefore = null; // approval / waiting_input: no blind retry
-        } else {
-          retryNotBefore = now() + delayMs;
-        }
-        const ts = now();
-        const entry = {
-          at_ms: ts,
-          from: task.retry_attempt ?? 0,
-          to: attempt,
-          actor: null,
-          actorRole: null,
-          note: String(error ?? ""),
-          patch: { kind, delayMs },
-        };
-        applyUpdates(taskId, {
-          retry_attempt: attempt,
-          retry_not_before_ms: retryNotBefore,
-          decision_status: decision,
-          row_version: task.row_version + 1,
-          updated_at_ms: ts,
-          history_json: pushHistory(task.history_json, entry),
-        });
-        return { task: getTask(taskId), delayMs };
       });
     },
 
