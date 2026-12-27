@@ -69,14 +69,17 @@ import {
   createBotFileCache,
   createGatewayMetricsTracker,
   collectAbnormalBotsSummary,
+  collectAbnormalBotsFromCache,
 } from "./botCacheAndMetrics.mjs";
 import {
   syncLegacyMemoryToV3Facts,
+  syncLegacyMemoryToV3FactsCached,
   addUnifiedMemoryFact,
   removeUnifiedMemoryFact,
   getUnifiedMemoryForPrompt,
   detectUnfulfilledToolPromise,
 } from "./memoryBridge.mjs";
+import { runV3StorageMaintenance } from "./v3/db.mjs";
 import { createV3Runtime } from "./v3/router.mjs";
 import {
   createIncrementalMessageStore,
@@ -1926,7 +1929,11 @@ export function createGatewayServer(options = {}) {
     const v3Memory = v3Runtime?.memory || null;
     let memoryFacts = [];
     try {
-      if (botId) syncLegacyMemoryToV3Facts(String(botId), bot?.memory, v3Memory);
+      if (botId) {
+        // CW-05: mtime/signature-cached sync — unchanged legacy memory skips v3 list/insert work.
+        const botMtimeMs = botFileCache.peekMetadata(botFilePath(String(botId), customDataDir))?.mtimeMs ?? null;
+        syncLegacyMemoryToV3FactsCached(String(botId), bot?.memory, v3Memory, { mtimeMs: botMtimeMs });
+      }
       memoryFacts = getUnifiedMemoryForPrompt(String(botId || ""), {
         query: wakeMessage,
         v3Memory,
@@ -2555,18 +2562,12 @@ export function createGatewayServer(options = {}) {
     (pool ? (pool.metricsTracker ??= createGatewayMetricsTracker()) : createGatewayMetricsTracker());
   // Bound to the shared runtime state right after it is resolved below; read lazily by the scan.
   let streamRegistry = null;
+  // CW-07: `/health` and `/api/v3/status` call this on every poll. Serve from the bot file cache's
+  // lightweight abnormal index — no `fs.readdirSync`, no re-parse and no `structuredClone` of
+  // full message histories.
   const snapshotAbnormalBots = () => {
     try {
-      const { botsDir } = resolveStoragePaths(customDataDir);
-      const files = fs.readdirSync(botsDir).filter((f) => f.endsWith(".json"));
-      const bots = [];
-      for (const fileName of files) {
-        const parsed = botFileCache.readSync(path.join(botsDir, fileName));
-        if (parsed && typeof parsed === "object" && typeof parsed.botKey === "string" && parsed.botKey) {
-          bots.push(parsed);
-        }
-      }
-      return collectAbnormalBotsSummary(bots, { activeStreams: streamRegistry });
+      return collectAbnormalBotsFromCache(botFileCache, { activeStreams: streamRegistry });
     } catch {
       return [];
     }
@@ -3463,6 +3464,7 @@ export function createGatewayServer(options = {}) {
         allowAdminForce: false,
       });
 
+  let serverMemoryReviewerMode = "legacy_only";
   const memoryReviewer = pool
     ? pool.memoryReviewer
     : createIdleMemoryReviewer({
@@ -3479,6 +3481,23 @@ export function createGatewayServer(options = {}) {
           (process.env.W9_DISABLE_BACKGROUND_LLM !== "1" &&
             process.env.W9_DISABLE_PROACTIVE_LLM !== "1"),
       });
+
+  // CW-05: dedupe background memory extractors. When the v3 runtime is active its `memoryDream`
+  // consolidation already extracts facts from recent turns, so the legacy IdleMemoryReviewer is
+  // switched off by default. Opt back in explicitly (fallback path) via
+  // `enableLegacyMemoryReviewerWithV3: true` or `W9_ENABLE_LEGACY_MEMORY_REVIEWER=1`.
+  const legacyMemoryReviewerFallback =
+    options.enableLegacyMemoryReviewerWithV3 === true ||
+    process.env.W9_ENABLE_LEGACY_MEMORY_REVIEWER === "1";
+  const v3MemoryDreamActive = Boolean(v3Runtime && v3Runtime.memory && typeof executeMemoryDream === "function");
+  if (v3MemoryDreamActive && !legacyMemoryReviewerFallback && typeof memoryReviewer.setEnabled === "function") {
+    memoryReviewer.setEnabled(false);
+  }
+  serverMemoryReviewerMode = v3MemoryDreamActive
+    ? legacyMemoryReviewerFallback
+      ? "legacy_fallback"
+      : "deduped_by_v3"
+    : "legacy_only";
 
   let processProactiveReportCore;
   deliverFromOutbox = async (entry) => {
@@ -4163,6 +4182,8 @@ export function createGatewayServer(options = {}) {
     envBackoff: new Map(),
     threadBackoff: new Map(),
     lastWalCheckpointMs: 0,
+    lastStorageMaintenanceMs: 0,
+    lastStorageMaintenance: null,
     stats: {
       running: false,
       timerActive: false,
@@ -4992,6 +5013,37 @@ export function createGatewayServer(options = {}) {
         }
       }
 
+      // CW-10: periodic storage hygiene (throttled to once per 10 minutes). A PASSIVE WAL
+      // checkpoint never blocks readers/writers; terminal stream_events / wakeup_requests rows
+      // older than 7 days and expired in-memory SSE tickets are pruned.
+      const STORAGE_MAINTENANCE_INTERVAL_MS = 10 * 60 * 1000;
+      const lastStorageMaintenanceMs = Number(pollerShared.lastStorageMaintenanceMs) || 0;
+      if (nowMs - lastStorageMaintenanceMs >= STORAGE_MAINTENANCE_INTERVAL_MS) {
+        try {
+          const db = v3Runtime?.store?.db;
+          const maintenance = runV3StorageMaintenance(db, { nowMs });
+          let sseTicketsPurged = 0;
+          try {
+            const security = v3Runtime?.security;
+            if (security && typeof security.purgeExpiredSseTickets === "function") {
+              sseTicketsPurged = Number(security.purgeExpiredSseTickets(nowMs)) || 0;
+            }
+          } catch {
+            sseTicketsPurged = 0;
+          }
+          pollerShared.lastStorageMaintenanceMs = nowMs;
+          pollerShared.lastStorageMaintenance = {
+            atMs: nowMs,
+            passiveCheckpoint: maintenance?.passiveCheckpoint ?? null,
+            purged: { ...(maintenance?.purged || {}), sseTickets: sseTicketsPurged },
+          };
+        } catch (err) {
+          logger.warn?.(
+            `[W9Bots Gateway] storage maintenance failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
       return { checked, reported, settled, reconciled };
     } finally {
       pollerShared.pollRunning = false;
@@ -5001,6 +5053,76 @@ export function createGatewayServer(options = {}) {
       pollerStats.lastError = lastError;
       pollerStats.running = Boolean(pollerStats.timerActive) || pollerShared.pollRunning;
     }
+  }
+
+  const MEDIA_CACHE_CONTROL = "private, max-age=86400, immutable";
+
+  /**
+   * CW-10: stream a persisted media file with a Weak ETag derived from `(size, mtimeMs)`.
+   * Answers `If-None-Match` with 304 (no body), otherwise pipes `fs.createReadStream` to the
+   * response instead of buffering the whole file in memory.
+   */
+  async function serveMediaFile(req, res, rawFileName) {
+    const safeName = path.basename(String(rawFileName || ""));
+    const ext = path.extname(safeName).toLowerCase();
+    const mime = EXT_TO_MIME[ext];
+    if (!mime) {
+      sendJson(req, res, 404, { error: "Media not found" });
+      return;
+    }
+    const { mediaDir } = resolveStoragePaths(customDataDir);
+    const fp = path.join(mediaDir, safeName);
+    let st;
+    try {
+      st = await fsp.stat(fp);
+      if (!st.isFile()) throw new Error("not a regular file");
+    } catch {
+      sendJson(req, res, 404, { error: "Media not found" });
+      return;
+    }
+    const etag = `W/"${Number(st.size).toString(16)}-${Math.floor(Number(st.mtimeMs) || 0).toString(16)}"`;
+    const ifNoneMatch = req.headers?.["if-none-match"];
+    const matches = typeof ifNoneMatch === "string" &&
+      ifNoneMatch.split(",").some((tag) => {
+        const candidate = tag.trim();
+        return candidate === etag || candidate === "*" || candidate === `W/${etag}`;
+      });
+    setCors(req, res);
+    const headers = {
+      "Content-Type": mime,
+      "Cache-Control": MEDIA_CACHE_CONTROL,
+      ETag: etag,
+      "Last-Modified": new Date(Number(st.mtimeMs) || 0).toUTCString(),
+      // W1-F P2-1: never sniff user-uploaded media; force inline with a sanitized filename.
+      "X-Content-Type-Options": "nosniff",
+      "Content-Disposition": `inline; filename="${safeName.replace(/["\\\r\n]/g, "")}"`,
+    };
+    if (matches) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { ...headers, "Content-Length": st.size });
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    await new Promise((resolve) => {
+      const stream = fs.createReadStream(fp);
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      stream.on("error", () => {
+        try { res.destroy(); } catch {}
+        done();
+      });
+      res.on("close", done);
+      res.on("finish", done);
+      stream.pipe(res);
+    });
   }
 
   const server = http.createServer(async (req, res) => {
@@ -5078,7 +5200,7 @@ export function createGatewayServer(options = {}) {
           eventSubscribers: eventSubscribers.size,
           backgroundModel: selectBackgroundModel(),
           outboxPending: reportOutbox.status().pendingCount,
-          memoryReviewer: memoryReviewer.status(),
+          memoryReviewer: { ...memoryReviewer.status(), mode: serverMemoryReviewerMode },
           subagentsEnabled: true,
           activeSubagentCount: subagentManager.activeCount,
           metrics: metricsTracker.snapshot(),
@@ -5172,32 +5294,13 @@ export function createGatewayServer(options = {}) {
         return;
       }
 
-      // GET /api/media/:fileName (serve persisted chat images across all 3 Macs)
+      // GET /api/media/:fileName and GET /api/bots/:botKey/media/:file — serve persisted chat
+      // images across all 3 Macs. CW-10: stat + Weak ETag / If-None-Match (304) + stream from
+      // disk (no full-file buffer) with a private one-day immutable cache policy.
       const mediaMatch = pathname.match(/^\/api\/media\/([a-zA-Z0-9._-]+)$/);
-      if (req.method === "GET" && mediaMatch) {
-        const safeName = path.basename(mediaMatch[1]);
-        const ext = path.extname(safeName).toLowerCase();
-        const mime = EXT_TO_MIME[ext];
-        if (!mime) {
-          sendJson(req, res, 404, { error: "Media not found" });
-          return;
-        }
-        try {
-          const { mediaDir } = resolveStoragePaths(customDataDir);
-          const buf = await fsp.readFile(path.join(mediaDir, safeName));
-          setCors(req, res);
-          res.writeHead(200, {
-            "Content-Type": mime,
-            "Cache-Control": "public, max-age=31536000, immutable",
-            "Content-Length": buf.length,
-            // W1-F P2-1: never sniff user-uploaded media; force inline with a sanitized filename.
-            "X-Content-Type-Options": "nosniff",
-            "Content-Disposition": `inline; filename="${safeName.replace(/["\\\r\n]/g, "")}"`,
-          });
-          res.end(buf);
-        } catch {
-          sendJson(req, res, 404, { error: "Media not found" });
-        }
+      const botMediaMatch = mediaMatch ? null : pathname.match(/^\/api\/bots\/([^/]+)\/media\/([a-zA-Z0-9._-]+)$/);
+      if ((req.method === "GET" || req.method === "HEAD") && (mediaMatch || botMediaMatch)) {
+        await serveMediaFile(req, res, mediaMatch ? mediaMatch[1] : botMediaMatch[2]);
         return;
       }
 
@@ -6054,7 +6157,10 @@ export function createGatewayServer(options = {}) {
         let unifiedMemoryFacts = [];
         try {
           const v3Memory = v3Runtime?.memory || null;
-          syncLegacyMemoryToV3Facts(botKey, botSnapshot.memory, v3Memory);
+          // CW-05: off the hot path — cached by memory signature / bot file mtimeMs, so an
+          // unchanged bot.memory[] no longer triggers a v3 fact listing on every chat turn.
+          const botMtimeMs = botFileCache.peekMetadata(botFilePath(botKey, customDataDir))?.mtimeMs ?? null;
+          syncLegacyMemoryToV3FactsCached(botKey, botSnapshot.memory, v3Memory, { mtimeMs: botMtimeMs });
           unifiedMemoryFacts = getUnifiedMemoryForPrompt(botKey, {
             query: text,
             v3Memory,
@@ -7345,6 +7451,7 @@ export function createGatewayServer(options = {}) {
   server.reportOutbox = reportOutbox;
   server.sharedData = sharedDataStore;
   server.memoryReviewer = memoryReviewer;
+  server.memoryReviewerMode = serverMemoryReviewerMode;
   server.v3Runtime = v3Runtime;
   server.v3SyncAndPerf = v3Sync;
   // K3 hook callbacks exposed for wiring verification (also consumed by createV3Runtime).

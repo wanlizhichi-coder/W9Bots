@@ -12,6 +12,9 @@ import { redactSecretsText } from "./backgroundRuntime.mjs";
 const MAX_LEGACY_MEMORY = 80;
 const DEFAULT_FACT_LIMIT = 25;
 const MAX_LIST_LIMIT = 1000;
+/** CW-05: bounded pre-filter for combined prompt reads and legacy→v3 dedupe lookups. */
+const COMBINED_FACTS_PREFILTER_LIMIT = 120;
+const SYNC_EXISTING_PREFILTER_LIMIT = 120;
 
 export function unifiedMemoryNamespace(botKey) {
   return `private:${String(botKey ?? "").trim()}`;
@@ -47,25 +50,45 @@ function isThenable(value) {
 }
 
 /** Lists active facts from whichever v3 memory surface is available. Never throws. */
-function listV3Facts(v3Memory, { botKey, query = "", limit = 100 } = {}) {
+function listV3Facts(v3Memory, { botKey, query = "", limit = 100, prefilterLimit = 0 } = {}) {
   if (!v3Memory || typeof v3Memory !== "object") return [];
   const ns = unifiedMemoryNamespace(botKey);
   const lim = clampLimit(limit, 100);
   const q = String(query ?? "");
+  const prefilter = Number.isFinite(Number(prefilterLimit)) && Number(prefilterLimit) > 0
+    ? Math.min(MAX_LIST_LIMIT, Math.floor(Number(prefilterLimit)))
+    : 0;
   try {
     if (typeof v3Memory.queryActiveFacts === "function") {
-      const rows = v3Memory.queryActiveFacts({ namespace: ns, query: q, limit: lim });
+      const rows = v3Memory.queryActiveFacts({
+        namespace: ns,
+        query: q,
+        limit: lim,
+        ...(prefilter ? { prefilterLimit: prefilter } : {}),
+      });
       if (!Array.isArray(rows)) return [];
       return rows.filter(
         (row) => row && typeof row === "object" && (row.status === undefined || row.status === "active"),
       );
     }
     if (typeof v3Memory.listFacts === "function") {
-      const rows = v3Memory.listFacts({ botKey: String(botKey ?? ""), namespace: ns, query: q, limit: lim });
+      const rows = v3Memory.listFacts({
+        botKey: String(botKey ?? ""),
+        namespace: ns,
+        query: q,
+        limit: lim,
+        ...(prefilter ? { prefilterLimit: prefilter } : {}),
+      });
       return Array.isArray(rows) ? rows.filter((row) => row && typeof row === "object") : [];
     }
     if (typeof v3Memory.searchFacts === "function") {
-      const rows = v3Memory.searchFacts({ botKey: String(botKey ?? ""), namespace: ns, query: q, limit: lim });
+      const rows = v3Memory.searchFacts({
+        botKey: String(botKey ?? ""),
+        namespace: ns,
+        query: q,
+        limit: lim,
+        ...(prefilter ? { prefilterLimit: prefilter } : {}),
+      });
       return Array.isArray(rows) ? rows.filter((row) => row && typeof row === "object") : [];
     }
   } catch {
@@ -264,7 +287,7 @@ export function syncLegacyMemoryToV3Facts(botKey, memoryList, v3Memory) {
     };
   }
   const existing = new Set(
-    listV3Facts(v3Memory, { botKey: key, limit: MAX_LIST_LIMIT })
+    listV3Facts(v3Memory, { botKey: key, limit: SYNC_EXISTING_PREFILTER_LIMIT })
       .map(factTextOf)
       .filter(Boolean),
   );
@@ -294,6 +317,80 @@ export function syncLegacyMemoryToV3Facts(botKey, memoryList, v3Memory) {
     deduped,
     failed,
   };
+}
+
+// CW-05: hot-path incremental sync cache. Keyed per v3 memory surface (WeakMap → no retention leak)
+// and per botKey, storing the last synced legacy-memory signature plus an optional file mtimeMs.
+const legacySyncCacheByMemory = new WeakMap();
+const LEGACY_SYNC_CACHE_MAX_BOTS = 2000;
+
+function legacyMemorySignature(memoryList) {
+  const list = Array.isArray(memoryList) ? memoryList : [];
+  const seen = new Set();
+  for (const item of list) {
+    const text = factTextOf(item);
+    if (text) seen.add(text);
+  }
+  return [...seen].join("\u0000");
+}
+
+/**
+ * Cached wrapper around {@link syncLegacyMemoryToV3Facts} for `/chat` and room-wakeup hot paths.
+ * Skips the v3 `memory_facts` listing/inserts entirely when the legacy memory content (and, when
+ * supplied, the source file `mtimeMs`) is unchanged since the last successful sync. Pass
+ * `dirty: true` (or change `mtimeMs`/content) to force a re-sync.
+ */
+export function syncLegacyMemoryToV3FactsCached(botKey, memoryList, v3Memory, { mtimeMs = null, dirty = false } = {}) {
+  const key = String(botKey ?? "").trim();
+  const available = Boolean(
+    key &&
+      v3Memory &&
+      typeof v3Memory === "object" &&
+      (typeof v3Memory.addFact === "function" || typeof v3Memory.rememberFact === "function"),
+  );
+  if (!available) return syncLegacyMemoryToV3Facts(key, memoryList, v3Memory);
+  const signature = legacyMemorySignature(memoryList);
+  const mtime = Number.isFinite(Number(mtimeMs)) && mtimeMs !== null ? Number(mtimeMs) : null;
+  let cache = legacySyncCacheByMemory.get(v3Memory);
+  if (!cache) {
+    cache = new Map();
+    legacySyncCacheByMemory.set(v3Memory, cache);
+  }
+  const prev = cache.get(key);
+  const total = signature ? signature.split("\u0000").length : 0;
+  // Content signature is authoritative; `mtimeMs` is recorded as a cheap dirtiness hint so a
+  // later caller can pass `dirty: true` when the backing file changed without a content diff.
+  const hit = !dirty && prev && prev.signature === signature;
+  if (hit) {
+    if (mtime !== null) prev.mtimeMs = mtime;
+    return {
+      ok: true,
+      available: true,
+      total,
+      synced: total,
+      added: 0,
+      deduped: total,
+      failed: 0,
+      cached: true,
+      skipped: "cache_hit",
+    };
+  }
+  const result = syncLegacyMemoryToV3Facts(key, memoryList, v3Memory);
+  if (result.ok) {
+    cache.delete(key);
+    cache.set(key, { signature, mtimeMs: mtime });
+    while (cache.size > LEGACY_SYNC_CACHE_MAX_BOTS) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
+  return { ...result, cached: false };
+}
+
+/** Test/diagnostic helper: drops cached sync state for one v3 memory surface (or all). */
+export function resetLegacyMemorySyncCache(v3Memory = null) {
+  if (v3Memory && typeof v3Memory === "object") legacySyncCacheByMemory.delete(v3Memory);
 }
 
 /**
@@ -390,15 +487,21 @@ export function removeUnifiedMemoryFact(botKey, { factId = "", index = null, fac
 }
 
 /**
- * Prompt-facing unified memory read: prefers active facts from v3 `memory_facts` (relevance /
- * freshness ordered by the memory engine), and falls back smoothly to legacy `bot.memory[]`.
- * Returns `string[]` (redacted fact texts), capped at `limit`.
+ * Prompt-facing combined memory read (v3 `memory_facts` + legacy `bot.memory[]` fallback).
+ * CW-05: the v3 side is always pre-filtered with a bounded `LIMIT 120` so prompt assembly never
+ * scans or materialises an unbounded fact table; the returned list is still capped at `limit`.
  */
-export function getUnifiedMemoryForPrompt(botKey, { query = "", v3Memory = null, bot = null, limit = DEFAULT_FACT_LIMIT } = {}) {
+export function queryCombinedFacts(botKey, { query = "", v3Memory = null, bot = null, limit = DEFAULT_FACT_LIMIT } = {}) {
   const lim = Math.max(1, Math.min(100, Number.isFinite(Number(limit)) ? Math.floor(Number(limit)) : DEFAULT_FACT_LIMIT));
+  const prefilterLimit = Math.max(lim, COMBINED_FACTS_PREFILTER_LIMIT);
   const out = [];
   const seen = new Set();
-  const rows = listV3Facts(v3Memory, { botKey, query: String(query ?? ""), limit: lim });
+  const rows = listV3Facts(v3Memory, {
+    botKey,
+    query: String(query ?? ""),
+    limit: lim,
+    prefilterLimit,
+  });
   for (const row of rows) {
     const text = factTextOf(row);
     if (!text || seen.has(text)) continue;
@@ -415,6 +518,15 @@ export function getUnifiedMemoryForPrompt(botKey, { query = "", v3Memory = null,
     out.push(text);
   }
   return out.slice(-lim);
+}
+
+/**
+ * Prompt-facing unified memory read: prefers active facts from v3 `memory_facts` (relevance /
+ * freshness ordered by the memory engine), and falls back smoothly to legacy `bot.memory[]`.
+ * Returns `string[]` (redacted fact texts), capped at `limit`.
+ */
+export function getUnifiedMemoryForPrompt(botKey, { query = "", v3Memory = null, bot = null, limit = DEFAULT_FACT_LIMIT } = {}) {
+  return queryCombinedFacts(botKey, { query, v3Memory, bot, limit });
 }
 
 // ---------------------------------------------------------------------------

@@ -393,12 +393,19 @@ function percentile(values, p) {
   return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1))];
 }
 
+/**
+ * CW-07: hard cap on retained latency samples per endpoint/origin. Previously the metrics array
+ * grew without bound for the lifetime of the process (slow resident-memory leak).
+ */
+export const KEEP_ALIVE_METRIC_SAMPLE_LIMIT = 128;
+
 /** Reusable HTTP/HTTPS keep-alive agents with endpoint latency metrics. */
-export function createKeepAliveAgentPool({ maxSockets = 16, keepAliveMsecs = 30_000 } = {}) {
+export function createKeepAliveAgentPool({ maxSockets = 16, keepAliveMsecs = 30_000, maxMetricSamples = KEEP_ALIVE_METRIC_SAMPLE_LIMIT } = {}) {
   const agents = {
     http: new http.Agent({ keepAlive: true, maxSockets: finiteInt(maxSockets, 16, 1), keepAliveMsecs: finiteInt(keepAliveMsecs, 30_000, 0) }),
     https: new https.Agent({ keepAlive: true, maxSockets: finiteInt(maxSockets, 16, 1), keepAliveMsecs: finiteInt(keepAliveMsecs, 30_000, 0) }),
   };
+  const sampleLimit = finiteInt(maxMetricSamples, KEEP_ALIVE_METRIC_SAMPLE_LIMIT, 1);
   const metrics = new Map();
   function getAgent(url) {
     const protocol = url instanceof URL ? url.protocol : new URL(String(url)).protocol;
@@ -408,8 +415,14 @@ export function createKeepAliveAgentPool({ maxSockets = 16, keepAliveMsecs = 30_
   }
   function recordMetric(endpoint, { ttftMs = 0, totalMs = 0, ok = false } = {}) {
     const key = String(endpoint);
-    if (!metrics.has(key)) metrics.set(key, []);
-    metrics.get(key).push({ ttftMs: Math.max(0, Number(ttftMs) || 0), totalMs: Math.max(0, Number(totalMs) || 0), ok: Boolean(ok) });
+    let rows = metrics.get(key);
+    if (!rows) {
+      rows = [];
+      metrics.set(key, rows);
+    }
+    rows.push({ ttftMs: Math.max(0, Number(ttftMs) || 0), totalMs: Math.max(0, Number(totalMs) || 0), ok: Boolean(ok) });
+    // Bounded ring buffer: drop the oldest samples once the cap is exceeded.
+    if (rows.length > sampleLimit) rows.splice(0, rows.length - sampleLimit);
   }
   function summarize(rows) {
     const n = rows.length;

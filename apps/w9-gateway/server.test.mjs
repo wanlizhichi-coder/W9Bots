@@ -1304,7 +1304,9 @@ test("v2.7 shared data and idle memory reviewer persist redacted facts and a cur
     });
   });
   await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
-  const server = createGatewayServer({ dataDir: testDir, cliproxyBase: `http://127.0.0.1:${mock.address().port}`, apiKey: "test-key", enableMemoryReviewer: true });
+  // CW-05: v3 memoryDream is active by default, so the legacy reviewer requires the explicit
+  // fallback switch to keep running alongside it.
+  const server = createGatewayServer({ dataDir: testDir, cliproxyBase: `http://127.0.0.1:${mock.address().port}`, apiKey: "test-key", enableMemoryReviewer: true, enableLegacyMemoryReviewerWithV3: true });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   try {
@@ -5230,9 +5232,16 @@ test("I1 P2-4/P2-5 tightened CGNAT origins, W9_ALLOWED_ORIGINS forwarded to v3, 
     assert.equal(typeof db.prepare, "function");
     const origPrepare = db.prepare.bind(db);
     let checkpointCalls = 0;
+    let passiveCheckpointCalls = 0;
     let mode = "busy";
     db.prepare = (sql) => {
-      if (String(sql).includes("wal_checkpoint")) {
+      const text = String(sql);
+      if (text.includes("wal_checkpoint(PASSIVE)")) {
+        // CW-10: periodic non-blocking maintenance checkpoint, independent of the daily TRUNCATE.
+        passiveCheckpointCalls += 1;
+        return { get: () => ({ busy: 0, log: 0, checkpointed: 0 }) };
+      }
+      if (text.includes("wal_checkpoint")) {
         checkpointCalls += 1;
         if (mode === "throw") throw new Error("database is locked");
         return { get: () => (mode === "ok" ? { busy: 0, log: 0, checkpointed: 0 } : { busy: 1, log: 12, checkpointed: 0 }) };

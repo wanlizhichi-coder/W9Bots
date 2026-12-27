@@ -469,24 +469,28 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
 
   // ----- 2. Queries ---------------------------------------------------------
 
-  function queryActiveFacts({ namespace, includeTeamNamespace = null, query = "", limit = 30 } = {}) {
+  function queryActiveFacts({ namespace, includeTeamNamespace = null, query = "", limit = 30, prefilterLimit = 0 } = {}) {
     if (typeof namespace !== "string" || !namespace.trim()) throw invalid("namespace must be a non-empty string");
     const ns = namespace.trim();
     const lim = normalizeLimit(limit, 30, 1000);
+    const prefilter = Number.isFinite(Number(prefilterLimit)) && Number(prefilterLimit) > 0
+      ? normalizeLimit(prefilterLimit, 120, 1000)
+      : 0;
     const teamNs = typeof includeTeamNamespace === "string" && includeTeamNamespace.trim() ? includeTeamNamespace.trim() : null;
     const activeFilter = "status = 'active' AND invalid_at IS NULL AND expired_at IS NULL";
+    const capSql = prefilter ? ` ORDER BY updated_at DESC, id DESC LIMIT ${prefilter}` : "";
     let rows;
     if (teamNs && teamNs !== ns) {
       rows = store.db
         .prepare(
           `SELECT * FROM memory_facts
            WHERE (namespace = ? AND ${activeFilter})
-              OR (namespace = ? AND visibility = 'team' AND ${activeFilter})`,
+              OR (namespace = ? AND visibility = 'team' AND ${activeFilter})${capSql}`,
         )
         .all(ns, teamNs);
     } else {
       rows = store.db
-        .prepare(`SELECT * FROM memory_facts WHERE namespace = ? AND ${activeFilter}`)
+        .prepare(`SELECT * FROM memory_facts WHERE namespace = ? AND ${activeFilter}${capSql}`)
         .all(ns);
     }
     const nowMs = now();
