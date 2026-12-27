@@ -2423,7 +2423,10 @@ export function createGatewayServer(options = {}) {
           const errorText = await response.text().catch(() => "");
           throw createUpstreamHttpError(response.status, errorText);
         }
-        return response.json();
+        // Must be awaited: a bare `return response.json()` runs the `finally` below as soon as the
+        // headers arrive, clearing the 12s timer and detaching the parent abort listener while the
+        // body is still streaming — so /cancel or the timeout could no longer abort a held body.
+        return await response.json();
       } catch (err) {
         if (timedOut && !signal?.aborted) {
           const timeoutError = new Error("repair request timed out after 12000ms");
