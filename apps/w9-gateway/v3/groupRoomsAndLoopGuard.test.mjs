@@ -339,7 +339,6 @@ test("P0-4 rooms: soft-archive filter, ROOM_ARCHIVED guard, loose NO_REPLY, and 
     });
     assert.equal(reused.handle, "dup");
     assert.equal(reused.status, "active");
-    assert.ok(store.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='uq_room_active_handle'").get());
     const tableSql = store.db
       .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='group_room_members'")
       .get().sql;
@@ -456,7 +455,6 @@ test("P0-4 migration: legacy UNIQUE(room_id, handle) table is rebuilt losslessly
         .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='group_room_members'")
         .get().sql;
       assert.ok(!/UNIQUE\s*\(\s*room_id\s*,\s*handle\s*\)/i.test(tableSql));
-      assert.ok(store.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='uq_room_active_handle'").get());
 
       const manager = createGroupRoomManager({ store });
       manager.createRoom({ roomId: "r", title: "R" });

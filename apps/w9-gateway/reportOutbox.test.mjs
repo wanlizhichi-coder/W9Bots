@@ -7,6 +7,18 @@ import test from "node:test";
 import { createReportOutbox, summarizeOpenWorkerWaits, STALE_WARN_AGE_MS, STALE_WARN_LABEL } from "./reportOutbox.mjs";
 
 async function cleanupTempDir(dir) {
+  // Outbox instances may still have a 0ms retry timer armed while after-hooks run (e.g. enqueue arms an
+  // immediate timer, and dispose hooks can run after this cleanup). Removing, yielding a macrotask and
+  // re-checking guarantees a late persist() cannot leave a recreated directory behind.
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    await fsp.rm(dir, { recursive: true, force: true, maxRetries: 3 });
+    await new Promise((resolve) => setTimeout(resolve, 3));
+    try {
+      await fsp.access(dir);
+    } catch {
+      return;
+    }
+  }
   await fsp.rm(dir, { recursive: true, force: true, maxRetries: 3 });
 }
 
@@ -24,6 +36,43 @@ function createSilentLogger() {
     info() {},
     error() {},
   };
+}
+
+/**
+ * Deterministic timer double for createReportOutbox({ setTimeoutFn, clearTimeoutFn }):
+ * records every scheduled delay and only fires timers when the test explicitly asks.
+ */
+function createManualTimers() {
+  let seq = 0;
+  const pending = new Map();
+  return {
+    pendingDelays() {
+      return [...pending.values()].map((t) => t.ms);
+    },
+    setTimeoutFn(fn, ms) {
+      const id = ++seq;
+      pending.set(id, { fn, ms });
+      return { id, unref() {} };
+    },
+    clearTimeoutFn(handle) {
+      if (handle && typeof handle === "object") pending.delete(handle.id);
+    },
+    fireNext() {
+      const [id, t] = [...pending.entries()].sort((a, b) => a[1].ms - b[1].ms)[0] ?? [];
+      if (!t) throw new Error("no pending timer to fire");
+      pending.delete(id);
+      t.fn();
+    },
+  };
+}
+
+async function waitUntil(pred, timeoutMs = 1000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (await pred()) return true;
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  return pred();
 }
 
 function makeSampleEntry(overrides = {}) {
@@ -103,18 +152,24 @@ test("restore({ autoProcess: true }) preserves future backoff and delivers once 
   t.after(() => cleanupTempDir(dataDir));
 
   let now = Date.parse("2026-12-24T01:00:00.000Z");
+  const timers1 = createManualTimers();
   const outbox1 = createReportOutbox({
     dataDir,
     deliver: async () => ({ ok: true }),
     logger: createSilentLogger(),
     nowFn: () => now,
+    setTimeoutFn: timers1.setTimeoutFn,
+    clearTimeoutFn: timers1.clearTimeoutFn,
   });
   await outbox1.enqueue(makeSampleEntry({ reportId: "rep-auto-1" }));
   await outbox1.markFailed("rep-auto-1", "temporary network outage");
   const expectedNext = now + 2000;
+  assert.deepEqual(timers1.pendingDelays(), [2000], "markFailed schedules a single future retry timer");
   outbox1.dispose();
+  assert.deepEqual(timers1.pendingDelays(), [], "dispose() clears the scheduled retry timer");
 
   const deliveredIds = [];
+  const timers2 = createManualTimers();
   const outbox2 = createReportOutbox({
     dataDir,
     deliver: async (entry) => {
@@ -122,6 +177,8 @@ test("restore({ autoProcess: true }) preserves future backoff and delivers once 
     },
     logger: createSilentLogger(),
     nowFn: () => now,
+    setTimeoutFn: timers2.setTimeoutFn,
+    clearTimeoutFn: timers2.clearTimeoutFn,
   });
   t.after(() => outbox2.dispose());
 
@@ -130,12 +187,15 @@ test("restore({ autoProcess: true }) preserves future backoff and delivers once 
   assert.deepEqual(deliveredIds, [], "future nextAttemptAt must survive restore without a retry storm");
   assert.equal(outbox2.status().pendingCount, 1);
   assert.equal(outbox2.status().entries[0].nextAttemptAt, expectedNext);
+  // autoProcess must NOT schedule an immediate (0ms) retry: only the future backoff timer remains.
+  assert.deepEqual(timers2.pendingDelays(), [2000]);
 
   now = expectedNext;
   const due = await outbox2.processDue();
   assert.equal(due.delivered, 1);
   assert.deepEqual(deliveredIds, ["rep-auto-1"]);
   assert.equal(outbox2.status().pendingCount, 0);
+  assert.deepEqual(timers2.pendingDelays(), [], "no timer may linger once the outbox is drained");
 });
 
 test("exponential backoff progression (2s -> 4s -> 8s -> 16s -> 32s -> 60s cap) with mocked clock", async (t) => {
@@ -468,10 +528,17 @@ test("scheduled retry timer automatically retries and delivers when active, and 
 
   await outbox2.enqueue(makeSampleEntry({ reportId: "rep-auto-retry" }));
   await outbox2.markFailed("rep-auto-retry", "temporary glitch");
-  await Promise.race([
-    deliveredPromise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error("retry timer timeout")), 2000)),
-  ]);
+  let retryTimeout = null;
+  try {
+    await Promise.race([
+      deliveredPromise,
+      new Promise((_, reject) => {
+        retryTimeout = setTimeout(() => reject(new Error("retry timer timeout")), 2000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(retryTimeout);
+  }
   // Wait briefly for markDelivered persistence to finish after deliver() resolves
   for (let i = 0; i < 40 && outbox2.status().pendingCount > 0; i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -712,9 +779,10 @@ test("outbox respects { skipped: true } sentinel, rewrites legacy unredacted fil
 
   let skipMode = true;
   let deliverCalls = 0;
+  const timers = createManualTimers();
   const outbox = createReportOutbox({
     dataDir,
-    now: () => fakeNow,
+    nowFn: () => fakeNow,
     deliver: async () => {
       deliverCalls += 1;
       return skipMode ? { skipped: true } : { ok: true };
@@ -722,11 +790,15 @@ test("outbox respects { skipped: true } sentinel, rewrites legacy unredacted fil
     logger: createSilentLogger(),
     redact,
     firstRetryMs: 300,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
   });
   t.after(() => outbox.dispose());
 
   await outbox.restore();
-  // Invoke processDue() immediately before any 0ms macrotask timer scheduled by restore() can fire.
+  // restore() arms a 0ms timer for the overdue entry; the manual timer lets us drive processDue()
+  // deterministically instead of racing a real macrotask.
+  assert.deepEqual(timers.pendingDelays(), [0], "overdue entry arms an immediate retry timer");
   // 2) { skipped: true } leaves entry untouched AND defers timer (no 0ms hot-spin!)
   const skippedRes = await outbox.processDue();
   const rewritten = await fsp.readFile(outboxFile, "utf8");
@@ -735,8 +807,18 @@ test("outbox respects { skipped: true } sentinel, rewrites legacy unredacted fil
   assert.deepEqual(skippedRes, { attempted: 1, delivered: 0, failed: 0, dropped: 0 });
   assert.equal(outbox.status().pendingCount, 1);
   assert.equal(outbox.status().entries[0].attempts, 0);
-  await new Promise((resolve) => setTimeout(resolve, 150));
   assert.equal(deliverCalls, 1);
+  // The 0ms timer was replaced by a deferred timer (>= 250ms floor) — no hot-spin.
+  assert.equal(timers.pendingDelays().length, 1);
+  assert.ok(timers.pendingDelays()[0] >= 250, `skipped entry must be deferred, got ${timers.pendingDelays()[0]}ms`);
+  // Once the entry is no longer skipped and the deferral window has elapsed, firing the deferred
+  // timer delivers it exactly once more.
+  skipMode = false;
+  fakeNow += timers.pendingDelays()[0];
+  timers.fireNext();
+  assert.ok(await waitUntil(() => outbox.status().pendingCount === 0), "deferred timer must deliver the entry");
+  assert.equal(deliverCalls, 2);
+  assert.deepEqual(timers.pendingDelays(), []);
 
   // 3) Roll back in-memory mutation if persistence fails (e.g. dataDir becomes a file)
   const badPath = path.join(dataDir, "not-a-dir");
@@ -836,13 +918,17 @@ test("summarizeOpenWorkerWaits honors maxRunningAgeMs and environment override",
 
 test("two report outbox instances merge concurrent enqueues", async (t) => {
   const dataDir = await makeTempDir();
-  t.after(() => cleanupTempDir(dataDir));
   const first = createReportOutbox({ dataDir, deliver: async () => ({ ok: true }), firstRetryMs: 60000 });
   const second = createReportOutbox({ dataDir, deliver: async () => ({ ok: true }), firstRetryMs: 60000 });
-  t.after(() => { first.dispose(); second.dispose(); });
-  await Promise.all(Array.from({ length: 20 }, (_, index) => (index % 2 ? first : second).enqueue({ reportId: `cross-${index}`, botKey: "Tibo" })));
   const restored = createReportOutbox({ dataDir, deliver: async () => ({ ok: true }) });
-  t.after(() => restored.dispose());
+  // Dispose timers before removing the directory: enqueue() arms immediate retry timers.
+  t.after(async () => {
+    first.dispose();
+    second.dispose();
+    restored.dispose();
+    await cleanupTempDir(dataDir);
+  });
+  await Promise.all(Array.from({ length: 20 }, (_, index) => (index % 2 ? first : second).enqueue({ reportId: `cross-${index}`, botKey: "Tibo" })));
   assert.equal((await restored.restore()).restoredCount, 20);
 });
 

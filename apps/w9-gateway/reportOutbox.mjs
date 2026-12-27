@@ -140,6 +140,9 @@ export function createReportOutbox(options = {}) {
   );
   const maxAgeMs = normalizePositiveNumber(options.maxAgeMs, DEFAULT_MAX_AGE_MS);
   const nowFn = typeof options.nowFn === "function" ? options.nowFn : () => Date.now();
+  // Injectable timers keep retry scheduling deterministic in tests (defaults to the real event loop).
+  const setTimeoutFn = typeof options.setTimeoutFn === "function" ? options.setTimeoutFn : (fn, ms) => setTimeout(fn, ms);
+  const clearTimeoutFn = typeof options.clearTimeoutFn === "function" ? options.clearTimeoutFn : (handle) => clearTimeout(handle);
 
   const outboxPath = path.join(dataDir, OUTBOX_FILENAME);
   const lockPath = path.join(dataDir, `${OUTBOX_FILENAME}.lock`);
@@ -243,7 +246,7 @@ export function createReportOutbox(options = {}) {
 
   function clearRetryTimer() {
     if (retryTimer !== null) {
-      clearTimeout(retryTimer);
+      clearTimeoutFn(retryTimer);
       retryTimer = null;
     }
   }
@@ -267,14 +270,14 @@ export function createReportOutbox(options = {}) {
     const rawDelay = Math.max(0, earliestNextAttemptAt - now);
     const delayMs = Math.min(rawDelay, MAX_TIMEOUT_MS);
 
-    retryTimer = setTimeout(() => {
+    retryTimer = setTimeoutFn(() => {
       retryTimer = null;
       if (disposed) return;
       processDue().catch((err) => {
         logger?.warn?.("[reportOutbox] scheduled processDue failed:", err?.message || err);
       });
     }, delayMs);
-    retryTimer.unref?.();
+    retryTimer?.unref?.();
   }
 
   async function enqueue(entry) {

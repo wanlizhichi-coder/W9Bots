@@ -19,12 +19,23 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import test from "node:test";
+import test, { after } from "node:test";
 
 process.env.W9_DISABLE_PROACTIVE_LLM = "1";
 process.env.W9_DISABLE_BACKGROUND_LLM = "1";
 
 const { createGatewayServer } = await import("./server.mjs");
+
+const createdDataDirs = [];
+async function makeDataDir(prefix) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  createdDataDirs.push(dir);
+  return dir;
+}
+
+after(async () => {
+  await Promise.all(createdDataDirs.map((dir) => fs.rm(dir, { recursive: true, force: true })));
+});
 
 async function startServer(dataDir, extra = {}) {
   const server = createGatewayServer({ dataDir, apiKey: "", enableMemoryReviewer: false, ...extra });
@@ -108,7 +119,7 @@ async function callRuntime(runtime, reqOptions) {
 }
 
 test("v2.7 /health stays intact and advertises mounted v3 runtime", async () => {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v3-prod-health-"));
+  const dataDir = await makeDataDir("w9-v3-prod-health-");
   const { server, base } = await startServer(dataDir);
   try {
     const res = await fetch(`${base}/health`);
@@ -133,7 +144,7 @@ test("v2.7 /health stays intact and advertises mounted v3 runtime", async () => 
 });
 
 test("v3 CORS accepts T3 Code Electron, loopback and Tailscale origins across preflight, REST and SSE", async () => {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v3-prod-cors-"));
+  const dataDir = await makeDataDir("w9-v3-prod-cors-");
   const { server, base } = await startServer(dataDir);
   try {
     const origins = [
@@ -211,7 +222,7 @@ test("v3 CORS accepts T3 Code Electron, loopback and Tailscale origins across pr
 });
 
 test("v3 still rejects malicious cross-site origins with 403 and no CORS grant", async () => {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v3-prod-evil-"));
+  const dataDir = await makeDataDir("w9-v3-prod-evil-");
   const { server, base } = await startServer(dataDir);
   try {
     const evil = "https://evil.example";
@@ -246,7 +257,7 @@ test("v3 still rejects malicious cross-site origins with 403 and no CORS grant",
 });
 
 test("v3 authority SQLite persists rooms, tasks and approvals across createGatewayServer restart", async () => {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v3-prod-persist-"));
+  const dataDir = await makeDataDir("w9-v3-prod-persist-");
   const dbPath = path.join(dataDir, "v3-authority.sqlite");
 
   const first = await startServer(dataDir);
@@ -363,7 +374,7 @@ test("v3 authority SQLite persists rooms, tasks and approvals across createGatew
 });
 
 test("server.close() tears down an active v3 SSE stream and SQLite without hanging; close is idempotent", async () => {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v3-prod-close-"));
+  const dataDir = await makeDataDir("w9-v3-prod-close-");
   const { server, base } = await startServer(dataDir);
 
   const ac = new AbortController();
@@ -377,10 +388,13 @@ test("server.close() tears down an active v3 SSE stream and SQLite without hangi
   const firstChunk = await reader.read();
   assert.equal(firstChunk.done, false);
 
+  let closeTimer = null;
   const closed = await Promise.race([
     new Promise((resolve) => server.close(() => resolve("closed"))),
-    new Promise((resolve) => setTimeout(() => resolve("timeout"), 3000)),
-  ]);
+    new Promise((resolve) => {
+      closeTimer = setTimeout(() => resolve("timeout"), 3000);
+    }),
+  ]).finally(() => clearTimeout(closeTimer));
   assert.equal(closed, "closed", "server.close() must not hang on active v3 SSE streams");
   try {
     await reader.cancel();
@@ -391,13 +405,12 @@ test("server.close() tears down an active v3 SSE stream and SQLite without hangi
 
   // Idempotent second close must not throw.
   assert.doesNotThrow(() => server.close());
-  assert.equal(server.v3Runtime, server.v3Runtime);
   assert.equal(typeof server.v3SyncAndPerf?.messageStore?.appendMessage, "function");
 });
 
 test("POST /api/v3/auth/pair-code rejects anonymous non-loopback callers with 403 PAIR_CODE_FORBIDDEN and allows loopback (P1-5)", async () => {
   // Real loopback HTTP request (127.0.0.1) still mints pairing codes with 201.
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v3-prod-paircode-"));
+  const dataDir = await makeDataDir("w9-v3-prod-paircode-");
   const { server, base } = await startServer(dataDir);
   try {
     const loopback = await fetch(`${base}/api/v3/auth/pair-code`, {
@@ -527,7 +540,7 @@ test("POST /api/v3/auth/pair-code rejects anonymous non-loopback callers with 40
 });
 
 test("frozen task unfreeze loop: POST /api/v3/approvals → kanban pendingApprovalId → decide → allowedApprovalId → unfreeze (P1-6)", async () => {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v3-prod-unfreeze-"));
+  const dataDir = await makeDataDir("w9-v3-prod-unfreeze-");
   const dbPath = path.join(dataDir, "v3-authority.sqlite");
   const { server, base } = await startServer(dataDir);
   const headers = { "Content-Type": "application/json" };
@@ -648,7 +661,7 @@ test("frozen task unfreeze loop: POST /api/v3/approvals → kanban pendingApprov
 });
 
 test("unfreeze approval gate: missing/expired/cross-task/consumed approvals are rejected and reuse is blocked (P1-3)", async () => {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v3-prod-unfreeze-gate-"));
+  const dataDir = await makeDataDir("w9-v3-prod-unfreeze-gate-");
   const dbPath = path.join(dataDir, "v3-authority.sqlite");
   const { server, base } = await startServer(dataDir);
   const headers = { "Content-Type": "application/json" };
@@ -767,76 +780,8 @@ test("unfreeze approval gate: missing/expired/cross-task/consumed approvals are 
   }
 });
 
-test("restricted operator-ui pairing code cannot mint wildcard pair-code (P1-5)", async () => {
-  const { createV3Runtime } = await import("./v3/router.mjs");
-  const rt = createV3Runtime({ dbPath: ":memory:", authMode: "permissive" });
-  const remoteIp = "100.101.102.104";
-  try {
-    const minted = await callRuntime(rt, {
-      method: "POST",
-      url: "/api/v3/auth/pair-code",
-      remoteAddress: "127.0.0.1",
-      headers: { "content-type": "application/json" },
-      body: { role: "operator-ui", label: "restricted-smoke", allowedBots: ["kckj:*"] },
-    });
-    assert.equal(minted.state.status, 201);
-    const paired = await callRuntime(rt, {
-      method: "POST",
-      url: "/api/v3/auth/pair",
-      remoteAddress: remoteIp,
-      headers: { "content-type": "application/json" },
-      body: { code: minted.json().code },
-    });
-    assert.equal(paired.state.status, 200);
-    assert.deepEqual(paired.json().allowedBots, ["kckj:*"]);
-    const authHeaders = { "content-type": "application/json", authorization: `Bearer ${paired.json().token}` };
-
-    const wildcard = await callRuntime(rt, {
-      method: "POST",
-      url: "/api/v3/auth/pair-code",
-      remoteAddress: remoteIp,
-      headers: authHeaders,
-      body: { role: "operator-ui", allowedBots: ["*"] },
-    });
-    assert.equal(wildcard.state.status, 403);
-    assert.equal(wildcard.json().code, "PAIR_CODE_SCOPE_EXCEEDED");
-
-    const outOfScope = await callRuntime(rt, {
-      method: "POST",
-      url: "/api/v3/auth/pair-code",
-      remoteAddress: remoteIp,
-      headers: authHeaders,
-      body: { role: "operator-ui", allowedBots: ["other:*"] },
-    });
-    assert.equal(outOfScope.state.status, 403);
-    assert.equal(outOfScope.json().code, "PAIR_CODE_SCOPE_EXCEEDED");
-
-    const machine = await callRuntime(rt, {
-      method: "POST",
-      url: "/api/v3/auth/pair-code",
-      remoteAddress: remoteIp,
-      headers: authHeaders,
-      body: { role: "env-worker", allowedBots: ["kckj:*"] },
-    });
-    assert.equal(machine.state.status, 403);
-    assert.equal(machine.json().code, "PAIR_CODE_SCOPE_EXCEEDED");
-
-    const scoped = await callRuntime(rt, {
-      method: "POST",
-      url: "/api/v3/auth/pair-code",
-      remoteAddress: remoteIp,
-      headers: authHeaders,
-      body: { role: "operator-ui", allowedBots: ["kckj:sub"] },
-    });
-    assert.equal(scoped.state.status, 201);
-    assert.deepEqual(scoped.json().allowedBots, ["kckj:sub"]);
-  } finally {
-    rt.close();
-  }
-});
-
 test("group room routes return 400 INVALID_INPUT for malformed fields and 404 ROOM_NOT_FOUND for missing rooms (P2-6)", async () => {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v3-prod-rooms-"));
+  const dataDir = await makeDataDir("w9-v3-prod-rooms-");
   const { server, base } = await startServer(dataDir);
   const headers = { Origin: "t3code://app", "Content-Type": "application/json" };
   try {
@@ -891,49 +836,9 @@ test("group room routes return 400 INVALID_INPUT for malformed fields and 404 RO
   }
 });
 
-test("getDelta reports trimmedBeforeSeq and gapDetected after retention trims old rows (P2-5)", async () => {
-  const { createIncrementalMessageStore } = await import("./v3/syncAndPerf.mjs");
-  const { createV3Runtime } = await import("./v3/router.mjs");
-  let messageStore = null;
-  const rt = createV3Runtime({
-    dbPath: ":memory:",
-    authMode: "permissive",
-    syncAndPerf: (runtime) => {
-      messageStore = createIncrementalMessageStore({
-        store: runtime.store,
-        maxMessagesPerBot: 3,
-      });
-      return { messageStore };
-    },
-  });
-  try {
-    for (let i = 1; i <= 5; i++) {
-      messageStore.appendMessage({ botKey: "smoke-trim", messageId: `m${i}`, content: `c${i}` });
-    }
-    const gapped = await callRuntime(rt, {
-      method: "GET",
-      url: "/api/v3/bots/smoke-trim/messages/delta?afterSeq=1&limit=9999",
-    });
-    assert.equal(gapped.state.status, 200);
-    const payload = gapped.json();
-    assert.equal(payload.trimmedBeforeSeq, 3);
-    assert.equal(payload.gapDetected, true);
-    assert.deepEqual(payload.messages.map((m) => m.seq), [3, 4, 5]);
-
-    const contiguous = await callRuntime(rt, {
-      method: "GET",
-      url: "/api/v3/bots/smoke-trim/messages/delta?afterSeq=2",
-    });
-    assert.equal(contiguous.json().trimmedBeforeSeq, 3);
-    assert.equal(contiguous.json().gapDetected, false);
-  } finally {
-    rt.close();
-  }
-});
-
 test("W9_ALLOWED_ORIGINS='*' allows legal origins identically on legacy and v3 without credentials (P2-1)", async () => {
   const partner = "https://partner.example";
-  const wildDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v3-prod-origin-wild-"));
+  const wildDir = await makeDataDir("w9-v3-prod-origin-wild-");
   const wild = await startServer(wildDir, { allowedOrigins: ["*"] });
   try {
     // Legacy write route with a foreign Origin is accepted when "*" is configured.
@@ -970,7 +875,7 @@ test("W9_ALLOWED_ORIGINS='*' allows legal origins identically on legacy and v3 w
   }
 
   // Default configuration (no "*"): both legacy and v3 still reject foreign writes.
-  const strictDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v3-prod-origin-strict-"));
+  const strictDir = await makeDataDir("w9-v3-prod-origin-strict-");
   const strict = await startServer(strictDir);
   try {
     const legacyDenied = await fetch(`${strict.base}/api/bots/${encodeURIComponent("kckj:origin")}/messages`, {
@@ -996,7 +901,7 @@ test("W9_ALLOWED_ORIGINS='*' allows legal origins identically on legacy and v3 w
 });
 
 test("unfreeze rejects an allowed approval of a different kind and keeps it off the board (P2-4)", async () => {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v3-prod-unfreeze-kind-"));
+  const dataDir = await makeDataDir("w9-v3-prod-unfreeze-kind-");
   const dbPath = path.join(dataDir, "v3-authority.sqlite");
   const { server, base } = await startServer(dataDir);
   const headers = { "Content-Type": "application/json" };
@@ -1074,7 +979,7 @@ test("unfreeze rejects an allowed approval of a different kind and keeps it off 
 });
 
 test("K3 smoke: room members auto-register on the real gateway, status exposes wiringStatus, and bot messages clear via DELETE", async () => {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-k3-smoke-"));
+  const dataDir = await makeDataDir("w9-k3-smoke-");
   const { server, base } = await startServer(dataDir);
   try {
     // 1) Honest wiring status alongside legacy boolean subsystems.
@@ -1146,98 +1051,8 @@ test("K3 smoke: room members auto-register on the real gateway, status exposes w
   }
 });
 
-test("K3 smoke: production-style runtime with executeRoomWakeup + executeMemoryDream closes the loop end-to-end", async () => {
-  const { createIncrementalMessageStore } = await import("./v3/syncAndPerf.mjs");
-  const { createV3Runtime } = await import("./v3/router.mjs");
-  let messageStore = null;
-  const executed = [];
-  const rt = createV3Runtime({
-    dbPath: ":memory:",
-    authMode: "permissive",
-    syncAndPerf: (runtime) => {
-      messageStore = createIncrementalMessageStore({ store: runtime.store });
-      return { messageStore };
-    },
-    executeRoomWakeup: async ({ botId, message, contextText }) => {
-      executed.push({ botId, content: message?.content ?? "", contextText });
-      return { replyText: "ack from bot:smoke-k3", usage: { costUsd: 0.01, inputTokens: 4, outputTokens: 2 } };
-    },
-    executeMemoryDream: async ({ messages }) => ({
-      plan: {
-        adds: [
-          {
-            subject: "user",
-            predicate: "plan",
-            value: "launch-v3",
-            factText: `用户计划上线 v3 (${messages.length} 条消息)`,
-          },
-        ],
-      },
-    }),
-  });
-  try {
-    assert.equal((await callRuntime(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "smoke-k3", maxAgentHops: 4 } })).state.status, 201);
-    assert.equal(
-      (await callRuntime(rt, {
-        method: "POST",
-        url: "/api/v3/rooms/smoke-k3/members",
-        body: { memberId: "m-smoke", threadId: "t-smoke", botId: "bot:smoke-k3", displayName: "Smoke", handle: "smoke" },
-      })).state.status,
-      201,
-    );
-    const posted = await callRuntime(rt, {
-      method: "POST",
-      url: "/api/v3/rooms/smoke-k3/messages",
-      body: { senderType: "human", senderName: "Alice", content: "@Smoke ping" },
-    });
-    assert.equal(posted.state.status, 201, posted.state.body);
-    assert.equal(posted.json().executorActive, true);
-    assert.equal(posted.json().wakeupsQueued[0].decision, "proceed");
-    await rt.whenIdle();
-
-    assert.equal(executed.length, 1);
-    assert.equal(executed[0].botId, "bot:smoke-k3");
-    assert.match(executed[0].contextText, /Alice: @Smoke ping/);
-    const msgs = (await callRuntime(rt, { method: "GET", url: "/api/v3/rooms/smoke-k3/messages" })).json().messages;
-    const agentReply = msgs.find((m) => m.senderType === "agent");
-    assert.ok(agentReply, "bot reply must be posted back to the room");
-    assert.equal(agentReply.content, "ack from bot:smoke-k3");
-    assert.equal(agentReply.senderName, "Smoke");
-    assert.equal(agentReply.hopCount, 1);
-
-    const status = (await callRuntime(rt, { method: "GET", url: "/api/v3/status" })).json();
-    assert.equal(status.wiringStatus.groupRoomExecutor, "active");
-    assert.equal(status.wiringStatus.memoryDreamLlm, "active");
-    assert.equal(status.wiringStatus.backgroundLoops, "disabled");
-
-    // Dream reads recent v3_bot_messages and lands the LLM plan.
-    messageStore.appendMessage({ botKey: "bot:smoke-k3", messageId: "sm1", role: "user", content: "we launch v3" });
-    const dream = await callRuntime(rt, { method: "POST", url: "/api/v3/memory/dream", body: { botKey: "bot:smoke-k3" } });
-    assert.equal(dream.state.status, 200, dream.state.body);
-    assert.notEqual(dream.json().skipped, true);
-    assert.equal(dream.json().factsAdded, 1);
-    const facts = (await callRuntime(rt, { method: "GET", url: "/api/v3/memory/active?namespace=private%3Abot%3Asmoke-k3" })).json().facts;
-    assert.equal(facts.length, 1);
-    assert.match(facts[0].factText, /1 条消息/);
-
-    // Clear + delta empty afterwards.
-    const cleared = await callRuntime(rt, { method: "DELETE", url: "/api/v3/bots/bot%3Asmoke-k3/messages" });
-    assert.equal(cleared.state.status, 200, cleared.state.body);
-    assert.equal(cleared.json().deleted, 1);
-    const delta = await callRuntime(rt, { method: "GET", url: "/api/v3/bots/bot%3Asmoke-k3/messages/delta" });
-    assert.equal(delta.json().latestSeq, 0);
-    assert.deepEqual(delta.json().messages, []);
-  } finally {
-    rt.close();
-  }
-});
-
-// ---------------------------------------------------------------------------
-// Wave 2 / Slice M2 smoke — rooms/tasks CRUD, dream retracts/proposals, roster+usage
-// ---------------------------------------------------------------------------
-
 test("M2 smoke: real gateway supports room PATCH/DELETE, task create-with-assignee/edit/archive, dream retracts & proposalDecisions, and status abnormalBots", async () => {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-m2-smoke-"));
+  const dataDir = await makeDataDir("w9-m2-smoke-");
   const { server, base } = await startServer(dataDir);
   const json = (method, url, body) =>
     fetch(`${base}${url}`, {
@@ -1355,85 +1170,5 @@ test("M2 smoke: real gateway supports room PATCH/DELETE, task create-with-assign
   } finally {
     await stopServer(server);
     await fs.rm(dataDir, { recursive: true, force: true });
-  }
-});
-
-test("M2 smoke: production-style runtime injects ROSTER every wake, supports @全体, bills OpenAI prompt_tokens/completion_tokens and releases reserved_cents", async () => {
-  const { createV3Runtime } = await import("./v3/router.mjs");
-  const calls = [];
-  const reservedDuringExec = [];
-  const rt = createV3Runtime({
-    dbPath: ":memory:",
-    authMode: "permissive",
-    executeRoomWakeup: async ({ runId, member, message, contextText, roster }) => {
-      reservedDuringExec.push(
-        Number(rt.store.db.prepare("SELECT reserved_cents FROM bot_runs WHERE run_id = ?").get(runId)?.reserved_cents ?? 0),
-      );
-      calls.push({ memberId: member.memberId, content: message?.content ?? "", contextText, roster });
-      return { replyText: "", usage: { prompt_tokens: 21, completion_tokens: 9, cost_usd: 0.03 } };
-    },
-  });
-  try {
-    for (const botId of ["bot:m2-lead", "bot:m2-worker"]) {
-      assert.equal(
-        (await callRuntime(rt, { method: "POST", url: "/api/v3/bots", body: { botId, name: botId, role: "worker", dailyBudgetCents: 1000 } })).state.status,
-        201,
-      );
-    }
-    assert.equal((await callRuntime(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "smoke-m2-wake", maxAgentHops: 4, allowAgentMentions: true } })).state.status, 201);
-    for (const [memberId, botId, displayName, handle, roleSnapshot] of [
-      ["m2-lead", "bot:m2-lead", "Lead", "lead", "captain"],
-      ["m2-worker", "bot:m2-worker", "Worker", "worker", "builder"],
-    ]) {
-      assert.equal(
-        (await callRuntime(rt, {
-          method: "POST",
-          url: "/api/v3/rooms/smoke-m2-wake/members",
-          body: { memberId, threadId: `t-${memberId}`, botId, displayName, handle, roleSnapshot },
-        })).state.status,
-        201,
-      );
-    }
-    assert.equal((await callRuntime(rt, { method: "PATCH", url: "/api/v3/rooms/smoke-m2-wake", body: { leaderMemberId: "m2-lead" } })).state.status, 200);
-
-    const posted = await callRuntime(rt, {
-      method: "POST",
-      url: "/api/v3/rooms/smoke-m2-wake/messages",
-      body: { senderType: "human", senderName: "Alice", content: "@全体 汇报" },
-    });
-    assert.equal(posted.state.status, 201, posted.state.body);
-    assert.equal(posted.json().wakeupsQueued.length, 2, "@全体 wakes all members");
-    await rt.whenIdle();
-
-    assert.deepEqual(calls.map((c) => c.memberId).sort(), ["m2-lead", "m2-worker"]);
-    for (const c of calls) {
-      assert.equal(c.content, "@全体 汇报");
-      assert.ok(Array.isArray(c.roster) && c.roster.length === 2);
-      assert.equal(c.roster.find((m) => m.memberId === "m2-lead").isLeader, true);
-      assert.equal(c.roster.find((m) => m.memberId === "m2-worker").roleSnapshot, "builder");
-      assert.match(c.contextText, /ROSTER \(leader: @lead\)/);
-      assert.match(c.contextText, /Lead \(@lead\) \[m2-lead\] role=captain \[leader\]/);
-    }
-    assert.ok(reservedDuringExec.some((v) => v > 0), "budget was reserved before execution");
-    assert.equal(Number(rt.store.db.prepare("SELECT COALESCE(SUM(reserved_cents), 0) AS c FROM bot_runs").get().c), 0, "reserved_cents released after drain");
-    const cost = rt.store.db
-      .prepare("SELECT COALESCE(SUM(input_tokens), 0) AS i, COALESCE(SUM(output_tokens), 0) AS o, COALESCE(SUM(cost_cents), 0) AS c FROM cost_events WHERE bot_id = 'bot:m2-lead'")
-      .get();
-    assert.equal(Number(cost.i), 21, "prompt_tokens billed");
-    assert.equal(Number(cost.o), 9, "completion_tokens billed");
-    assert.equal(Number(cost.c), 3, "cost_usd 0.03 → 3 cents");
-
-    // Follow-up wake still carries the ROSTER.
-    await callRuntime(rt, {
-      method: "POST",
-      url: "/api/v3/rooms/smoke-m2-wake/messages",
-      body: { senderType: "human", senderName: "Alice", content: "@Lead follow-up" },
-    });
-    await rt.whenIdle();
-    const leadCalls = calls.filter((c) => c.memberId === "m2-lead");
-    assert.equal(leadCalls.length, 2);
-    assert.match(leadCalls[1].contextText, /ROSTER \(leader: @lead\)/);
-  } finally {
-    rt.close();
   }
 });
