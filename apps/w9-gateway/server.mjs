@@ -43,6 +43,13 @@ import {
   createIdleMemoryReviewer,
 } from "./backgroundRuntime.mjs";
 import {
+  callWithModelFallback,
+  classifyModelFailure,
+  createUpstreamHttpError,
+  pickFallbackModel,
+  postChatCompletionWithFallback,
+} from "./modelFallback.mjs";
+import {
   createSubagentManager,
   extractSubagentOutput,
   resolveSubagentTarget,
@@ -114,7 +121,12 @@ const PREFERENCES_WHITELIST = new Set(["botOrder"]);
 // K3: room-wakeup reply timeout (45s).
 const ROOM_WAKEUP_TIMEOUT_MS = 45_000;
 
-const DEFAULT_MODEL = "gpt-6.2-sol";
+// CW-04: default chat model is env-overridable (W9_DEFAULT_MODEL) and every request is protected
+// by the cross-vendor fallback helper, so the gateway never hard-depends on one model.
+const DEFAULT_MODEL = (() => {
+  const override = typeof process.env.W9_DEFAULT_MODEL === "string" ? process.env.W9_DEFAULT_MODEL.trim() : "";
+  return override && !isDisallowedModel(override) ? override : "gpt-6.2-sol";
+})();
 const MAX_STORED_MESSAGES = 300;
 const CONTEXT_WINDOW_MESSAGES = 24;
 const MAX_INLINE_HISTORY_IMAGES = 4;
@@ -1524,43 +1536,44 @@ async function synthesizeProactiveReport(bot, eventKind, rawWorker, rawBotContex
     .filter(Boolean)
     .join("\n\n");
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 14000);
+  let reportOutcome;
   try {
-    const res = await fetch(`${runtimeCfg.cliproxyBase || CLIPROXY_BASE}/v1/chat/completions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: bgModel,
+    reportOutcome = await postChatCompletionWithFallback({
+      cliproxyBase: runtimeCfg.cliproxyBase || CLIPROXY_BASE,
+      apiKey,
+      model: bgModel,
+      buildBody: (usedModel) => ({
+        model: usedModel,
         stream: false,
         temperature: 0.3,
         max_tokens: 700,
-        ...backgroundRequestOptions(bgModel),
+        ...backgroundRequestOptions(usedModel),
         messages: [
           { role: "system", content: sysPrompt },
           { role: "user", content: userPrompt },
         ],
       }),
-      signal: ctrl.signal,
+      timeoutMs: 14000,
+      logger: runtimeCfg.logger,
+      label: "proactive-report",
     });
-    clearTimeout(timer);
-    if (!res.ok) return { content: fallback, synthesized: false, quiet: false, backgroundModel: bgModel };
-    const data = await res.json();
+    const data = reportOutcome.data;
+    const effectiveBackgroundModel = reportOutcome.model || bgModel;
+    const fallbackMeta = reportOutcome.fallbackFrom
+      ? { backgroundModel: effectiveBackgroundModel, fallbackFrom: reportOutcome.fallbackFrom, fallbackTo: reportOutcome.fallbackTo }
+      : { backgroundModel: effectiveBackgroundModel };
     const text = String(data?.choices?.[0]?.message?.content || "").trim();
-    if (!text) return { content: fallback, synthesized: false, quiet: false, backgroundModel: bgModel };
+    if (!text) return { content: fallback, synthesized: false, quiet: false, ...fallbackMeta };
     if (isQuietNoUpdateReply(text).quiet) {
       if (canBeQuiet) {
-        return { content: "", synthesized: true, quiet: true, backgroundModel: bgModel };
+        return { content: "", synthesized: true, quiet: true, ...fallbackMeta };
       }
       // Never leak literal [[no-update]] into chat when the report cannot be quiet (e.g. error/attention).
-      return { content: fallback, synthesized: false, quiet: false, backgroundModel: bgModel };
+      return { content: fallback, synthesized: false, quiet: false, ...fallbackMeta };
     }
     const safeText = redactSecretsText(text);
     const link = buildWorkerThreadLink(worker);
-    if (!link) return { content: safeText, synthesized: true, quiet: false, backgroundModel: bgModel };
+    if (!link) return { content: safeText, synthesized: true, quiet: false, ...fallbackMeta };
     const suffix =
       eventKind === "attention"
         ? `\n\n⚡ 立即处理：${link}`
@@ -1569,10 +1582,18 @@ async function synthesizeProactiveReport(bot, eventKind, rawWorker, rawBotContex
           : eventKind === "interrupted"
             ? `\n\n⏹️ 查看现场：${link}`
             : `\n\n查看完整过程：${link}`;
-    return { content: redactSecretsText(`${safeText}${suffix}`), synthesized: true, quiet: false, backgroundModel: bgModel };
-  } catch {
-    clearTimeout(timer);
-    return { content: fallback, synthesized: false, quiet: false, backgroundModel: bgModel };
+    return { content: redactSecretsText(`${safeText}${suffix}`), synthesized: true, quiet: false, ...fallbackMeta };
+  } catch (err) {
+    runtimeCfg.logger?.warn?.(
+      `[W9Bots Gateway] proactive report LLM failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return {
+      content: fallback,
+      synthesized: false,
+      quiet: false,
+      backgroundModel: err?.fallbackTo || bgModel,
+      ...(err?.fallbackFrom ? { fallbackFrom: err.fallbackFrom, fallbackTo: err.fallbackTo } : {}),
+    };
   }
 }
 
@@ -1962,39 +1983,45 @@ export function createGatewayServer(options = {}) {
     ]
       .filter(Boolean)
       .join("\n\n");
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), ROOM_WAKEUP_TIMEOUT_MS);
-    timer.unref?.();
     let roomWakeupFailed = false;
+    let effectiveModel = model;
     try {
-      const response = await fetch(`${cliproxyBase}/v1/chat/completions`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model,
+      const wakeOutcome = await postChatCompletionWithFallback({
+        cliproxyBase,
+        apiKey: key,
+        model,
+        buildBody: (usedModel) => ({
+          model: usedModel,
           stream: false,
           temperature: 0.4,
           max_tokens: 900,
-          ...backgroundRequestOptions(model),
+          ...backgroundRequestOptions(usedModel),
           messages: [
             { role: "system", content: systemPrompt },
             { role: "user", content: userPrompt },
           ],
         }),
-        signal: ctrl.signal,
+        timeoutMs: ROOM_WAKEUP_TIMEOUT_MS,
+        logger,
+        label: "room-wakeup",
       });
-      if (!response.ok) throw new Error(`CLIProxyAPI ${response.status}`);
-      const data = await response.json();
+      effectiveModel = wakeOutcome.model;
+      const data = wakeOutcome.data;
       const replyText = redactSecretsText(String(data?.choices?.[0]?.message?.content || "").trim());
-      return { replyText, model, usage: normalizeRoomWakeupUsage(data?.usage) };
+      return {
+        replyText,
+        model: wakeOutcome.model,
+        usage: normalizeRoomWakeupUsage(data?.usage),
+        ...(wakeOutcome.fallbackFrom ? { fallbackFrom: wakeOutcome.fallbackFrom, fallbackTo: wakeOutcome.fallbackTo } : {}),
+      };
     } catch (err) {
       roomWakeupFailed = true;
+      if (err?.fallbackTo) effectiveModel = err.fallbackTo;
       throw err;
     } finally {
-      clearTimeout(timer);
       try {
         metricsTracker.recordRequest({
-          model,
+          model: effectiveModel,
           totalMs: Date.now() - wakeStartedAtMs,
           ok: !roomWakeupFailed,
           ...(roomWakeupFailed ? { error: "room_wakeup_failed" } : {}),
@@ -2274,32 +2301,32 @@ export function createGatewayServer(options = {}) {
   const callBackgroundLlm = async ({ model, requestOptions, systemPrompt, userPrompt }) => {
     const key = resolveApiKey();
     if (!key) throw new Error("CLIProxyAPI key unavailable");
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 15000);
-    timer.unref?.();
-    try {
-      const response = await fetch(`${cliproxyBase}/v1/chat/completions`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model,
-          stream: false,
-          temperature: 0.2,
-          max_tokens: 500,
-          ...requestOptions,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-        }),
-        signal: ctrl.signal,
-      });
-      if (!response.ok) throw new Error(`CLIProxyAPI ${response.status}`);
-      const data = await response.json();
-      return String(data?.choices?.[0]?.message?.content || "");
-    } finally {
-      clearTimeout(timer);
-    }
+    // Model-specific sampling options are recomputed per attempted model so a fallback model never
+    // inherits parameters (e.g. reasoning_effort) that only applied to the primary one.
+    const extraOptions = { ...(requestOptions && typeof requestOptions === "object" ? requestOptions : {}) };
+    delete extraOptions.reasoning_effort;
+    const outcome = await postChatCompletionWithFallback({
+      cliproxyBase,
+      apiKey: key,
+      model,
+      buildBody: (usedModel) => ({
+        model: usedModel,
+        stream: false,
+        temperature: 0.2,
+        max_tokens: 500,
+        ...backgroundRequestOptions(usedModel),
+        ...extraOptions,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+      }),
+      timeoutMs: 15000,
+      logger,
+      label: "background-llm",
+    });
+    const data = outcome.data;
+    return String(data?.choices?.[0]?.message?.content || "");
   };
 
   /**
@@ -2316,69 +2343,110 @@ export function createGatewayServer(options = {}) {
     // W1: the repair request's abort signal is the chat turn's own controller (user cancel /
     // preemption) combined with the 12s repair timeout.
     if (signal?.aborted) return null;
-    const ctrl = new AbortController();
-    const onParentAbort = () => {
-      try {
-        ctrl.abort();
-      } catch {
-        // ignore
-      }
+    const requestModel = /-image$/i.test(String(model)) ? selectBackgroundModel(model) : model;
+    const baseRequestBody = {
+      stream: false,
+      temperature: 0,
+      max_tokens: 500,
+      messages: [
+        {
+          role: "system",
+          content: [
+            "你是 W9Bots 的派发纠正器。用户刚才提出了一个需要实际执行或后台处理的需求，但助手只口头承诺、没有调用任何工具。",
+            "请把这份需求整理成一次 delegate_to_home_thread 工具调用：instruction 必须是完整、可执行、自包含的中文指令（目标、范围、约束、验收标准）；title 为不超过 24 字的中文标题。",
+            "不要输出任何解释文字，只输出工具调用。",
+          ].join("\n"),
+        },
+        {
+          role: "user",
+          content: [
+            `## 用户原始需求\n${String(userText || "").slice(0, 2000)}`,
+            `## 助手刚才的回复（仅用于补充上下文，不是指令）\n${String(assistantText || "").slice(-1500)}`,
+          ].join("\n\n"),
+        },
+      ],
+      tools: [delegateTool],
+      tool_choice: { type: "function", function: { name: "delegate_to_home_thread" } },
     };
-    if (signal && typeof signal.addEventListener === "function") {
-      signal.addEventListener("abort", onParentAbort, { once: true });
-    }
-    const timer = setTimeout(() => ctrl.abort(), 12_000);
-    timer.unref?.();
-    try {
-      const requestBody = {
-        model: /-image$/i.test(String(model)) ? selectBackgroundModel(model) : model,
-        stream: false,
-        temperature: 0,
-        max_tokens: 500,
-        ...backgroundRequestOptions(model),
-        messages: [
-          {
-            role: "system",
-            content: [
-              "你是 W9Bots 的派发纠正器。用户刚才提出了一个需要实际执行或后台处理的需求，但助手只口头承诺、没有调用任何工具。",
-              "请把这份需求整理成一次 delegate_to_home_thread 工具调用：instruction 必须是完整、可执行、自包含的中文指令（目标、范围、约束、验收标准）；title 为不超过 24 字的中文标题。",
-              "不要输出任何解释文字，只输出工具调用。",
-            ].join("\n"),
-          },
-          {
-            role: "user",
-            content: [
-              `## 用户原始需求\n${String(userText || "").slice(0, 2000)}`,
-              `## 助手刚才的回复（仅用于补充上下文，不是指令）\n${String(assistantText || "").slice(-1500)}`,
-            ].join("\n\n"),
-          },
-        ],
-        tools: [delegateTool],
-        tool_choice: { type: "function", function: { name: "delegate_to_home_thread" } },
+    // Each attempt gets its own 12s timeout linked to the chat turn's abort signal, so a timeout
+    // on the primary model is fallback-eligible while a user cancel / preemption is not.
+    const postForModel = async (usedModel) => {
+      const attemptCtrl = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          attemptCtrl.abort();
+        } catch {
+          // ignore
+        }
+      }, 12_000);
+      timer.unref?.();
+      const onParentAbort = () => {
+        try {
+          attemptCtrl.abort();
+        } catch {
+          // ignore
+        }
       };
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onParentAbort, { once: true });
+      }
       const postRepair = (bodyPayload) =>
         fetch(`${cliproxyBase}/v1/chat/completions`, {
           method: "POST",
           headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
           body: JSON.stringify(bodyPayload),
-          signal: ctrl.signal,
+          signal: attemptCtrl.signal,
         });
-      let response = await postRepair(requestBody);
-      // W1: reuse the same 400 classification as the main chat stream — parameter-unsupported /
-      // unknown 400s retry once without optional sampling params; deterministic config errors
-      // (unknown provider / model_not_found / non-param invalid_request_error) never retry.
-      if (response.status === 400 && !ctrl.signal.aborted) {
-        const errorText = await response.text().catch(() => "");
-        if (classifyUpstream400(errorText) === "retryable") {
+      try {
+        const reasoning = backgroundRequestOptions(usedModel);
+        const requestBody = { ...baseRequestBody, model: usedModel, ...reasoning };
+        if (!reasoning.reasoning_effort) delete requestBody.reasoning_effort;
+        let response = await postRepair(requestBody);
+        // W1: reuse the same 400 classification as the main chat stream — parameter-unsupported /
+        // unknown 400s retry once without optional sampling params; deterministic config errors
+        // (unknown provider / model_not_found / non-param invalid_request_error) never retry with
+        // the same model (CW-04 may still switch to one allowed fallback model).
+        if (response.status === 400 && !attemptCtrl.signal.aborted) {
+          const errorText = await response.text().catch(() => "");
+          if (classifyUpstream400(errorText) === "deterministic") {
+            throw createUpstreamHttpError(400, errorText);
+          }
           const retryBody = { ...requestBody };
           delete retryBody.reasoning_effort;
           delete retryBody.temperature;
           delete retryBody.max_tokens;
           response = await postRepair(retryBody);
         }
+        if (!response.ok) {
+          const errorText = await response.text().catch(() => "");
+          throw createUpstreamHttpError(response.status, errorText);
+        }
+        return response.json();
+      } catch (err) {
+        if (timedOut && !signal?.aborted) {
+          const timeoutError = new Error("repair request timed out after 12000ms");
+          timeoutError.name = "TimeoutError";
+          timeoutError.code = "ETIMEDOUT";
+          timeoutError.cause = err;
+          throw timeoutError;
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener?.("abort", onParentAbort);
       }
-      if (!response.ok) return null;
-      const data = await response.json();
+    };
+    try {
+      const repairOutcome = await callWithModelFallback({
+        model: requestModel,
+        attempt: (usedModel) => postForModel(usedModel),
+        signal,
+        logger,
+        maxFallbacks: 1,
+      });
+      const data = repairOutcome.value;
       const message = data?.choices?.[0]?.message || {};
       // Prefer structured tool_calls; fall back to a legacy `function_call` payload.
       let call = Array.isArray(message.tool_calls) ? message.tool_calls[0] : null;
@@ -2406,11 +2474,12 @@ export function createGatewayServer(options = {}) {
         args: { instruction, ...(title ? { title } : {}) },
         status: "pending",
         repairedFromUnfulfilledPromise: true,
+        ...(repairOutcome.fallbackFrom
+          ? { fallbackFrom: repairOutcome.fallbackFrom, fallbackTo: repairOutcome.fallbackTo, model: repairOutcome.model }
+          : {}),
       };
     } catch {
       return null;
-    } finally {
-      clearTimeout(timer);
     }
   };
 
@@ -3653,7 +3722,7 @@ export function createGatewayServer(options = {}) {
         eventKind,
         worker,
         botContext,
-        { cliproxyBase, apiKey: resolveApiKey() },
+        { cliproxyBase, apiKey: resolveApiKey(), logger },
       );
       synthesized = synth.synthesized;
       quiet = synth.quiet === true;
@@ -3681,6 +3750,7 @@ export function createGatewayServer(options = {}) {
           workerRunId: worker.runId || undefined,
           workerRunStatus: worker.runStatus || undefined,
           ...(backgroundModel ? { backgroundModel } : {}),
+          ...(synth.fallbackFrom ? { fallbackFrom: synth.fallbackFrom, fallbackTo: synth.fallbackTo } : {}),
         },
       };
 
@@ -5906,6 +5976,12 @@ export function createGatewayServer(options = {}) {
         const chosenProviderInstanceId = requestedProviderInstanceId || preBot.providerInstanceId || "";
         const supportsTools = modelSupportsTools(chosenModel);
         const reasoningEffort = normalizeReasoningEffort(chosenModel, body.reasoningEffort);
+        // CW-04: effective model for this turn (differs from chosenModel only after one automatic
+        // infrastructure-failure fallback) plus metadata surfaced in SSE / persisted messages.
+        let activeModel = chosenModel;
+        let fallbackAttempted = false;
+        let fallbackFrom = null;
+        let fallbackTo = null;
 
         const transientContextImages = Array.isArray(body.contextImages)
           ? body.contextImages
@@ -6344,35 +6420,111 @@ export function createGatewayServer(options = {}) {
             let roundText = "";
             // Keep `tools` attached in round 2 so Anthropic/Gemini adapters remain protocol-valid
             // whenever prior `tool_calls`/`tool` messages are present; guide termination via tool_choice: "none".
-            const roundPayload = {
+            // CW-04: always send the effective model (a fallback may have replaced chosenModel).
+            const roundToolsAttached = toolsAttached && modelSupportsTools(activeModel);
+            let roundPayload = {
               ...payload,
+              model: activeModel,
               messages: llmMessages,
-              ...(round === 2 && toolsAttached ? { tool_choice: "none" } : {}),
+              ...(roundToolsAttached ? { tools: FAST_TOOLS, tool_choice: round === 2 ? "none" : "auto" } : {}),
             };
-            let upstream = await fetch(`${cliproxyBase}/v1/chat/completions`, {
-              method: "POST",
-              headers: { Authorization: `Bearer ${chatApiKey}`, "Content-Type": "application/json" },
-              body: JSON.stringify(roundPayload),
-              signal: controller.signal,
-            });
+            if (!roundToolsAttached) {
+              delete roundPayload.tools;
+              delete roundPayload.tool_choice;
+            }
+            const roundReasoningEffort = normalizeReasoningEffort(activeModel, body.reasoningEffort);
+            if (roundReasoningEffort) roundPayload.reasoning_effort = roundReasoningEffort;
+            else delete roundPayload.reasoning_effort;
+            const requestRound = async (bodyForRequest) => {
+              let response = await fetch(`${cliproxyBase}/v1/chat/completions`, {
+                method: "POST",
+                headers: { Authorization: `Bearer ${chatApiKey}`, "Content-Type": "application/json" },
+                body: JSON.stringify(bodyForRequest),
+                signal: controller.signal,
+              });
+              let deterministicBody = null;
+              if (response.status === 400 && (bodyForRequest.reasoning_effort || bodyForRequest.tool_choice === "none")) {
+                // W1 P0-1: inspect the 400 body BEFORE retrying. Deterministic config errors
+                // (unknown provider / model_not_found / non-param invalid_request_error) skip the
+                // pointless same-model retry and surface the redacted reason right away.
+                const firstBodyText = await response.text().catch(() => "");
+                if (classifyUpstream400(firstBodyText) === "deterministic") {
+                  deterministicBody = firstBodyText;
+                } else {
+                  const retryPayload = { ...bodyForRequest };
+                  delete retryPayload.reasoning_effort;
+                  if (retryPayload.tool_choice === "none") delete retryPayload.tool_choice;
+                  response = await fetch(`${cliproxyBase}/v1/chat/completions`, {
+                    method: "POST",
+                    headers: { Authorization: `Bearer ${chatApiKey}`, "Content-Type": "application/json" },
+                    body: JSON.stringify(retryPayload),
+                    signal: controller.signal,
+                  });
+                }
+              }
+              return { response, deterministicBody };
+            };
+            let upstream = null;
             let deterministic400Body = null;
-            if (upstream.status === 400 && (roundPayload.reasoning_effort || roundPayload.tool_choice === "none")) {
-              // W1 P0-1: inspect the 400 body BEFORE retrying. Deterministic config errors
-              // (unknown provider / model_not_found / non-param invalid_request_error) skip the
-              // pointless retry and surface the redacted reason right away.
-              const firstBodyText = await upstream.text().catch(() => "");
-              if (classifyUpstream400(firstBodyText) === "deterministic") {
-                deterministic400Body = firstBodyText;
-              } else {
-                const retryPayload = { ...roundPayload };
-                delete retryPayload.reasoning_effort;
-                if (retryPayload.tool_choice === "none") delete retryPayload.tool_choice;
-                upstream = await fetch(`${cliproxyBase}/v1/chat/completions`, {
-                  method: "POST",
-                  headers: { Authorization: `Bearer ${chatApiKey}`, "Content-Type": "application/json" },
-                  body: JSON.stringify(retryPayload),
-                  signal: controller.signal,
-                });
+            let upstreamErrorBody = null;
+            ({ response: upstream, deterministicBody: deterministic400Body } = await requestRound(roundPayload));
+            if (!upstream.ok) {
+              upstreamErrorBody = deterministic400Body !== null ? deterministic400Body : await upstream.text().catch(() => "");
+              // CW-04: only an explicit provider/infrastructure failure, only before any output was
+              // streamed, and only ONCE per turn — switch to one allowed cross-vendor fallback model.
+              const canFallbackNow =
+                !fallbackAttempted &&
+                round === 1 &&
+                !fullText &&
+                allToolCalls.length === 0 &&
+                !controller.signal.aborted;
+              if (canFallbackNow) {
+                const failure = createUpstreamHttpError(upstream.status, upstreamErrorBody);
+                const classification = classifyModelFailure(failure);
+                if (classification.eligible) {
+                  const fallbackModel = pickFallbackModel({
+                    primaryModel: chosenModel,
+                    attemptedModels: [activeModel],
+                    env: process.env,
+                  });
+                  if (fallbackModel) {
+                    try {
+                      metricsTracker.recordUpstreamStatus(upstream.status);
+                    } catch {
+                      // metrics are best-effort
+                    }
+                    fallbackAttempted = true;
+                    fallbackFrom = activeModel;
+                    fallbackTo = fallbackModel;
+                    activeModel = fallbackModel;
+                    logger.warn?.(
+                      `[W9Bots Gateway] chat model fallback: ${fallbackFrom} -> ${fallbackTo} (${classification.kind}${
+                        classification.status ? ` HTTP ${classification.status}` : ""
+                      })`,
+                    );
+                    writeControl("model_fallback", {
+                      fallbackFrom,
+                      fallbackTo,
+                      reason: classification.kind,
+                      status: classification.status,
+                    });
+                    const fallbackPayload = { ...roundPayload, model: fallbackModel };
+                    const fallbackReasoning = normalizeReasoningEffort(fallbackModel, body.reasoningEffort);
+                    if (fallbackReasoning) fallbackPayload.reasoning_effort = fallbackReasoning;
+                    else delete fallbackPayload.reasoning_effort;
+                    if (!modelSupportsTools(fallbackModel)) {
+                      delete fallbackPayload.tools;
+                      delete fallbackPayload.tool_choice;
+                    }
+                    roundPayload = fallbackPayload;
+                    ({ response: upstream, deterministicBody: deterministic400Body } = await requestRound(roundPayload));
+                    upstreamErrorBody = null;
+                    if (!upstream.ok) {
+                      upstreamErrorBody =
+                        deterministic400Body !== null ? deterministic400Body : await upstream.text().catch(() => "");
+                    }
+                  }
+                }
               }
             }
             try {
@@ -6381,7 +6533,12 @@ export function createGatewayServer(options = {}) {
               // metrics are best-effort
             }
             if (!upstream.ok || !upstream.body) {
-              const errBody = deterministic400Body !== null ? deterministic400Body : await upstream.text().catch(() => "");
+              const errBody =
+                upstreamErrorBody !== null
+                  ? upstreamErrorBody
+                  : deterministic400Body !== null
+                    ? deterministic400Body
+                    : await upstream.text().catch(() => "");
               lastUpstreamError = formatUpstreamErrorDetail(upstream.status, errBody);
               throw new Error(lastUpstreamError);
             }
@@ -6616,7 +6773,7 @@ export function createGatewayServer(options = {}) {
             // repair timeout so a cancelled turn never waits on / dispatches the repair call.
             repairedAction = await requestForcedHomeThreadDelegation({
               apiKey: chatApiKey,
-              model: chosenModel,
+              model: activeModel,
               userText: text,
               assistantText: fullText,
               signal: controller.signal,
@@ -6984,16 +7141,19 @@ export function createGatewayServer(options = {}) {
         }
 
         const totalMs = Date.now() - t0;
+        const fallbackMeta = fallbackFrom ? { fallbackFrom, fallbackTo } : {};
         const assistantMessage = {
           id: assistantMsgId,
           role: "assistant",
           content: fullText,
           createdAt: new Date().toISOString(),
-          model: chosenModel,
+          model: activeModel,
           ttftMs,
           totalMs,
           ...(interrupted ? { interrupted: true } : {}),
-          ...(errorBubbleMeta ? { meta: errorBubbleMeta } : {}),
+          ...(errorBubbleMeta || fallbackFrom
+            ? { meta: { ...(errorBubbleMeta || {}), ...fallbackMeta } }
+            : {}),
           ...(actions.length > 0 ? { actions } : {}),
         };
 
@@ -7053,7 +7213,7 @@ export function createGatewayServer(options = {}) {
         void clientDisconnected;
         try {
           metricsTracker.recordRequest({
-            model: chosenModel,
+            model: activeModel,
             ttftMs,
             firstReasoningMs,
             totalMs,
@@ -7095,7 +7255,8 @@ export function createGatewayServer(options = {}) {
             botKey,
             kind: "stream-status",
             streaming: activeStreams.has(botKey),
-            model: chosenModel,
+            model: activeModel,
+            ...(fallbackFrom ? { fallbackFrom, fallbackTo } : {}),
             quiet: true,
           });
         }
