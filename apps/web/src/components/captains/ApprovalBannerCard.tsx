@@ -91,13 +91,45 @@ const DECISION_TONE_CLASS: Record<DecisionTone, string> = {
 /** 操作员 UI 审批身份（后端会拒绝 env-worker 角色）。 */
 const OPERATOR_UI_ROLE = "operator-ui";
 
-const TICK_INTERVAL_MS = 1000;
+const FAST_TICK_INTERVAL_MS = 1000;
+const SLOW_TICK_INTERVAL_MS = 10_000;
+/** 最近到期时间超过 120s 时放宽为 10s 刷新，进入最后 120s 切回 1s 读秒。 */
+const FAST_TICK_THRESHOLD_MS = 120_000;
 /** 本地到期后保留「已过期」禁点态的宽限时长，随后从队列移除。 */
 const LOCAL_EXPIRY_GRACE_MS = 6000;
 /** 剩余时间进入该阈值后倒计时切换为醒目色。 */
 const URGENT_TTL_THRESHOLD_MS = 60_000;
 /** SSE 断开或出错期间的低频降级轮询间隔。 */
 const DEGRADED_POLL_INTERVAL_MS = 15_000;
+
+/**
+ * 根据待处理审批卡中最近的到期时间计算下一次心跳延迟：
+ * - 无 pending 卡片：返回 `null`（不启动定时器）；
+ * - 最近到期剩余时间 > 120s：放宽至 10s（且不跨越 120s 切换边界）；
+ * - 最近到期剩余时间 <= 120s（含已到期处于本地宽限期内）：1s 读秒。
+ */
+export function computeApprovalTickDelayMs(
+  cards: readonly V3ApprovalCard[],
+  nowMs: number = Date.now(),
+): number | null {
+  let hasPending = false;
+  let soonestExpiry = Number.POSITIVE_INFINITY;
+  for (const card of cards) {
+    if (!card || card.status !== "pending") continue;
+    hasPending = true;
+    if (Number.isFinite(card.expiresAtMs) && card.expiresAtMs < soonestExpiry) {
+      soonestExpiry = card.expiresAtMs;
+    }
+  }
+  if (!hasPending) return null;
+  if (!Number.isFinite(soonestExpiry)) return SLOW_TICK_INTERVAL_MS;
+  const remainingMs = soonestExpiry - nowMs;
+  if (remainingMs > FAST_TICK_THRESHOLD_MS) {
+    const untilThreshold = remainingMs - FAST_TICK_THRESHOLD_MS;
+    return Math.min(SLOW_TICK_INTERVAL_MS, Math.max(FAST_TICK_INTERVAL_MS, untilThreshold));
+  }
+  return FAST_TICK_INTERVAL_MS;
+}
 
 // ============================================================================
 // Pure helpers（导出便于单测）
@@ -837,6 +869,7 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
     if (!sessionKey) return;
 
     let disposed = false;
+    let degraded = false;
     let degradedPollTimer: number | null = null;
 
     const applyIncoming = (payload: unknown) => {
@@ -860,19 +893,42 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
         () => undefined,
       );
     };
-    const stopDegradedPolling = () => {
+    const clearDegradedPollTimer = () => {
       if (degradedPollTimer === null) return;
       window.clearInterval(degradedPollTimer);
       degradedPollTimer = null;
     };
-    const startDegradedPolling = () => {
-      if (disposed || degradedPollTimer !== null) return;
+    const stopDegradedPolling = () => {
+      degraded = false;
+      clearDegradedPollTimer();
+    };
+    const scheduleDegradedPollTimer = () => {
+      if (disposed || !degraded || degradedPollTimer !== null) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       degradedPollTimer = window.setInterval(() => {
         if (disposed) return;
         if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         refreshPending();
       }, DEGRADED_POLL_INTERVAL_MS);
     };
+    const startDegradedPolling = () => {
+      if (disposed) return;
+      degraded = true;
+      scheduleDegradedPollTimer();
+    };
+    const handleDegradedVisibilityChange = () => {
+      if (disposed) return;
+      if (document.visibilityState === "hidden") {
+        clearDegradedPollTimer();
+      } else if (degraded) {
+        refreshPending();
+        scheduleDegradedPollTimer();
+      }
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleDegradedVisibilityChange);
+    }
 
     refreshPending();
 
@@ -910,6 +966,9 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
     return () => {
       disposed = true;
       stopDegradedPolling();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleDegradedVisibilityChange);
+      }
       try {
         unsubscribe?.();
       } catch {
@@ -922,12 +981,30 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
     () => cards.some((card) => card.status === "pending"),
     [cards],
   );
+  const soonestPendingExpiryMs = useMemo(() => {
+    let soonest = Number.POSITIVE_INFINITY;
+    for (const card of cards) {
+      if (card.status === "pending" && Number.isFinite(card.expiresAtMs) && card.expiresAtMs < soonest) {
+        soonest = card.expiresAtMs;
+      }
+    }
+    return soonest;
+  }, [cards]);
 
-  // —— 1s 心跳：驱动倒计时；本地到期后保留短暂「已过期」态再清理并通知外部刷新 ——
+  // —— 自适应心跳：最近到期 >120s 放宽至 10s，进入最后 120s 切回 1s 读秒；隐藏标签页暂停并在切回可见时立刻对齐 Date.now() ——
   useEffect(() => {
     if (!hasRawPending) return;
-    setNowMs(Date.now());
-    const timer = window.setInterval(() => {
+    let disposed = false;
+    let timerId: number | null = null;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const runTick = (): number => {
       const tickNow = Date.now();
       setNowMs(tickNow);
       const newlyExpired: string[] = [];
@@ -952,9 +1029,51 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
           }
         }
       }
-    }, TICK_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [hasRawPending]);
+      return tickNow;
+    };
+
+    const scheduleNext = (referenceNowMs: number) => {
+      clearTimer();
+      if (disposed) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const delayMs = computeApprovalTickDelayMs(cardsRef.current, referenceNowMs);
+      if (delayMs === null) return;
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        if (disposed) return;
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        const tickNow = runTick();
+        scheduleNext(tickNow);
+      }, delayMs);
+    };
+
+    const handleVisibilityChange = () => {
+      if (disposed) return;
+      if (document.visibilityState === "hidden") {
+        clearTimer();
+      } else {
+        const tickNow = runTick();
+        scheduleNext(tickNow);
+      }
+    };
+
+    if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+      const tickNow = Date.now();
+      setNowMs(tickNow);
+      scheduleNext(tickNow);
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+
+    return () => {
+      disposed = true;
+      clearTimer();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+    };
+  }, [hasRawPending, soonestPendingExpiryMs]);
 
   const visibleCards = useMemo(
     () => sortApprovalCards(cards.filter((card) => card.status === "pending")),

@@ -10,6 +10,7 @@ import {
   decideV3MemoryProposal,
   fetchIncrementalBotMessages,
   fetchV3KanbanBoard,
+  getNextDockAutoDismissAtMs,
   getV3AuthToken,
   getV3Room,
   listPendingApprovals,
@@ -367,6 +368,43 @@ describe("4. TaskDock auto-dismiss pure predicate (shouldAutoDismissDockTask)", 
     assert.equal(shouldAutoDismissDockTask({ ...base, status: "pending", hasResult: false }, 99_999), false);
     assert.equal(shouldAutoDismissDockTask({ ...base, status: "running", hasResult: false }, 99_999), false);
     assert.equal(shouldAutoDismissDockTask({ id: "t2", title: "No ts", groupLabel: "W9", status: "success" }, 99_999), false);
+  });
+
+  it("computes earliest pending auto-dismiss timestamp and returns null when no idle timer is needed", () => {
+    assert.equal(getNextDockAutoDismissAtMs([], 10_000), null);
+    assert.equal(
+      getNextDockAutoDismissAtMs(
+        [
+          { id: "r1", title: "Running", groupLabel: "W9", status: "running" },
+          { id: "e1", title: "Failed", groupLabel: "W9", status: "error", error: "boom", completedAtMs: 10_000 },
+          { id: "s1", title: "With result", groupLabel: "W9", status: "success", hasResult: true, completedAtMs: 10_000 },
+          { id: "s2", title: "Already dismissed", groupLabel: "W9", status: "success", completedAtMs: 6_000 },
+        ],
+        10_000,
+      ),
+      null,
+    );
+    assert.equal(
+      getNextDockAutoDismissAtMs(
+        [
+          { id: "s-later", title: "Later", groupLabel: "W9", status: "success", completedAtMs: 11_500 },
+          { id: "s-sooner", title: "Sooner", groupLabel: "W9", status: "success", completedAtMs: 10_000 },
+          { id: "s-old", title: "Dismissed", groupLabel: "W9", status: "success", completedAtMs: 5_000 },
+        ],
+        10_200,
+      ),
+      13_000,
+    );
+    assert.equal(
+      getNextDockAutoDismissAtMs(
+        [
+          { id: "s-later", title: "Later", groupLabel: "W9", status: "success", completedAtMs: 11_500 },
+          { id: "s-sooner", title: "Sooner", groupLabel: "W9", status: "success", completedAtMs: 10_000 },
+        ],
+        13_000,
+      ),
+      14_500,
+    );
   });
 });
 

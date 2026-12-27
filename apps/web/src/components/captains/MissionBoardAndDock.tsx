@@ -51,6 +51,7 @@ import {
   createV3Task,
   deleteV3Task,
   fetchV3KanbanBoard,
+  getNextDockAutoDismissAtMs,
   reviewV3Task,
   shouldAutoDismissDockTask,
   submitV3Task,
@@ -759,10 +760,50 @@ export function MissionKanbanBoard(props: {
   }, []);
 
   useEffect(() => {
-    void load("initial");
     const intervalMs = Math.max(1000, pollIntervalMs ?? 15_000);
-    const id = setInterval(() => void load("poll"), intervalMs);
-    return () => clearInterval(id);
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+    let loadedOnce = false;
+
+    const stopPolling = () => {
+      if (intervalId !== null) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const startPolling = () => {
+      if (intervalId !== null) return;
+      intervalId = setInterval(() => {
+        if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+          void load("poll");
+        }
+      }, intervalMs);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        stopPolling();
+      } else {
+        void load(loadedOnce ? "poll" : "initial");
+        loadedOnce = true;
+        startPolling();
+      }
+    };
+
+    if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+      loadedOnce = true;
+      void load("initial");
+      startPolling();
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+    return () => {
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+      stopPolling();
+    };
   }, [load, pollIntervalMs]);
 
   const withBusy = useCallback(
@@ -1747,10 +1788,51 @@ export function FloatingTaskDock(props: {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set());
 
+  const nextAutoDismissAtMs = useMemo(
+    () => getNextDockAutoDismissAtMs(tasks, nowMs),
+    [tasks, nowMs],
+  );
+
   useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 5_000);
-    return () => clearInterval(id);
-  }, []);
+    if (nextAutoDismissAtMs === null) return;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const schedule = () => {
+      clearTimer();
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const delayMs = Math.max(0, nextAutoDismissAtMs - Date.now());
+      timerId = setTimeout(() => {
+        timerId = null;
+        setNowMs(Math.max(Date.now(), nextAutoDismissAtMs));
+      }, delayMs);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        clearTimer();
+      } else {
+        schedule();
+      }
+    };
+
+    schedule();
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+    return () => {
+      clearTimer();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+    };
+  }, [nextAutoDismissAtMs]);
 
   const visible = useMemo(
     () => tasks.filter((task) => !shouldAutoDismissDockTask(task, nowMs)),

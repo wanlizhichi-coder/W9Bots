@@ -2722,3 +2722,56 @@ test("P1 router: auth runs before body reading, oversized bodies destroy the req
     rt.close();
   }
 });
+
+test("CW-06 router: listRoomMessages short-circuits SQLite query when afterSeq >= room.lastSeq", async () => {
+  const { rt } = createRuntime();
+  try {
+    await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms",
+      body: { roomId: "room-cw06", title: "CW-06 Short Circuit" },
+    });
+    const posted = await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms/room-cw06/messages",
+      body: { senderType: "human", senderName: "user", content: "hello cw06" },
+    });
+    assert.equal(posted.state.status, 201, posted.state.body);
+    const lastSeq = posted.json().seq;
+    assert.equal(lastSeq, 1);
+
+    let messageSelectCount = 0;
+    const origPrepare = rt.store.db.prepare.bind(rt.store.db);
+    rt.store.db.prepare = (sql) => {
+      if (typeof sql === "string" && sql.includes("FROM group_room_messages")) {
+        messageSelectCount += 1;
+      }
+      return origPrepare(sql);
+    };
+
+    const upToDate = await call(rt, {
+      method: "GET",
+      url: `/api/v3/rooms/room-cw06/messages?afterSeq=${lastSeq}`,
+    });
+    assert.equal(upToDate.state.status, 200, upToDate.state.body);
+    assert.deepEqual(upToDate.json(), {
+      roomId: "room-cw06",
+      messages: [],
+      count: 0,
+      lastSeq: 1,
+      hasMore: false,
+    });
+    assert.equal(messageSelectCount, 0, "should skip group_room_messages query when afterSeq >= room.lastSeq");
+
+    const behind = await call(rt, {
+      method: "GET",
+      url: "/api/v3/rooms/room-cw06/messages?afterSeq=0",
+    });
+    assert.equal(behind.state.status, 200, behind.state.body);
+    assert.equal(behind.json().count, 1);
+    assert.equal(behind.json().messages[0].content, "hello cw06");
+    assert.equal(messageSelectCount, 1, "should query group_room_messages when afterSeq < room.lastSeq");
+  } finally {
+    rt.close();
+  }
+});
