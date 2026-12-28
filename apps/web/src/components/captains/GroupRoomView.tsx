@@ -224,6 +224,14 @@ function dedupeAndSortRoomMessages(messages: readonly V3GroupMessage[]): V3Group
   );
 }
 
+/** 仅当服务端 lastSeq 严格高于本地已加载最大 seq 时才需要拉取增量消息。 */
+export function shouldFetchRoomMessagesDelta(
+  fetchedLastSeq: number,
+  loadedMaxSeq: number,
+): boolean {
+  return Number.isFinite(fetchedLastSeq) && fetchedLastSeq > loadedMaxSeq;
+}
+
 function hasRoomKeyFieldsChanged(prev: V3GroupRoom, next: V3GroupRoom): boolean {
   return (
     prev.lastSeq !== next.lastSeq ||
@@ -605,52 +613,92 @@ export function GroupRoomView(props: {
     const roomId = activeRoom?.roomId;
     if (!roomId) return;
     const pollIntervalMs = hasThinking ? FAST_POLL_INTERVAL_MS : BASE_POLL_INTERVAL_MS;
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === "hidden" || loading || sending) return;
+    let interval: number | null = null;
+
+    const syncOnce = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (loading || sending) return;
       if (currentRoomIdRef.current !== roomId) return;
       syncAbortRef.current?.abort();
       const controller = new AbortController();
       syncAbortRef.current = controller;
-      const afterSeq = loadedMaxSeqRef.current;
-      void Promise.all([
-        getV3Room(roomId, { signal: controller.signal }),
-        listV3RoomMessages(roomId, afterSeq, { signal: controller.signal }),
-      ]).then(([room, delta]) => {
-        if (controller.signal.aborted || currentRoomIdRef.current !== roomId) return;
-        setActiveRoom((prev) => {
-          if (!prev || prev.roomId !== roomId) return prev;
-          if (!hasRoomKeyFieldsChanged(prev, room)) return prev;
-          return { ...prev, ...room };
-        });
-        setRooms((prev) => {
-          let changed = false;
-          const next = prev.map((item) => {
-            if (item.roomId !== roomId) return item;
-            if (!hasRoomKeyFieldsChanged(item, room)) return item;
-            changed = true;
-            return { ...item, ...room };
+      void (async () => {
+        try {
+          const fetchedRoom = await getV3Room(roomId, { signal: controller.signal });
+          if (controller.signal.aborted || currentRoomIdRef.current !== roomId) return;
+          setActiveRoom((prev) => {
+            if (!prev || prev.roomId !== roomId) return prev;
+            if (!hasRoomKeyFieldsChanged(prev, fetchedRoom)) return prev;
+            return { ...prev, ...fetchedRoom };
           });
-          return changed ? next : prev;
-        });
-        if (delta.length > 0) {
-          setMessages((prev) => dedupeAndSortRoomMessages([...prev, ...delta]));
-          for (const message of delta) {
-            if (Number.isFinite(message.seq)) loadedMaxSeqRef.current = Math.max(loadedMaxSeqRef.current, message.seq);
+          setRooms((prev) => {
+            let changed = false;
+            const next = prev.map((item) => {
+              if (item.roomId !== roomId) return item;
+              if (!hasRoomKeyFieldsChanged(item, fetchedRoom)) return item;
+              changed = true;
+              return { ...item, ...fetchedRoom };
+            });
+            return changed ? next : prev;
+          });
+          const afterSeq = loadedMaxSeqRef.current;
+          if (shouldFetchRoomMessagesDelta(fetchedRoom.lastSeq, afterSeq)) {
+            const delta = await listV3RoomMessages(roomId, afterSeq, { signal: controller.signal });
+            if (controller.signal.aborted || currentRoomIdRef.current !== roomId) return;
+            if (delta.length > 0) {
+              setMessages((prev) => dedupeAndSortRoomMessages([...prev, ...delta]));
+              for (const message of delta) {
+                if (Number.isFinite(message.seq)) {
+                  loadedMaxSeqRef.current = Math.max(loadedMaxSeqRef.current, message.seq);
+                }
+              }
+            }
           }
+          reconcileThinkingWithRoom(fetchedRoom);
+        } catch (cause) {
+          if (!controller.signal.aborted && currentRoomIdRef.current === roomId) {
+            setError(cause instanceof Error ? cause.message : "群聊同步失败");
+          }
+        } finally {
+          if (syncAbortRef.current === controller) syncAbortRef.current = null;
         }
-        reconcileThinkingWithRoom(room);
-      }).catch((cause) => {
-        if (!controller.signal.aborted && currentRoomIdRef.current === roomId) {
-          setError(cause instanceof Error ? cause.message : "群聊同步失败");
-        }
-      }).finally(() => {
-        if (syncAbortRef.current === controller) syncAbortRef.current = null;
-      });
-    }, pollIntervalMs);
-    return () => {
-      window.clearInterval(interval);
+      })();
+    };
+
+    const stopPolling = () => {
+      if (interval !== null) {
+        window.clearInterval(interval);
+        interval = null;
+      }
       syncAbortRef.current?.abort();
       syncAbortRef.current = null;
+    };
+
+    const startPolling = () => {
+      if (interval !== null) return;
+      interval = window.setInterval(syncOnce, pollIntervalMs);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        stopPolling();
+      } else {
+        syncOnce();
+        startPolling();
+      }
+    };
+
+    if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+      startPolling();
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+    return () => {
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+      stopPolling();
     };
   }, [activeRoom?.roomId, loading, sending, hasThinking, reconcileThinkingWithRoom]);
 

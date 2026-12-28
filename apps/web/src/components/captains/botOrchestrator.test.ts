@@ -740,11 +740,14 @@ function makeSubagent(overrides: Partial<BotSubagentRecord> = {}): BotSubagentRe
 }
 
 describe("DEFAULT_FAST_BOT_MODELS", () => {
-  it("exposes all 8 curated models (including gpt-6.3-astra, claude-opus-5-6, gemini-4-neon) with supportsTools enabled", () => {
-    expect(DEFAULT_FAST_BOT_MODELS).toHaveLength(8);
-    expect(DEFAULT_FAST_BOT_MODELS.some((model) => model.id === "gpt-6.3-astra")).toBe(true);
-    expect(DEFAULT_FAST_BOT_MODELS.some((model) => model.id === "claude-opus-5-6")).toBe(true);
-    expect(DEFAULT_FAST_BOT_MODELS.some((model) => model.id === "gemini-4-neon")).toBe(true);
+  it("exposes a non-empty, unique curated model list (including gpt-6.3-astra, claude-opus-5-6, gemini-4-neon) with no disallowed models and supportsTools enabled", () => {
+    expect(DEFAULT_FAST_BOT_MODELS.length).toBeGreaterThanOrEqual(1);
+    const ids = DEFAULT_FAST_BOT_MODELS.map((model) => model.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toContain("gpt-6.3-astra");
+    expect(ids).toContain("claude-opus-5-6");
+    expect(ids).toContain("gemini-4-neon");
+    expect(ids.some((id) => isDisallowedBotModel(id))).toBe(false);
     expect(DEFAULT_FAST_BOT_MODELS.every((model) => model.supportsTools === true)).toBe(true);
   });
 });

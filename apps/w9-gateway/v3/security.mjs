@@ -94,6 +94,16 @@ function matchesOrigin(origin, allowed) {
 }
 function safeEqual(a, b) { return timingSafeEqualStr(String(a ?? ""), String(b ?? "")); }
 
+/** Detect a file's actual image type from its initial magic bytes. */
+export function detectImageMagic(buffer) {
+  const b = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
+  if (b.length >= 8 && Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).equals(b.subarray(0, 8))) return "image/png";
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (b.length >= 6 && (b.subarray(0, 6).toString("ascii") === "GIF87a" || b.subarray(0, 6).toString("ascii") === "GIF89a")) return "image/gif";
+  if (b.length >= 12 && b.subarray(0, 4).toString("ascii") === "RIFF" && b.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
+  return null;
+}
+
 /** Return a safe attachment basename, or null when the input is unsafe. */
 export function safeAttachmentName(name) {
   const s = String(name ?? "");
@@ -128,6 +138,23 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
     for (const [key, entry] of sseTickets) {
       if (!entry || entry.expiresAtMs <= at) sseTickets.delete(key);
     }
+  }
+
+  /**
+   * CW-10: unconditional expired-ticket sweep for the periodic maintenance task (bypasses the
+   * 60s lazy-sweep throttle). Returns the number of expired tickets removed.
+   */
+  function purgeExpiredSseTickets(at = Number(now())) {
+    const atMs = Number.isFinite(Number(at)) ? Number(at) : Number(now());
+    let removed = 0;
+    for (const [key, entry] of sseTickets) {
+      if (!entry || entry.expiresAtMs <= atMs) {
+        sseTickets.delete(key);
+        removed += 1;
+      }
+    }
+    lastSseTicketSweepAt = atMs;
+    return removed;
   }
 
   function checkOrigin(req = {}) {
@@ -426,5 +453,5 @@ export function createSecurityManager({ store, signingSecret, allowedOrigins = [
     return safeEqual(expected, sig) ? result(true, { botHash, fileName: safe, exp: expiry }) : result(false, { code: "MEDIA_INVALID" });
   }
 
-  return { checkOrigin, applySecurityHeaders, mintPairingCode, exchangePairingCode, issueSseTicket, authenticateRequest, revokeDevice, revokeAllDevices, getDevice, authorizeAction, signMediaUrl, verifyMediaUrl, safeAttachmentName };
+  return { checkOrigin, applySecurityHeaders, mintPairingCode, exchangePairingCode, issueSseTicket, authenticateRequest, revokeDevice, revokeAllDevices, getDevice, authorizeAction, signMediaUrl, verifyMediaUrl, detectImageMagic, safeAttachmentName, purgeExpiredSseTickets };
 }

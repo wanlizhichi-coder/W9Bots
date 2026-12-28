@@ -18,9 +18,59 @@ import fsp from "node:fs/promises";
 import { redactSecretsText } from "./backgroundRuntime.mjs";
 
 const DEFAULT_MAX_ENTRIES = 400;
+const DEFAULT_MAX_SUMMARIES = 5000;
 const DEFAULT_METRICS_WINDOW = 200;
 const DEFAULT_STALLED_MS = 10 * 60 * 1000;
 const ABNORMAL_WORKER_STATUSES = new Set(["rolled_back", "interrupted", "attention", "failed"]);
+
+/**
+ * CW-07: lightweight per-bot index entry derived once per parse/save. Holds only the abnormal
+ * worker rows (never message bodies) plus the latest user-message marker, so `/health` and
+ * `/api/v3/status` can build `abnormalBots` without `fs.readdirSync` or cloning full histories.
+ */
+function summarizeBotForIndex(value) {
+  if (!value || typeof value !== "object" || typeof value.botKey !== "string" || !value.botKey) return null;
+  const abnormalWorkers = [];
+  for (const w of Array.isArray(value.dispatchedWorkers) ? value.dispatchedWorkers : []) {
+    if (!w || typeof w !== "object") continue;
+    const status = typeof w.status === "string" ? w.status.trim().toLowerCase() : "";
+    if (!ABNORMAL_WORKER_STATUSES.has(status)) continue;
+    abnormalWorkers.push({
+      status: w.status,
+      threadId: w.threadId,
+      environmentId: w.environmentId,
+      title: w.title,
+      lastReportedAt: w.lastReportedAt,
+      updatedAt: w.updatedAt,
+      dispatchedAt: w.dispatchedAt,
+    });
+  }
+  const messages = Array.isArray(value.messages) ? value.messages : [];
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i] && messages[i].role === "user") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  let lastUser = null;
+  let replied = false;
+  if (lastUserIdx >= 0) {
+    const m = messages[lastUserIdx];
+    lastUser = {
+      id: typeof m.id === "string" ? m.id : null,
+      createdAt: typeof m.createdAt === "string" ? m.createdAt : null,
+    };
+    for (let i = lastUserIdx + 1; i < messages.length; i += 1) {
+      const role = messages[i]?.role;
+      if (role === "assistant" || role === "event") {
+        replied = true;
+        break;
+      }
+    }
+  }
+  return { botKey: value.botKey, abnormalWorkers, lastUser, replied };
+}
 
 function cloneValue(value) {
   if (value === null || typeof value !== "object") return value;
@@ -39,12 +89,34 @@ function cloneValue(value) {
  * In-memory cache keyed by absolute file path and validated against `(mtimeMs, size)`.
  * Every read returns a defensive clone so callers can mutate freely without corrupting the cache.
  */
-export function createBotFileCache({ maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
+export function createBotFileCache({ maxEntries = DEFAULT_MAX_ENTRIES, maxSummaries = DEFAULT_MAX_SUMMARIES } = {}) {
   const rawLimit = Number(maxEntries);
   const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : DEFAULT_MAX_ENTRIES;
-  const entries = new Map(); // filePath -> { mtimeMs, size, value }
+  const rawSummaryLimit = Number(maxSummaries);
+  const summaryLimit =
+    Number.isFinite(rawSummaryLimit) && rawSummaryLimit > 0 ? Math.floor(rawSummaryLimit) : DEFAULT_MAX_SUMMARIES;
+  const entries = new Map(); // filePath -> { mtimeMs, size, value, summary }
+  // CW-07: lightweight bot index kept independently of the LRU value cache so abnormal-bot
+  // snapshots never re-read disk or clone full message histories.
+  const summaries = new Map(); // filePath -> { botKey, abnormalWorkers, lastUser, replied }
   let hits = 0;
   let misses = 0;
+
+  function rememberSummary(filePath, summary) {
+    summaries.delete(filePath);
+    if (!summary) return;
+    summaries.set(filePath, summary);
+    while (summaries.size > summaryLimit) {
+      const oldest = summaries.keys().next().value;
+      if (oldest === undefined) break;
+      summaries.delete(oldest);
+    }
+  }
+
+  function forget(filePath) {
+    entries.delete(filePath);
+    summaries.delete(filePath);
+  }
 
   function touch(filePath, entry) {
     entries.delete(filePath);
@@ -54,6 +126,7 @@ export function createBotFileCache({ maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
       if (oldest === undefined) break;
       entries.delete(oldest);
     }
+    if (entry && "summary" in entry) rememberSummary(filePath, entry.summary);
   }
 
   function isFresh(entry, st) {
@@ -66,7 +139,7 @@ export function createBotFileCache({ maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
     try {
       st = fs.statSync(filePath);
     } catch {
-      entries.delete(filePath);
+      forget(filePath);
       misses += 1;
       return null;
     }
@@ -81,14 +154,14 @@ export function createBotFileCache({ maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
     try {
       parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
     } catch {
-      entries.delete(filePath);
+      forget(filePath);
       return null;
     }
     if (!parsed || typeof parsed !== "object") {
-      entries.delete(filePath);
+      forget(filePath);
       return null;
     }
-    touch(filePath, { mtimeMs: st.mtimeMs, size: st.size, value: parsed });
+    touch(filePath, { mtimeMs: st.mtimeMs, size: st.size, value: parsed, summary: summarizeBotForIndex(parsed) });
     return cloneValue(parsed);
   }
 
@@ -98,7 +171,7 @@ export function createBotFileCache({ maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
     try {
       st = await fsp.stat(filePath);
     } catch {
-      entries.delete(filePath);
+      forget(filePath);
       misses += 1;
       return null;
     }
@@ -113,14 +186,14 @@ export function createBotFileCache({ maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
     try {
       parsed = JSON.parse(await fsp.readFile(filePath, "utf8"));
     } catch {
-      entries.delete(filePath);
+      forget(filePath);
       return null;
     }
     if (!parsed || typeof parsed !== "object") {
-      entries.delete(filePath);
+      forget(filePath);
       return null;
     }
-    touch(filePath, { mtimeMs: st.mtimeMs, size: st.size, value: parsed });
+    touch(filePath, { mtimeMs: st.mtimeMs, size: st.size, value: parsed, summary: summarizeBotForIndex(parsed) });
     return cloneValue(parsed);
   }
 
@@ -132,15 +205,20 @@ export function createBotFileCache({ maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
       try {
         st = fs.statSync(filePath);
       } catch {
-        entries.delete(filePath);
+        forget(filePath);
         return false;
       }
     }
     if (!Number.isFinite(st?.mtimeMs) || !Number.isFinite(st?.size)) {
-      entries.delete(filePath);
+      forget(filePath);
       return false;
     }
-    touch(filePath, { mtimeMs: st.mtimeMs, size: st.size, value: cloneValue(value) });
+    touch(filePath, {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      value: cloneValue(value),
+      summary: summarizeBotForIndex(value),
+    });
     return true;
   }
 
@@ -151,28 +229,58 @@ export function createBotFileCache({ maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
       try {
         st = await fsp.stat(filePath);
       } catch {
-        entries.delete(filePath);
+        forget(filePath);
         return false;
       }
     }
     if (!Number.isFinite(st?.mtimeMs) || !Number.isFinite(st?.size)) {
-      entries.delete(filePath);
+      forget(filePath);
       return false;
     }
-    touch(filePath, { mtimeMs: st.mtimeMs, size: st.size, value: cloneValue(value) });
+    touch(filePath, {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      value: cloneValue(value),
+      summary: summarizeBotForIndex(value),
+    });
     return true;
   }
 
   function invalidate(filePath) {
+    summaries.delete(filePath);
     return entries.delete(filePath);
   }
 
   function clear() {
     entries.clear();
+    summaries.clear();
+  }
+
+  /**
+   * CW-07 read-only metadata accessor: returns `{ mtimeMs, size, botKey }` for a cached file
+   * without cloning the cached value. Returns null on a cache miss (never touches disk).
+   */
+  function peekMetadata(filePath) {
+    const entry = entries.get(filePath);
+    if (!entry) return null;
+    return {
+      mtimeMs: entry.mtimeMs,
+      size: entry.size,
+      botKey: typeof entry.summary?.botKey === "string" ? entry.summary.botKey : null,
+    };
+  }
+
+  /** CW-07: read-only lightweight index entries (no message bodies, no clones). */
+  function listSummaries() {
+    return [...summaries.values()];
   }
 
   function stats() {
     return { size: entries.size, hits, misses, maxEntries: limit };
+  }
+
+  function indexStats() {
+    return { summaries: summaries.size, maxSummaries: summaryLimit };
   }
 
   function resetStats() {
@@ -189,7 +297,10 @@ export function createBotFileCache({ maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
     delete: invalidate,
     clear,
     stats,
+    indexStats,
     resetStats,
+    peekMetadata,
+    listSummaries,
     has: (filePath) => entries.has(filePath),
     keys: () => [...entries.keys()],
   };
@@ -508,4 +619,27 @@ export function collectAbnormalBotsSummary(bots, options = {}) {
 
   items.sort((a, b) => (b.ageMs ?? -1) - (a.ageMs ?? -1));
   return items.slice(0, maxItems);
+}
+
+/**
+ * CW-07: build the abnormal-bot summary from the bot file cache's lightweight index.
+ * No `fs.readdirSync`, no re-parsing, and no `structuredClone` of message histories.
+ */
+export function collectAbnormalBotsFromCache(cache, options = {}) {
+  const summaries = cache && typeof cache.listSummaries === "function" ? cache.listSummaries() : [];
+  const bots = [];
+  for (const summary of Array.isArray(summaries) ? summaries : []) {
+    if (!summary || typeof summary.botKey !== "string" || !summary.botKey) continue;
+    const messages = [];
+    if (summary.lastUser) {
+      messages.push({ role: "user", id: summary.lastUser.id, createdAt: summary.lastUser.createdAt });
+      if (summary.replied) messages.push({ role: "assistant" });
+    }
+    bots.push({
+      botKey: summary.botKey,
+      dispatchedWorkers: Array.isArray(summary.abnormalWorkers) ? summary.abnormalWorkers : [],
+      messages,
+    });
+  }
+  return collectAbnormalBotsSummary(bots, options);
 }

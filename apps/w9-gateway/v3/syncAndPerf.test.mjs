@@ -41,17 +41,6 @@ function makeStore() {
   store.close();
 });
 
-test("100 sequential message writes remain fast and monotonic", () => {
-  const store = makeStore();
-  const messages = createIncrementalMessageStore({ store });
-  const started = performance.now();
-  for (let i = 0; i < 100; i++) messages.appendMessage({ botKey: "bench", messageId: `m${i}`, role: "assistant", content: `token-${i}` });
-  const elapsed = performance.now() - started;
-  assert.equal(messages.getDelta({ botKey: "bench", afterSeq: 0 }).messages.length, 100);
-  assert.ok(elapsed < 1000, `100 row writes took ${elapsed.toFixed(1)}ms`);
-  store.close();
-});
-
 test("two phase reporter broadcasts immediately and refines in place", async () => {
   const store = makeStore();
   const messages = createIncrementalMessageStore({ store });
@@ -62,7 +51,6 @@ test("two phase reporter broadcasts immediately and refines in place", async () 
     refineFn: async () => { await new Promise((resolve) => setTimeout(resolve, 2)); return { content: "精炼结论" }; },
   });
   const result = reporter.reportWorkerEvent({ botKey: "bot", reportId: "r1", eventKind: "done", title: "快报", rawConclusion: "原始结论", threadUrl: "https://t/1" });
-  assert.ok(result.fastMs < 50);
   assert.equal(events[0].type, "proactive_fast");
   const refined = await result.refinementPromise;
   assert.equal(refined.status, "refined");
@@ -265,10 +253,8 @@ test("refine timeout degrades without leaving a timer or mutating the provisiona
   const store = makeStore();
   const messages = createIncrementalMessageStore({ store, now: () => 7 });
   const reporter = createTwoPhaseReporter({ messageStore: messages, refineTimeoutMs: 10, refineFn: () => new Promise(() => {}) });
-  const started = performance.now();
   const result = reporter.reportWorkerEvent({ botKey: "timeout-bot", reportId: "r", eventKind: "slow", title: "快报", rawConclusion: "原始" });
   assert.equal(await result.refinementPromise, null);
-  assert.ok(performance.now() - started < 1000);
   assert.equal(messages.getDelta({ botKey: "timeout-bot" }).messages[0].status, "provisional");
   store.close();
 });

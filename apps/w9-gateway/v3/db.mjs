@@ -659,6 +659,82 @@ function migrateGroupRoomMemberHandleIndex(db) {
   }
 }
 
+/** CW-10: terminal rows older than 7 days are eligible for periodic pruning. */
+export const V3_TERMINAL_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+const TERMINAL_STREAM_EVENT_STATES = ["completed", "errored", "canceled", "cancelled", "failed", "done", "closed"];
+
+function sqliteTableExists(db, table) {
+  try {
+    return Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table));
+  } catch {
+    return false;
+  }
+}
+
+function sqliteTableColumns(db, table) {
+  try {
+    return new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((c) => String(c.name)));
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * CW-10 periodic storage hygiene:
+ *  - `PRAGMA wal_checkpoint(PASSIVE)` (non-blocking, safe while readers/writers are active);
+ *  - prune terminal `stream_events` rows (when that table exists) and terminal `wakeup_requests`
+ *    (`completed` / `cancelled` / `coalesced`) older than `terminalRetentionMs` (default 7 days).
+ * Never throws; returns a small summary for logging/tests.
+ */
+export function runV3StorageMaintenance(db, { nowMs = Date.now(), terminalRetentionMs = V3_TERMINAL_RETENTION_MS } = {}) {
+  const summary = { passiveCheckpoint: null, purged: { streamEvents: 0, wakeupRequests: 0 }, cutoffMs: 0 };
+  if (!db || typeof db.prepare !== "function") return summary;
+  const nowNum = Number(nowMs);
+  const now = Number.isFinite(nowNum) ? nowNum : Date.now();
+  const retentionNum = Number(terminalRetentionMs);
+  const retention = Number.isFinite(retentionNum) && retentionNum > 0 ? Math.floor(retentionNum) : V3_TERMINAL_RETENTION_MS;
+  const cutoffMs = now - retention;
+  summary.cutoffMs = cutoffMs;
+  try {
+    summary.passiveCheckpoint = db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get() ?? null;
+  } catch {
+    summary.passiveCheckpoint = null;
+  }
+  if (sqliteTableExists(db, "stream_events")) {
+    const cols = sqliteTableColumns(db, "stream_events");
+    const stateCol = ["status", "state", "stream_state"].find((name) => cols.has(name));
+    const timeCol = ["created_at_ms", "updated_at_ms", "ts_ms"].find((name) => cols.has(name));
+    if (stateCol && timeCol) {
+      try {
+        const placeholders = TERMINAL_STREAM_EVENT_STATES.map(() => "?").join(", ");
+        const info = db
+          .prepare(`DELETE FROM stream_events WHERE lower(${stateCol}) IN (${placeholders}) AND ${timeCol} < ?`)
+          .run(...TERMINAL_STREAM_EVENT_STATES, cutoffMs);
+        summary.purged.streamEvents = Number(info?.changes ?? 0) || 0;
+      } catch {
+        summary.purged.streamEvents = 0;
+      }
+    }
+  }
+  if (sqliteTableExists(db, "wakeup_requests")) {
+    const cols = sqliteTableColumns(db, "wakeup_requests");
+    if (cols.has("status") && cols.has("updated_at_ms")) {
+      try {
+        const info = db
+          .prepare(
+            "DELETE FROM wakeup_requests WHERE status IN ('completed', 'cancelled', 'coalesced') AND updated_at_ms < ?",
+          )
+          .run(cutoffMs);
+        summary.purged.wakeupRequests = Number(info?.changes ?? 0) || 0;
+      } catch {
+        summary.purged.wakeupRequests = 0;
+      }
+    }
+  }
+  return summary;
+}
+
 /**
  * Open or create the W9Bots v3 SQLite authority database.
  * Supports `:memory:` for unit tests or a filesystem path for production.

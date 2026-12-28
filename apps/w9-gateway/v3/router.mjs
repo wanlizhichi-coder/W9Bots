@@ -2423,9 +2423,20 @@ export function createV3Runtime({
       0,
     );
     const limit = Math.min(Math.max(toInt(ctx.url.searchParams.get("limit"), 200), 1), 1000);
+    const safeAfterSeq = Math.max(0, afterSeq);
+    if (safeAfterSeq >= Number(room.lastSeq ?? 0)) {
+      sendJson(ctx.res, 200, {
+        roomId,
+        messages: [],
+        count: 0,
+        lastSeq: room.lastSeq,
+        hasMore: false,
+      });
+      return;
+    }
     const rows = store.db
       .prepare("SELECT * FROM group_room_messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?")
-      .all(roomId, Math.max(0, afterSeq), limit);
+      .all(roomId, safeAfterSeq, limit);
     const messages = rows.map(mapRoomMessageRow);
     sendJson(ctx.res, 200, {
       roomId,

@@ -432,6 +432,7 @@ export function BloomBotDock(props: {
   useEffect(() => {
     if (isAutomatedBrowser()) return;
     let disposed = false;
+    let intervalId: number | null = null;
     const sync = async () => {
       try {
         const [approvals, board] = await Promise.all([
@@ -450,13 +451,39 @@ export function BloomBotDock(props: {
         // 角标是尽力而为的提示，失败保持静默。
       }
     };
-    void sync();
-    const id = window.setInterval(() => {
-      if (document.visibilityState !== "hidden") void sync();
-    }, 30_000);
+    const stopPolling = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+    const startPolling = () => {
+      if (disposed || intervalId !== null) return;
+      intervalId = window.setInterval(() => {
+        if (document.visibilityState !== "hidden") void sync();
+      }, 30_000);
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        stopPolling();
+      } else {
+        void sync();
+        startPolling();
+      }
+    };
+    if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+      void sync();
+      startPolling();
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
     return () => {
       disposed = true;
-      window.clearInterval(id);
+      stopPolling();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
     };
   }, []);
 

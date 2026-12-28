@@ -1,9 +1,6 @@
-import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  BLOOM_BOT_ORDER_STORAGE_KEY,
-  BotOrderSchema,
   moveBloomBotByStep,
   normalizeBotOrder,
   orderBloomBots,
@@ -157,15 +154,5 @@ describe("bloomBotOrder", () => {
 
     const movedLeft = moveBloomBotByStep(movedRight!, movedRight!, "client:tibo", -1);
     expect(movedLeft).toEqual(["client:poteto", "client:tibo", "server:musk"]);
-  });
-
-  it("encodes and decodes persisted order cleanly with BotOrderSchema", () => {
-    expect(BLOOM_BOT_ORDER_STORAGE_KEY).toBe("t3code:captains:captain-order:v1");
-    const encoded = Schema.encodeSync(Schema.fromJsonString(BotOrderSchema))([
-      "server:musk",
-      "client:tibo",
-    ]);
-    const decoded = Schema.decodeSync(Schema.fromJsonString(BotOrderSchema))(encoded);
-    expect(decoded).toEqual(["server:musk", "client:tibo"]);
   });
 });

@@ -18,7 +18,38 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
+
+/**
+ * Unified feature/rollback switch for P5 T3 transport pooling & bounded concurrency.
+ * Set `W9_T3_MCP_POOL=0` (or `false` / `off` / `no`) to revert immediately to
+ * per-call MCP handshakes, non-multiplexed SSH, and serial per-environment polling.
+ */
+export function isT3McpPoolEnabled(explicitOption) {
+  if (typeof explicitOption === "boolean") return explicitOption;
+  const raw = String(process.env.W9_T3_MCP_POOL ?? "1").trim().toLowerCase();
+  return raw !== "0" && raw !== "false" && raw !== "off" && raw !== "no";
+}
+
+const activePooledMcpClients = new Set();
+let mcpExitHookRegistered = false;
+
+function ensureMcpExitHook() {
+  if (mcpExitHookRegistered) return;
+  mcpExitHookRegistered = true;
+  process.on("beforeExit", () => {
+    if (activePooledMcpClients.size === 0) return;
+    for (const client of [...activePooledMcpClients]) {
+      activePooledMcpClients.delete(client);
+      try {
+        void client.close().catch(() => {});
+      } catch {
+        // best-effort session cleanup on process exit
+      }
+    }
+  });
+}
 
 export const AUTO_SETTLE_DISPATCH_ACTIONS = new Set([
   "dispatch_task",
@@ -641,6 +672,18 @@ export function createT3McpClient(options = {}) {
   const t3Home = options.t3Home || process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
   const fetchImpl = options.fetchImpl || fetch;
   const timeoutMs = Number(options.timeoutMs ?? process.env.W9_T3_SETTLE_TIMEOUT_MS ?? 10000);
+  const explicitPoolOption = typeof options.sessionPool === "boolean" ? options.sessionPool : undefined;
+  const sessionTtlMsRaw = Number(options.sessionTtlMs ?? process.env.W9_T3_MCP_SESSION_TTL_MS ?? 10 * 60 * 1000);
+  const sessionTtlMs =
+    Number.isFinite(sessionTtlMsRaw) && sessionTtlMsRaw > 0 ? sessionTtlMsRaw : 10 * 60 * 1000;
+
+  // Per-mcpUrl session cache (`mcpUrl -> { mcpUrl, token, sessionId, protocolVersion, lastUsedAt }`)
+  // and single-flight initialization promises so concurrent cold callers share one handshake.
+  const sessions = new Map();
+  const inFlightInits = new Map();
+  let reqSeq = 1;
+  let poolGeneration = 0;
+  const stats = { hits: 0, misses: 0, reconnects: 0, closes: 0 };
 
   function resolveTarget(environmentId) {
     const targetEnvId = typeof environmentId === "string" ? environmentId.trim() : "";
@@ -706,10 +749,50 @@ export function createT3McpClient(options = {}) {
     return resolveTarget(environmentId) !== null;
   }
 
-  async function callTool(target, toolName, args) {
+  function isRetryableSessionError(err) {
+    if (!err) return false;
+    // Application-level tool errors mean the session is alive; never drop or retry.
+    if (err.isToolError === true) return false;
+    const status = Number(err.httpStatus);
+    if (status === 404 || status === 410) return true;
+    if (status === 401 || status === 403) return false;
+    const msg = String(err.message || "");
+    if (status === 400 && /session|not initialized|expired/i.test(msg)) return true;
+    if (err.isRpcError === true) {
+      return /session|not initialized|expired/i.test(msg);
+    }
+    if (Number.isFinite(status) && status > 0) return false;
+    if (err.name === "AbortError") return false;
+    // No HTTP status and not an application/RPC error -> transport / socket failure.
+    return true;
+  }
+
+  async function deleteSessionBestEffort(session) {
+    if (!session?.sessionId) return;
+    stats.closes += 1;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), Math.min(timeoutMs, 2000));
+    try {
+      await fetchImpl(session.mcpUrl, {
+        method: "DELETE",
+        headers: {
+          accept: "application/json, text/event-stream",
+          authorization: `Bearer ${session.token}`,
+          "mcp-session-id": session.sessionId,
+          ...(session.protocolVersion ? { "mcp-protocol-version": session.protocolVersion } : {}),
+        },
+        signal: ctrl.signal,
+      });
+    } catch {
+      // best-effort session termination
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function callToolOneShot(target, toolName, args) {
     let sessionId = null;
     let protocolVersion = MCP_PROTOCOL_VERSION;
-    let reqSeq = 1;
 
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -736,9 +819,11 @@ export function createT3McpClient(options = {}) {
       if (respSession) sessionId = respSession;
       if (!res.ok) {
         const snippet = await res.text().catch(() => "");
-        throw new Error(
+        const err = new Error(
           `T3 MCP HTTP ${res.status}${snippet ? `: ${snippet.slice(0, 240)}` : ""}`,
         );
+        err.httpStatus = res.status;
+        throw err;
       }
       return parseMcpResponsePayloads(res);
     };
@@ -816,6 +901,232 @@ export function createT3McpClient(options = {}) {
     }
   }
 
+  async function establishSession(target) {
+    const key = target.mcpUrl;
+    const existingInit = inFlightInits.get(key);
+    if (existingInit && existingInit.token === target.token && existingInit.gen === poolGeneration) {
+      return existingInit.promise;
+    }
+    const gen = poolGeneration;
+    const initPromise = (async () => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      let sessionId = null;
+      let protocolVersion = MCP_PROTOCOL_VERSION;
+      try {
+        const buildHeaders = (extra = {}) => ({
+          accept: "application/json, text/event-stream",
+          authorization: `Bearer ${target.token}`,
+          ...(sessionId ? { "mcp-session-id": sessionId } : {}),
+          ...(protocolVersion ? { "mcp-protocol-version": protocolVersion } : {}),
+          ...extra,
+        });
+        const postRpc = async (body, extraHeaders = {}) => {
+          const res = await fetchImpl(target.mcpUrl, {
+            method: "POST",
+            headers: buildHeaders({
+              "content-type": "application/json",
+              ...extraHeaders,
+            }),
+            body: JSON.stringify(body),
+            signal: ctrl.signal,
+          });
+          const respSession = res.headers?.get?.("mcp-session-id");
+          if (respSession) sessionId = respSession;
+          if (!res.ok) {
+            const snippet = await res.text().catch(() => "");
+            const err = new Error(
+              `T3 MCP HTTP ${res.status}${snippet ? `: ${snippet.slice(0, 240)}` : ""}`,
+            );
+            err.httpStatus = res.status;
+            throw err;
+          }
+          return parseMcpResponsePayloads(res);
+        };
+
+        const initId = `w9-init-${reqSeq++}`;
+        const initPayloads = await postRpc({
+          jsonrpc: "2.0",
+          id: initId,
+          method: "initialize",
+          params: {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            capabilities: {},
+            clientInfo: { name: "w9bots-gateway", version: "2.6" },
+          },
+        });
+        const initEnv = initPayloads.find((p) => p && typeof p === "object" && p.id === initId);
+        if (initEnv?.error) {
+          const err = new Error(
+            `T3 MCP initialize failed: ${initEnv.error.message || JSON.stringify(initEnv.error)}`,
+          );
+          err.isRpcError = true;
+          throw err;
+        }
+        if (typeof initEnv?.result?.protocolVersion === "string" && initEnv.result.protocolVersion) {
+          protocolVersion = initEnv.result.protocolVersion;
+        }
+
+        await postRpc({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+        const session = {
+          mcpUrl: target.mcpUrl,
+          token: target.token,
+          sessionId,
+          protocolVersion,
+          lastUsedAt: Date.now(),
+        };
+        if (sessionId) {
+          if (gen === poolGeneration) {
+            sessions.set(key, session);
+            activePooledMcpClients.add(clientApi);
+            ensureMcpExitHook();
+          } else {
+            // Client was closed while handshake was in flight: clean up orphaned session.
+            void deleteSessionBestEffort(session);
+          }
+        }
+        return session;
+      } finally {
+        clearTimeout(timer);
+        if (inFlightInits.get(key)?.promise === initPromise) {
+          inFlightInits.delete(key);
+        }
+      }
+    })();
+    inFlightInits.set(key, { token: target.token, gen, promise: initPromise });
+    return initPromise;
+  }
+
+  async function invokeToolsCall(target, session, toolName, args) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const callId = `w9-call-${reqSeq++}`;
+      const res = await fetchImpl(target.mcpUrl, {
+        method: "POST",
+        headers: {
+          accept: "application/json, text/event-stream",
+          authorization: `Bearer ${target.token}`,
+          ...(session.sessionId ? { "mcp-session-id": session.sessionId } : {}),
+          ...(session.protocolVersion ? { "mcp-protocol-version": session.protocolVersion } : {}),
+          "content-type": "application/json",
+          "mcp-method": "tools/call",
+          "mcp-name": toolName,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: callId,
+          method: "tools/call",
+          params: {
+            name: toolName,
+            arguments: args,
+          },
+        }),
+        signal: ctrl.signal,
+      });
+      const respSession = res.headers?.get?.("mcp-session-id");
+      if (respSession) session.sessionId = respSession;
+      if (!res.ok) {
+        const snippet = await res.text().catch(() => "");
+        const err = new Error(
+          `T3 MCP HTTP ${res.status}${snippet ? `: ${snippet.slice(0, 240)}` : ""}`,
+        );
+        err.httpStatus = res.status;
+        throw err;
+      }
+      const callPayloads = await parseMcpResponsePayloads(res);
+      const callEnv = callPayloads.find((p) => p && typeof p === "object" && p.id === callId);
+      if (!callEnv) {
+        throw new Error(`T3 MCP ${toolName} returned no JSON-RPC response envelope`);
+      }
+      if (callEnv.error) {
+        const err = new Error(
+          `T3 MCP ${toolName} RPC error (${callEnv.error.code ?? "unknown"}): ${callEnv.error.message || JSON.stringify(callEnv.error)}`,
+        );
+        err.rpcCode = callEnv.error.code;
+        err.isRpcError = true;
+        throw err;
+      }
+      const toolResult = callEnv.result;
+      if (toolResult?.isError === true) {
+        const errText =
+          toolResult?.content?.find?.((part) => typeof part?.text === "string")?.text ||
+          JSON.stringify(toolResult);
+        const err = new Error(`T3 MCP ${toolName} tool error: ${errText.slice(0, 300)}`);
+        err.isToolError = true;
+        throw err;
+      }
+      session.lastUsedAt = Date.now();
+      return toolResult?.structuredContent ?? toolResult;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function callTool(target, toolName, args) {
+    if (!isT3McpPoolEnabled(explicitPoolOption)) {
+      return callToolOneShot(target, toolName, args);
+    }
+    const key = target.mcpUrl;
+    const now = Date.now();
+    let session = sessions.get(key) || null;
+    if (session) {
+      const valid =
+        session.token === target.token &&
+        Boolean(session.sessionId) &&
+        now - session.lastUsedAt < sessionTtlMs;
+      if (valid) {
+        stats.hits += 1;
+      } else {
+        sessions.delete(key);
+        if (sessions.size === 0) activePooledMcpClients.delete(clientApi);
+        session = null;
+      }
+    }
+    if (!session) {
+      stats.misses += 1;
+      session = await establishSession(target);
+    }
+
+    try {
+      return await invokeToolsCall(target, session, toolName, args);
+    } catch (err) {
+      if (!isRetryableSessionError(err)) {
+        throw err;
+      }
+      // Invalidate the broken/expired session (guarded by identity so concurrent reconnects aren't clobbered)
+      // and reconnect once.
+      if (sessions.get(key) === session) {
+        sessions.delete(key);
+        if (sessions.size === 0) activePooledMcpClients.delete(clientApi);
+      }
+      stats.reconnects += 1;
+      const freshSession = await establishSession(target);
+      return await invokeToolsCall(target, freshSession, toolName, args);
+    }
+  }
+
+  async function close() {
+    poolGeneration += 1;
+    activePooledMcpClients.delete(clientApi);
+    const entries = [...sessions.values()];
+    sessions.clear();
+    inFlightInits.clear();
+    await Promise.allSettled(entries.map((entry) => deleteSessionBestEffort(entry)));
+  }
+
+  function getPoolStats() {
+    return {
+      enabled: isT3McpPoolEnabled(explicitPoolOption),
+      size: sessions.size,
+      hits: stats.hits,
+      misses: stats.misses,
+      reconnects: stats.reconnects,
+      closes: stats.closes,
+    };
+  }
+
   async function settleThread({ environmentId, threadId }) {
     const target = resolveTarget(environmentId);
     if (!target) {
@@ -882,13 +1193,16 @@ export function createT3McpClient(options = {}) {
     };
   }
 
-  return {
+  const clientApi = {
     resolveTarget,
     isConfigured,
     settleThread,
     readThread,
     sendToThread,
+    close,
+    getPoolStats,
   };
+  return clientApi;
 }
 
 // ---------------------------------------------------------------------------
@@ -1142,6 +1456,49 @@ export function createT3CliBridge(options = {}) {
   const timeoutMsRaw = Number(opts.timeoutMs ?? process.env.W9_T3_CLI_TIMEOUT_MS ?? CLI_DEFAULT_TIMEOUT_MS);
   const timeoutMs = Number.isFinite(timeoutMsRaw) && timeoutMsRaw > 0 ? timeoutMsRaw : CLI_DEFAULT_TIMEOUT_MS;
   const cliHosts = parseCliHostsConfig(opts.cliHosts ?? process.env.W9_T3_CLI_HOSTS);
+  const explicitControlMaster =
+    typeof opts.sshControlMaster === "boolean" ? opts.sshControlMaster : undefined;
+  const controlPersist =
+    typeof opts.sshControlPersist === "string" && /^[0-9]+[smhd]?$/.test(opts.sshControlPersist.trim())
+      ? opts.sshControlPersist.trim()
+      : "120s";
+  const usedControlPaths = new Map();
+
+  function buildSshControlPath(sshTarget) {
+    const hash = crypto.createHash("sha1").update(String(sshTarget)).digest("hex").slice(0, 12);
+    const tmpDir = os.tmpdir();
+    const candidate = path.join(tmpDir, `w9s-${process.pid}-${hash}`);
+    // Unix domain socket `sun_path` is limited to 104 bytes on macOS (108 on Linux).
+    if (Buffer.byteLength(candidate, "utf8") <= 96) {
+      return candidate;
+    }
+    const shortName = `w9s-${process.pid}-${hash.slice(0, 8)}`;
+    const shortCandidate = path.join(tmpDir, shortName);
+    if (Buffer.byteLength(shortCandidate, "utf8") <= 96) {
+      return shortCandidate;
+    }
+    return path.join("/tmp", shortName);
+  }
+
+  function buildRemotePrefixArgs(host) {
+    const baseArgs = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6"];
+    if (isT3McpPoolEnabled(explicitControlMaster)) {
+      const controlPath = buildSshControlPath(host.ssh);
+      usedControlPaths.set(host.ssh, controlPath);
+      return [
+        ...baseArgs,
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        `ControlPath=${controlPath}`,
+        "-o",
+        `ControlPersist=${controlPersist}`,
+        host.ssh,
+        host.t3Bin,
+      ];
+    }
+    return [...baseArgs, host.ssh, host.t3Bin];
+  }
 
   function hasLocalCli() {
     if (injectedExecFile) return true;
@@ -1185,13 +1542,13 @@ export function createT3CliBridge(options = {}) {
         err.code = "T3_CLI_UNCONFIGURED";
         throw err;
       }
-      return { mode: "remote", cmd: "ssh", prefixArgs: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", host.ssh, host.t3Bin] };
+      return { mode: "remote", cmd: "ssh", prefixArgs: buildRemotePrefixArgs(host) };
     }
     if (hasLocalCli()) return { mode: "local", cmd: t3Bin, prefixArgs: [] };
     const firstKey = Object.keys(cliHosts)[0];
     if (firstKey) {
       const host = cliHosts[firstKey];
-      return { mode: "remote", cmd: "ssh", prefixArgs: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", host.ssh, host.t3Bin] };
+      return { mode: "remote", cmd: "ssh", prefixArgs: buildRemotePrefixArgs(host) };
     }
     const err = new Error("t3 CLI not available on Gateway");
     err.code = "T3_CLI_UNCONFIGURED";
@@ -1349,6 +1706,27 @@ export function createT3CliBridge(options = {}) {
     };
   }
 
+  async function close() {
+    const entries = [...usedControlPaths.entries()];
+    usedControlPaths.clear();
+    if (injectedExecFile || entries.length === 0) return;
+    await Promise.allSettled(
+      entries.map(async ([sshTarget, controlPath]) => {
+        try {
+          if (!fs.existsSync(controlPath)) return;
+          await runCliExecFile(
+            execFileImpl,
+            "ssh",
+            ["-o", "BatchMode=yes", "-o", `ControlPath=${controlPath}`, "-O", "exit", sshTarget],
+            { timeoutMs: 2000 },
+          );
+        } catch {
+          // best-effort master socket teardown
+        }
+      }),
+    );
+  }
+
   return {
     t3Bin,
     localEnvironmentId: localEnvironmentId || null,
@@ -1359,6 +1737,7 @@ export function createT3CliBridge(options = {}) {
     sendToThread,
     settleThread,
     configureThread,
+    close,
   };
 }
 

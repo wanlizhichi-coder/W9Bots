@@ -1087,9 +1087,38 @@
           });
           return btn;
         };
+        const IGNORED_STREAMING_SEL =
+          "[data-timeline-row-kind], [data-message-role], .chat-markdown, [data-thread-find-text], [data-group-message-list]";
+        const RELEVANT_SHELL_SEL =
+          '[data-workspace-titlebar-controls], [data-right-panel-toggle], [data-chat-header], [data-slot="workspace-breadcrumb-text"], [data-browser-surface-slot], [data-preview-panel-mode="inline"], [data-chat-column], [data-slot^="sidebar"]';
+        const isRelevantElement = (node) => {
+          if (!(node instanceof Element)) return false;
+          if (node.matches(IGNORED_STREAMING_SEL)) return false;
+          if (node.matches(RELEVANT_SHELL_SEL)) return true;
+          return node.querySelector(RELEVANT_SHELL_SEL) !== null;
+        };
+        const hasRelevantMutation = (records) => {
+          for (const rec of records) {
+            const target = rec.target;
+            if (target instanceof Element) {
+              if (target.closest(IGNORED_STREAMING_SEL)) continue;
+              if (target.matches(RELEVANT_SHELL_SEL) || target.closest("[data-workspace-titlebar-controls], [data-chat-header]")) {
+                return true;
+              }
+            }
+            for (const node of rec.addedNodes) {
+              if (isRelevantElement(node)) return true;
+            }
+            for (const node of rec.removedNodes) {
+              if (isRelevantElement(node)) return true;
+            }
+          }
+          return false;
+        };
         let raf = 0;
         const ensureButton = () => {
           raf = 0;
+          if (document.visibilityState === "hidden") return;
           const swapped = isCurrentSwapped();
           const key = getThreadKey();
           const stateChanged = lastAppliedSwapped !== swapped || lastAppliedKey !== key;
@@ -1131,12 +1160,20 @@
           else syncSlotRects(false);
         };
         const schedule = () => {
+          if (document.visibilityState === "hidden") return;
           if (!raf) raf = requestAnimationFrame(ensureButton);
         };
         const start = () => {
           ensureButton();
-          const obs = new MutationObserver(schedule);
-          obs.observe(document.body, { childList: true, subtree: true });
+          const rootTarget = document.getElementById("root") || document.body;
+          const obs = new MutationObserver((records) => {
+            if (document.visibilityState === "hidden") return;
+            if (hasRelevantMutation(records)) schedule();
+          });
+          obs.observe(rootTarget, { childList: true, subtree: true });
+          document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState !== "hidden") schedule();
+          });
         };
         if (document.body) start();
         else document.addEventListener("DOMContentLoaded", start, { once: true });

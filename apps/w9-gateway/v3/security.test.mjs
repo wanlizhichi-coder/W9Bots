@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { openV3Database } from "./db.mjs";
 import {
   createSecurityManager,
+  detectImageMagic,
   safeAttachmentName,
 } from "./security.mjs";
 
@@ -52,8 +53,11 @@ test("origin policy, security headers, role ACLs, and one-shot SSE tickets", () 
   store.close();
 });
 
-test("media signatures use safe attachment names", () => {
+test("media signatures and magic bytes use actual content and safe names", () => {
   const { store, manager } = setup();
+  const png = Buffer.from("89504e470d0a1a0a", "hex");
+  assert.equal(detectImageMagic(png), "image/png");
+  assert.equal(detectImageMagic(Buffer.from("<svg")), null);
   assert.equal(safeAttachmentName("ok.txt"), "ok.txt");
   assert.equal(safeAttachmentName("../evil"), null);
   const signed = manager.signMediaUrl({ botKey: "b1", fileName: "ok.txt", ttlSec: 60 });

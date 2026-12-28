@@ -25,6 +25,7 @@ import {
   ensureBotAutoSettleState,
   evaluateAutoSettleEligibility,
   inspectThreadReadForProactiveReport,
+  isT3McpPoolEnabled,
   nextAutoSettleRetryState,
   normalizeProactiveEventKind,
   parseBotKey,
@@ -41,6 +42,13 @@ import {
   selectBackgroundModel,
   createIdleMemoryReviewer,
 } from "./backgroundRuntime.mjs";
+import {
+  callWithModelFallback,
+  classifyModelFailure,
+  createUpstreamHttpError,
+  pickFallbackModel,
+  postChatCompletionWithFallback,
+} from "./modelFallback.mjs";
 import {
   createSubagentManager,
   extractSubagentOutput,
@@ -61,14 +69,17 @@ import {
   createBotFileCache,
   createGatewayMetricsTracker,
   collectAbnormalBotsSummary,
+  collectAbnormalBotsFromCache,
 } from "./botCacheAndMetrics.mjs";
 import {
   syncLegacyMemoryToV3Facts,
+  syncLegacyMemoryToV3FactsCached,
   addUnifiedMemoryFact,
   removeUnifiedMemoryFact,
   getUnifiedMemoryForPrompt,
   detectUnfulfilledToolPromise,
 } from "./memoryBridge.mjs";
+import { runV3StorageMaintenance } from "./v3/db.mjs";
 import { createV3Runtime } from "./v3/router.mjs";
 import {
   createIncrementalMessageStore,
@@ -113,7 +124,12 @@ const PREFERENCES_WHITELIST = new Set(["botOrder"]);
 // K3: room-wakeup reply timeout (45s).
 const ROOM_WAKEUP_TIMEOUT_MS = 45_000;
 
-const DEFAULT_MODEL = "gpt-6.2-sol";
+// CW-04: default chat model is env-overridable (W9_DEFAULT_MODEL) and every request is protected
+// by the cross-vendor fallback helper, so the gateway never hard-depends on one model.
+const DEFAULT_MODEL = (() => {
+  const override = typeof process.env.W9_DEFAULT_MODEL === "string" ? process.env.W9_DEFAULT_MODEL.trim() : "";
+  return override && !isDisallowedModel(override) ? override : "gpt-6.2-sol";
+})();
 const MAX_STORED_MESSAGES = 300;
 const CONTEXT_WINDOW_MESSAGES = 24;
 const MAX_INLINE_HISTORY_IMAGES = 4;
@@ -1523,43 +1539,44 @@ async function synthesizeProactiveReport(bot, eventKind, rawWorker, rawBotContex
     .filter(Boolean)
     .join("\n\n");
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 14000);
+  let reportOutcome;
   try {
-    const res = await fetch(`${runtimeCfg.cliproxyBase || CLIPROXY_BASE}/v1/chat/completions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: bgModel,
+    reportOutcome = await postChatCompletionWithFallback({
+      cliproxyBase: runtimeCfg.cliproxyBase || CLIPROXY_BASE,
+      apiKey,
+      model: bgModel,
+      buildBody: (usedModel) => ({
+        model: usedModel,
         stream: false,
         temperature: 0.3,
         max_tokens: 700,
-        ...backgroundRequestOptions(bgModel),
+        ...backgroundRequestOptions(usedModel),
         messages: [
           { role: "system", content: sysPrompt },
           { role: "user", content: userPrompt },
         ],
       }),
-      signal: ctrl.signal,
+      timeoutMs: 14000,
+      logger: runtimeCfg.logger,
+      label: "proactive-report",
     });
-    clearTimeout(timer);
-    if (!res.ok) return { content: fallback, synthesized: false, quiet: false, backgroundModel: bgModel };
-    const data = await res.json();
+    const data = reportOutcome.data;
+    const effectiveBackgroundModel = reportOutcome.model || bgModel;
+    const fallbackMeta = reportOutcome.fallbackFrom
+      ? { backgroundModel: effectiveBackgroundModel, fallbackFrom: reportOutcome.fallbackFrom, fallbackTo: reportOutcome.fallbackTo }
+      : { backgroundModel: effectiveBackgroundModel };
     const text = String(data?.choices?.[0]?.message?.content || "").trim();
-    if (!text) return { content: fallback, synthesized: false, quiet: false, backgroundModel: bgModel };
+    if (!text) return { content: fallback, synthesized: false, quiet: false, ...fallbackMeta };
     if (isQuietNoUpdateReply(text).quiet) {
       if (canBeQuiet) {
-        return { content: "", synthesized: true, quiet: true, backgroundModel: bgModel };
+        return { content: "", synthesized: true, quiet: true, ...fallbackMeta };
       }
       // Never leak literal [[no-update]] into chat when the report cannot be quiet (e.g. error/attention).
-      return { content: fallback, synthesized: false, quiet: false, backgroundModel: bgModel };
+      return { content: fallback, synthesized: false, quiet: false, ...fallbackMeta };
     }
     const safeText = redactSecretsText(text);
     const link = buildWorkerThreadLink(worker);
-    if (!link) return { content: safeText, synthesized: true, quiet: false, backgroundModel: bgModel };
+    if (!link) return { content: safeText, synthesized: true, quiet: false, ...fallbackMeta };
     const suffix =
       eventKind === "attention"
         ? `\n\n⚡ 立即处理：${link}`
@@ -1568,10 +1585,18 @@ async function synthesizeProactiveReport(bot, eventKind, rawWorker, rawBotContex
           : eventKind === "interrupted"
             ? `\n\n⏹️ 查看现场：${link}`
             : `\n\n查看完整过程：${link}`;
-    return { content: redactSecretsText(`${safeText}${suffix}`), synthesized: true, quiet: false, backgroundModel: bgModel };
-  } catch {
-    clearTimeout(timer);
-    return { content: fallback, synthesized: false, quiet: false, backgroundModel: bgModel };
+    return { content: redactSecretsText(`${safeText}${suffix}`), synthesized: true, quiet: false, ...fallbackMeta };
+  } catch (err) {
+    runtimeCfg.logger?.warn?.(
+      `[W9Bots Gateway] proactive report LLM failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return {
+      content: fallback,
+      synthesized: false,
+      quiet: false,
+      backgroundModel: err?.fallbackTo || bgModel,
+      ...(err?.fallbackFrom ? { fallbackFrom: err.fallbackFrom, fallbackTo: err.fallbackTo } : {}),
+    };
   }
 }
 
@@ -1904,7 +1929,11 @@ export function createGatewayServer(options = {}) {
     const v3Memory = v3Runtime?.memory || null;
     let memoryFacts = [];
     try {
-      if (botId) syncLegacyMemoryToV3Facts(String(botId), bot?.memory, v3Memory);
+      if (botId) {
+        // CW-05: mtime/signature-cached sync — unchanged legacy memory skips v3 list/insert work.
+        const botMtimeMs = botFileCache.peekMetadata(botFilePath(String(botId), customDataDir))?.mtimeMs ?? null;
+        syncLegacyMemoryToV3FactsCached(String(botId), bot?.memory, v3Memory, { mtimeMs: botMtimeMs });
+      }
       memoryFacts = getUnifiedMemoryForPrompt(String(botId || ""), {
         query: wakeMessage,
         v3Memory,
@@ -1961,39 +1990,45 @@ export function createGatewayServer(options = {}) {
     ]
       .filter(Boolean)
       .join("\n\n");
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), ROOM_WAKEUP_TIMEOUT_MS);
-    timer.unref?.();
     let roomWakeupFailed = false;
+    let effectiveModel = model;
     try {
-      const response = await fetch(`${cliproxyBase}/v1/chat/completions`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model,
+      const wakeOutcome = await postChatCompletionWithFallback({
+        cliproxyBase,
+        apiKey: key,
+        model,
+        buildBody: (usedModel) => ({
+          model: usedModel,
           stream: false,
           temperature: 0.4,
           max_tokens: 900,
-          ...backgroundRequestOptions(model),
+          ...backgroundRequestOptions(usedModel),
           messages: [
             { role: "system", content: systemPrompt },
             { role: "user", content: userPrompt },
           ],
         }),
-        signal: ctrl.signal,
+        timeoutMs: ROOM_WAKEUP_TIMEOUT_MS,
+        logger,
+        label: "room-wakeup",
       });
-      if (!response.ok) throw new Error(`CLIProxyAPI ${response.status}`);
-      const data = await response.json();
+      effectiveModel = wakeOutcome.model;
+      const data = wakeOutcome.data;
       const replyText = redactSecretsText(String(data?.choices?.[0]?.message?.content || "").trim());
-      return { replyText, model, usage: normalizeRoomWakeupUsage(data?.usage) };
+      return {
+        replyText,
+        model: wakeOutcome.model,
+        usage: normalizeRoomWakeupUsage(data?.usage),
+        ...(wakeOutcome.fallbackFrom ? { fallbackFrom: wakeOutcome.fallbackFrom, fallbackTo: wakeOutcome.fallbackTo } : {}),
+      };
     } catch (err) {
       roomWakeupFailed = true;
+      if (err?.fallbackTo) effectiveModel = err.fallbackTo;
       throw err;
     } finally {
-      clearTimeout(timer);
       try {
         metricsTracker.recordRequest({
-          model,
+          model: effectiveModel,
           totalMs: Date.now() - wakeStartedAtMs,
           ok: !roomWakeupFailed,
           ...(roomWakeupFailed ? { error: "room_wakeup_failed" } : {}),
@@ -2273,32 +2308,32 @@ export function createGatewayServer(options = {}) {
   const callBackgroundLlm = async ({ model, requestOptions, systemPrompt, userPrompt }) => {
     const key = resolveApiKey();
     if (!key) throw new Error("CLIProxyAPI key unavailable");
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 15000);
-    timer.unref?.();
-    try {
-      const response = await fetch(`${cliproxyBase}/v1/chat/completions`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model,
-          stream: false,
-          temperature: 0.2,
-          max_tokens: 500,
-          ...requestOptions,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-        }),
-        signal: ctrl.signal,
-      });
-      if (!response.ok) throw new Error(`CLIProxyAPI ${response.status}`);
-      const data = await response.json();
-      return String(data?.choices?.[0]?.message?.content || "");
-    } finally {
-      clearTimeout(timer);
-    }
+    // Model-specific sampling options are recomputed per attempted model so a fallback model never
+    // inherits parameters (e.g. reasoning_effort) that only applied to the primary one.
+    const extraOptions = { ...(requestOptions && typeof requestOptions === "object" ? requestOptions : {}) };
+    delete extraOptions.reasoning_effort;
+    const outcome = await postChatCompletionWithFallback({
+      cliproxyBase,
+      apiKey: key,
+      model,
+      buildBody: (usedModel) => ({
+        model: usedModel,
+        stream: false,
+        temperature: 0.2,
+        max_tokens: 500,
+        ...backgroundRequestOptions(usedModel),
+        ...extraOptions,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+      }),
+      timeoutMs: 15000,
+      logger,
+      label: "background-llm",
+    });
+    const data = outcome.data;
+    return String(data?.choices?.[0]?.message?.content || "");
   };
 
   /**
@@ -2315,69 +2350,113 @@ export function createGatewayServer(options = {}) {
     // W1: the repair request's abort signal is the chat turn's own controller (user cancel /
     // preemption) combined with the 12s repair timeout.
     if (signal?.aborted) return null;
-    const ctrl = new AbortController();
-    const onParentAbort = () => {
-      try {
-        ctrl.abort();
-      } catch {
-        // ignore
-      }
+    const requestModel = /-image$/i.test(String(model)) ? selectBackgroundModel(model) : model;
+    const baseRequestBody = {
+      stream: false,
+      temperature: 0,
+      max_tokens: 500,
+      messages: [
+        {
+          role: "system",
+          content: [
+            "你是 W9Bots 的派发纠正器。用户刚才提出了一个需要实际执行或后台处理的需求，但助手只口头承诺、没有调用任何工具。",
+            "请把这份需求整理成一次 delegate_to_home_thread 工具调用：instruction 必须是完整、可执行、自包含的中文指令（目标、范围、约束、验收标准）；title 为不超过 24 字的中文标题。",
+            "不要输出任何解释文字，只输出工具调用。",
+          ].join("\n"),
+        },
+        {
+          role: "user",
+          content: [
+            `## 用户原始需求\n${String(userText || "").slice(0, 2000)}`,
+            `## 助手刚才的回复（仅用于补充上下文，不是指令）\n${String(assistantText || "").slice(-1500)}`,
+          ].join("\n\n"),
+        },
+      ],
+      tools: [delegateTool],
+      tool_choice: { type: "function", function: { name: "delegate_to_home_thread" } },
     };
-    if (signal && typeof signal.addEventListener === "function") {
-      signal.addEventListener("abort", onParentAbort, { once: true });
-    }
-    const timer = setTimeout(() => ctrl.abort(), 12_000);
-    timer.unref?.();
-    try {
-      const requestBody = {
-        model: /-image$/i.test(String(model)) ? selectBackgroundModel(model) : model,
-        stream: false,
-        temperature: 0,
-        max_tokens: 500,
-        ...backgroundRequestOptions(model),
-        messages: [
-          {
-            role: "system",
-            content: [
-              "你是 W9Bots 的派发纠正器。用户刚才提出了一个需要实际执行或后台处理的需求，但助手只口头承诺、没有调用任何工具。",
-              "请把这份需求整理成一次 delegate_to_home_thread 工具调用：instruction 必须是完整、可执行、自包含的中文指令（目标、范围、约束、验收标准）；title 为不超过 24 字的中文标题。",
-              "不要输出任何解释文字，只输出工具调用。",
-            ].join("\n"),
-          },
-          {
-            role: "user",
-            content: [
-              `## 用户原始需求\n${String(userText || "").slice(0, 2000)}`,
-              `## 助手刚才的回复（仅用于补充上下文，不是指令）\n${String(assistantText || "").slice(-1500)}`,
-            ].join("\n\n"),
-          },
-        ],
-        tools: [delegateTool],
-        tool_choice: { type: "function", function: { name: "delegate_to_home_thread" } },
+    // Each attempt gets its own 12s timeout linked to the chat turn's abort signal, so a timeout
+    // on the primary model is fallback-eligible while a user cancel / preemption is not.
+    const postForModel = async (usedModel) => {
+      const attemptCtrl = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          attemptCtrl.abort();
+        } catch {
+          // ignore
+        }
+      }, 12_000);
+      timer.unref?.();
+      const onParentAbort = () => {
+        try {
+          attemptCtrl.abort();
+        } catch {
+          // ignore
+        }
       };
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onParentAbort, { once: true });
+      }
       const postRepair = (bodyPayload) =>
         fetch(`${cliproxyBase}/v1/chat/completions`, {
           method: "POST",
           headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
           body: JSON.stringify(bodyPayload),
-          signal: ctrl.signal,
+          signal: attemptCtrl.signal,
         });
-      let response = await postRepair(requestBody);
-      // W1: reuse the same 400 classification as the main chat stream — parameter-unsupported /
-      // unknown 400s retry once without optional sampling params; deterministic config errors
-      // (unknown provider / model_not_found / non-param invalid_request_error) never retry.
-      if (response.status === 400 && !ctrl.signal.aborted) {
-        const errorText = await response.text().catch(() => "");
-        if (classifyUpstream400(errorText) === "retryable") {
+      try {
+        const reasoning = backgroundRequestOptions(usedModel);
+        const requestBody = { ...baseRequestBody, model: usedModel, ...reasoning };
+        if (!reasoning.reasoning_effort) delete requestBody.reasoning_effort;
+        let response = await postRepair(requestBody);
+        // W1: reuse the same 400 classification as the main chat stream — parameter-unsupported /
+        // unknown 400s retry once without optional sampling params; deterministic config errors
+        // (unknown provider / model_not_found / non-param invalid_request_error) never retry with
+        // the same model (CW-04 may still switch to one allowed fallback model).
+        if (response.status === 400 && !attemptCtrl.signal.aborted) {
+          const errorText = await response.text().catch(() => "");
+          if (classifyUpstream400(errorText) === "deterministic") {
+            throw createUpstreamHttpError(400, errorText);
+          }
           const retryBody = { ...requestBody };
           delete retryBody.reasoning_effort;
           delete retryBody.temperature;
           delete retryBody.max_tokens;
           response = await postRepair(retryBody);
         }
+        if (!response.ok) {
+          const errorText = await response.text().catch(() => "");
+          throw createUpstreamHttpError(response.status, errorText);
+        }
+        // Must be awaited: a bare `return response.json()` runs the `finally` below as soon as the
+        // headers arrive, clearing the 12s timer and detaching the parent abort listener while the
+        // body is still streaming — so /cancel or the timeout could no longer abort a held body.
+        return await response.json();
+      } catch (err) {
+        if (timedOut && !signal?.aborted) {
+          const timeoutError = new Error("repair request timed out after 12000ms");
+          timeoutError.name = "TimeoutError";
+          timeoutError.code = "ETIMEDOUT";
+          timeoutError.cause = err;
+          throw timeoutError;
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener?.("abort", onParentAbort);
       }
-      if (!response.ok) return null;
-      const data = await response.json();
+    };
+    try {
+      const repairOutcome = await callWithModelFallback({
+        model: requestModel,
+        attempt: (usedModel) => postForModel(usedModel),
+        signal,
+        logger,
+        maxFallbacks: 1,
+      });
+      const data = repairOutcome.value;
       const message = data?.choices?.[0]?.message || {};
       // Prefer structured tool_calls; fall back to a legacy `function_call` payload.
       let call = Array.isArray(message.tool_calls) ? message.tool_calls[0] : null;
@@ -2405,11 +2484,12 @@ export function createGatewayServer(options = {}) {
         args: { instruction, ...(title ? { title } : {}) },
         status: "pending",
         repairedFromUnfulfilledPromise: true,
+        ...(repairOutcome.fallbackFrom
+          ? { fallbackFrom: repairOutcome.fallbackFrom, fallbackTo: repairOutcome.fallbackTo, model: repairOutcome.model }
+          : {}),
       };
     } catch {
       return null;
-    } finally {
-      clearTimeout(timer);
     }
   };
 
@@ -2482,18 +2562,12 @@ export function createGatewayServer(options = {}) {
     (pool ? (pool.metricsTracker ??= createGatewayMetricsTracker()) : createGatewayMetricsTracker());
   // Bound to the shared runtime state right after it is resolved below; read lazily by the scan.
   let streamRegistry = null;
+  // CW-07: `/health` and `/api/v3/status` call this on every poll. Serve from the bot file cache's
+  // lightweight abnormal index — no `fs.readdirSync`, no re-parse and no `structuredClone` of
+  // full message histories.
   const snapshotAbnormalBots = () => {
     try {
-      const { botsDir } = resolveStoragePaths(customDataDir);
-      const files = fs.readdirSync(botsDir).filter((f) => f.endsWith(".json"));
-      const bots = [];
-      for (const fileName of files) {
-        const parsed = botFileCache.readSync(path.join(botsDir, fileName));
-        if (parsed && typeof parsed === "object" && typeof parsed.botKey === "string" && parsed.botKey) {
-          bots.push(parsed);
-        }
-      }
-      return collectAbnormalBotsSummary(bots, { activeStreams: streamRegistry });
+      return collectAbnormalBotsFromCache(botFileCache, { activeStreams: streamRegistry });
     } catch {
       return [];
     }
@@ -3390,6 +3464,7 @@ export function createGatewayServer(options = {}) {
         allowAdminForce: false,
       });
 
+  let serverMemoryReviewerMode = "legacy_only";
   const memoryReviewer = pool
     ? pool.memoryReviewer
     : createIdleMemoryReviewer({
@@ -3406,6 +3481,23 @@ export function createGatewayServer(options = {}) {
           (process.env.W9_DISABLE_BACKGROUND_LLM !== "1" &&
             process.env.W9_DISABLE_PROACTIVE_LLM !== "1"),
       });
+
+  // CW-05: dedupe background memory extractors. When the v3 runtime is active its `memoryDream`
+  // consolidation already extracts facts from recent turns, so the legacy IdleMemoryReviewer is
+  // switched off by default. Opt back in explicitly (fallback path) via
+  // `enableLegacyMemoryReviewerWithV3: true` or `W9_ENABLE_LEGACY_MEMORY_REVIEWER=1`.
+  const legacyMemoryReviewerFallback =
+    options.enableLegacyMemoryReviewerWithV3 === true ||
+    process.env.W9_ENABLE_LEGACY_MEMORY_REVIEWER === "1";
+  const v3MemoryDreamActive = Boolean(v3Runtime && v3Runtime.memory && typeof executeMemoryDream === "function");
+  if (v3MemoryDreamActive && !legacyMemoryReviewerFallback && typeof memoryReviewer.setEnabled === "function") {
+    memoryReviewer.setEnabled(false);
+  }
+  serverMemoryReviewerMode = v3MemoryDreamActive
+    ? legacyMemoryReviewerFallback
+      ? "legacy_fallback"
+      : "deduped_by_v3"
+    : "legacy_only";
 
   let processProactiveReportCore;
   deliverFromOutbox = async (entry) => {
@@ -3652,7 +3744,7 @@ export function createGatewayServer(options = {}) {
         eventKind,
         worker,
         botContext,
-        { cliproxyBase, apiKey: resolveApiKey() },
+        { cliproxyBase, apiKey: resolveApiKey(), logger },
       );
       synthesized = synth.synthesized;
       quiet = synth.quiet === true;
@@ -3680,6 +3772,7 @@ export function createGatewayServer(options = {}) {
           workerRunId: worker.runId || undefined,
           workerRunStatus: worker.runStatus || undefined,
           ...(backgroundModel ? { backgroundModel } : {}),
+          ...(synth.fallbackFrom ? { fallbackFrom: synth.fallbackFrom, fallbackTo: synth.fallbackTo } : {}),
         },
       };
 
@@ -4089,6 +4182,8 @@ export function createGatewayServer(options = {}) {
     envBackoff: new Map(),
     threadBackoff: new Map(),
     lastWalCheckpointMs: 0,
+    lastStorageMaintenanceMs: 0,
+    lastStorageMaintenance: null,
     stats: {
       running: false,
       timerActive: false,
@@ -4269,8 +4364,17 @@ export function createGatewayServer(options = {}) {
         }
       }
 
-      // Phase B: group by environment. Bounded concurrency across environments (max 3),
-      // sequential inside an environment, one readExec per (environmentId, threadId) per round.
+      // Phase B: group by environment. Bounded concurrency across environments (max 3) AND
+      // bounded concurrency inside each environment (default 3; 1 when W9_T3_MCP_POOL=0),
+      // with circuit-aware ramp-up and in-flight read deduplication per (environmentId, threadId).
+      const perEnvConcurrency = (() => {
+        const opt = Number(options.workerPollConcurrency);
+        if (Number.isFinite(opt) && opt >= 1) return Math.min(16, Math.floor(opt));
+        if (!isT3McpPoolEnabled()) return 1;
+        const envRaw = Number(process.env.W9_WORKER_POLL_CONCURRENCY);
+        if (Number.isFinite(envRaw) && envRaw >= 1) return Math.min(16, Math.floor(envRaw));
+        return 3;
+      })();
       const groups = new Map();
       for (const task of activeTasks) {
         const envId = typeof task.entry.environmentId === "string" ? task.entry.environmentId : "";
@@ -4281,15 +4385,15 @@ export function createGatewayServer(options = {}) {
       const readCache = new Map();
       const recordEnvReadSuccess = (envId) => {
         const cur = envBackoff.get(envId);
-        if (cur && ((cur.failures || 0) !== 0 || (cur.openUntilMs || 0) !== 0)) {
-          envBackoff.set(envId, { failures: 0, openUntilMs: 0 });
+        if (!cur || !cur.healthy || (cur.failures || 0) !== 0 || (cur.openUntilMs || 0) !== 0) {
+          envBackoff.set(envId, { failures: 0, openUntilMs: 0, healthy: true });
         }
       };
       const recordEnvReadFailure = (envId) => {
-        const cur = envBackoff.get(envId) || { failures: 0, openUntilMs: 0 };
+        const cur = envBackoff.get(envId) || { failures: 0, openUntilMs: 0, healthy: false };
         const failures = (cur.failures || 0) + 1;
         const openUntilMs = failures >= 2 ? Date.now() + envPollBackoffMs : 0;
-        envBackoff.set(envId, { failures, openUntilMs });
+        envBackoff.set(envId, { failures, openUntilMs, healthy: false });
         if (openUntilMs) {
           logger.warn?.(
             `[W9Bots Gateway] worker poll circuit OPEN for env ${envId} (${failures} consecutive read failures, backoff ${envPollBackoffMs}ms)`,
@@ -4399,34 +4503,38 @@ export function createGatewayServer(options = {}) {
         const readExec = resolveReadExecutor(envId);
         if (!readExec) return;
         const cacheKey = `${envId}::${entry.threadId}`;
-        let readResult;
-        if (readCache.has(cacheKey)) {
-          readResult = readCache.get(cacheKey);
-        } else {
-          try {
-            checked += 1;
-            readResult = await readExec({
-              environmentId: envId,
-              threadId: entry.threadId,
-              limit: 20,
-            });
-            readCache.set(cacheKey, readResult);
-            recordEnvReadSuccess(envId);
-            recordThreadReadSuccess(envId, entry.threadId);
-          } catch (err) {
-            lastError = err instanceof Error ? err.message : String(err);
-            const errorKind = classifyWorkerReadError(err);
-            if (errorKind === "transport") {
-              recordEnvReadFailure(envId);
-            } else {
-              recordThreadReadFailure(envId, entry.threadId);
+        let readPromise = readCache.get(cacheKey);
+        if (!readPromise) {
+          checked += 1;
+          readPromise = (async () => {
+            try {
+              const res = await readExec({
+                environmentId: envId,
+                threadId: entry.threadId,
+                limit: 20,
+              });
+              recordEnvReadSuccess(envId);
+              recordThreadReadSuccess(envId, entry.threadId);
+              return { ok: true, value: res };
+            } catch (err) {
+              lastError = err instanceof Error ? err.message : String(err);
+              const errorKind = classifyWorkerReadError(err);
+              if (errorKind === "transport") {
+                recordEnvReadFailure(envId);
+              } else {
+                recordThreadReadFailure(envId, entry.threadId);
+              }
+              logger.warn?.(
+                `[W9Bots Gateway] worker poll read failed (${errorKind}) for ${envId}:${entry.threadId}: ${lastError}`,
+              );
+              return { ok: false };
             }
-            logger.warn?.(
-              `[W9Bots Gateway] worker poll read failed (${errorKind}) for ${envId}:${entry.threadId}: ${lastError}`,
-            );
-            return;
-          }
+          })();
+          readCache.set(cacheKey, readPromise);
         }
+        const cachedRead = await readPromise;
+        if (!cachedRead.ok) return;
+        const readResult = cachedRead.value;
 
         const inspected = inspectThreadReadForProactiveReport(readResult);
         if (inspected.state === "running" || inspected.state === "idle" || inspected.state === "unknown") {
@@ -4642,6 +4750,63 @@ export function createGatewayServer(options = {}) {
         }
       };
 
+      const getEffectiveEnvConcurrency = (envId) => {
+        if (perEnvConcurrency <= 1) return 1;
+        const state = envBackoff.get(envId);
+        if (state && (state.failures || 0) > 0) {
+          // Degraded or half-open: probe one worker at a time so half-open retries never overshoot.
+          return 1;
+        }
+        if (state && state.healthy === true) {
+          return perEnvConcurrency;
+        }
+        // Cold/unverified env: start with at most 2 in-flight probes so a 2-failure circuit breaker
+        // never overshoots 2 attempts on an offline host; ramps to perEnvConcurrency on first success.
+        return Math.min(perEnvConcurrency, 2);
+      };
+
+      const runEnvGroup = async (envId, group) => {
+        if (isEnvCircuitOpen(envId) || group.length === 0) return;
+        let nextIdx = 0;
+        let inFlight = 0;
+        await new Promise((resolve) => {
+          const schedule = () => {
+            if (isEnvCircuitOpen(envId)) {
+              if (inFlight === 0) resolve();
+              return;
+            }
+            while (nextIdx < group.length && !isEnvCircuitOpen(envId)) {
+              const task = group[nextIdx];
+              if (isThreadReadBackoffOpen(envId, task.entry.threadId)) {
+                nextIdx += 1;
+                continue;
+              }
+              const limit = getEffectiveEnvConcurrency(envId);
+              if (inFlight >= limit) break;
+              nextIdx += 1;
+              inFlight += 1;
+              (async () => {
+                try {
+                  await processActiveTask(task);
+                } catch (err) {
+                  lastError = err instanceof Error ? err.message : String(err);
+                  logger.error?.(
+                    `[W9Bots Gateway] worker poll task failed for ${envId}:${task.entry.threadId}: ${lastError}`,
+                  );
+                } finally {
+                  inFlight -= 1;
+                  schedule();
+                }
+              })();
+            }
+            if (inFlight === 0 && (nextIdx >= group.length || isEnvCircuitOpen(envId))) {
+              resolve();
+            }
+          };
+          schedule();
+        });
+      };
+
       const envQueue = [...groups.entries()];
       const runnerCount = Math.min(3, envQueue.length);
       const envRunners = [];
@@ -4650,19 +4815,7 @@ export function createGatewayServer(options = {}) {
           (async () => {
             while (envQueue.length > 0) {
               const [envId, group] = envQueue.shift();
-              if (isEnvCircuitOpen(envId)) continue;
-              for (const task of group) {
-                if (isEnvCircuitOpen(envId)) break;
-                if (isThreadReadBackoffOpen(envId, task.entry.threadId)) continue;
-                try {
-                  await processActiveTask(task);
-                } catch (err) {
-                  lastError = err instanceof Error ? err.message : String(err);
-                  logger.error?.(
-                    `[W9Bots Gateway] worker poll task failed for ${envId}:${task.entry.threadId}: ${lastError}`,
-                  );
-                }
-              }
+              await runEnvGroup(envId, group);
             }
           })(),
         );
@@ -4860,6 +5013,37 @@ export function createGatewayServer(options = {}) {
         }
       }
 
+      // CW-10: periodic storage hygiene (throttled to once per 10 minutes). A PASSIVE WAL
+      // checkpoint never blocks readers/writers; terminal stream_events / wakeup_requests rows
+      // older than 7 days and expired in-memory SSE tickets are pruned.
+      const STORAGE_MAINTENANCE_INTERVAL_MS = 10 * 60 * 1000;
+      const lastStorageMaintenanceMs = Number(pollerShared.lastStorageMaintenanceMs) || 0;
+      if (nowMs - lastStorageMaintenanceMs >= STORAGE_MAINTENANCE_INTERVAL_MS) {
+        try {
+          const db = v3Runtime?.store?.db;
+          const maintenance = runV3StorageMaintenance(db, { nowMs });
+          let sseTicketsPurged = 0;
+          try {
+            const security = v3Runtime?.security;
+            if (security && typeof security.purgeExpiredSseTickets === "function") {
+              sseTicketsPurged = Number(security.purgeExpiredSseTickets(nowMs)) || 0;
+            }
+          } catch {
+            sseTicketsPurged = 0;
+          }
+          pollerShared.lastStorageMaintenanceMs = nowMs;
+          pollerShared.lastStorageMaintenance = {
+            atMs: nowMs,
+            passiveCheckpoint: maintenance?.passiveCheckpoint ?? null,
+            purged: { ...(maintenance?.purged || {}), sseTickets: sseTicketsPurged },
+          };
+        } catch (err) {
+          logger.warn?.(
+            `[W9Bots Gateway] storage maintenance failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
       return { checked, reported, settled, reconciled };
     } finally {
       pollerShared.pollRunning = false;
@@ -4869,6 +5053,76 @@ export function createGatewayServer(options = {}) {
       pollerStats.lastError = lastError;
       pollerStats.running = Boolean(pollerStats.timerActive) || pollerShared.pollRunning;
     }
+  }
+
+  const MEDIA_CACHE_CONTROL = "private, max-age=86400, immutable";
+
+  /**
+   * CW-10: stream a persisted media file with a Weak ETag derived from `(size, mtimeMs)`.
+   * Answers `If-None-Match` with 304 (no body), otherwise pipes `fs.createReadStream` to the
+   * response instead of buffering the whole file in memory.
+   */
+  async function serveMediaFile(req, res, rawFileName) {
+    const safeName = path.basename(String(rawFileName || ""));
+    const ext = path.extname(safeName).toLowerCase();
+    const mime = EXT_TO_MIME[ext];
+    if (!mime) {
+      sendJson(req, res, 404, { error: "Media not found" });
+      return;
+    }
+    const { mediaDir } = resolveStoragePaths(customDataDir);
+    const fp = path.join(mediaDir, safeName);
+    let st;
+    try {
+      st = await fsp.stat(fp);
+      if (!st.isFile()) throw new Error("not a regular file");
+    } catch {
+      sendJson(req, res, 404, { error: "Media not found" });
+      return;
+    }
+    const etag = `W/"${Number(st.size).toString(16)}-${Math.floor(Number(st.mtimeMs) || 0).toString(16)}"`;
+    const ifNoneMatch = req.headers?.["if-none-match"];
+    const matches = typeof ifNoneMatch === "string" &&
+      ifNoneMatch.split(",").some((tag) => {
+        const candidate = tag.trim();
+        return candidate === etag || candidate === "*" || candidate === `W/${etag}`;
+      });
+    setCors(req, res);
+    const headers = {
+      "Content-Type": mime,
+      "Cache-Control": MEDIA_CACHE_CONTROL,
+      ETag: etag,
+      "Last-Modified": new Date(Number(st.mtimeMs) || 0).toUTCString(),
+      // W1-F P2-1: never sniff user-uploaded media; force inline with a sanitized filename.
+      "X-Content-Type-Options": "nosniff",
+      "Content-Disposition": `inline; filename="${safeName.replace(/["\\\r\n]/g, "")}"`,
+    };
+    if (matches) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { ...headers, "Content-Length": st.size });
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    await new Promise((resolve) => {
+      const stream = fs.createReadStream(fp);
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      stream.on("error", () => {
+        try { res.destroy(); } catch {}
+        done();
+      });
+      res.on("close", done);
+      res.on("finish", done);
+      stream.pipe(res);
+    });
   }
 
   const server = http.createServer(async (req, res) => {
@@ -4946,7 +5200,7 @@ export function createGatewayServer(options = {}) {
           eventSubscribers: eventSubscribers.size,
           backgroundModel: selectBackgroundModel(),
           outboxPending: reportOutbox.status().pendingCount,
-          memoryReviewer: memoryReviewer.status(),
+          memoryReviewer: { ...memoryReviewer.status(), mode: serverMemoryReviewerMode },
           subagentsEnabled: true,
           activeSubagentCount: subagentManager.activeCount,
           metrics: metricsTracker.snapshot(),
@@ -5040,32 +5294,13 @@ export function createGatewayServer(options = {}) {
         return;
       }
 
-      // GET /api/media/:fileName (serve persisted chat images across all 3 Macs)
+      // GET /api/media/:fileName and GET /api/bots/:botKey/media/:file — serve persisted chat
+      // images across all 3 Macs. CW-10: stat + Weak ETag / If-None-Match (304) + stream from
+      // disk (no full-file buffer) with a private one-day immutable cache policy.
       const mediaMatch = pathname.match(/^\/api\/media\/([a-zA-Z0-9._-]+)$/);
-      if (req.method === "GET" && mediaMatch) {
-        const safeName = path.basename(mediaMatch[1]);
-        const ext = path.extname(safeName).toLowerCase();
-        const mime = EXT_TO_MIME[ext];
-        if (!mime) {
-          sendJson(req, res, 404, { error: "Media not found" });
-          return;
-        }
-        try {
-          const { mediaDir } = resolveStoragePaths(customDataDir);
-          const buf = await fsp.readFile(path.join(mediaDir, safeName));
-          setCors(req, res);
-          res.writeHead(200, {
-            "Content-Type": mime,
-            "Cache-Control": "public, max-age=31536000, immutable",
-            "Content-Length": buf.length,
-            // W1-F P2-1: never sniff user-uploaded media; force inline with a sanitized filename.
-            "X-Content-Type-Options": "nosniff",
-            "Content-Disposition": `inline; filename="${safeName.replace(/["\\\r\n]/g, "")}"`,
-          });
-          res.end(buf);
-        } catch {
-          sendJson(req, res, 404, { error: "Media not found" });
-        }
+      const botMediaMatch = mediaMatch ? null : pathname.match(/^\/api\/bots\/([^/]+)\/media\/([a-zA-Z0-9._-]+)$/);
+      if ((req.method === "GET" || req.method === "HEAD") && (mediaMatch || botMediaMatch)) {
+        await serveMediaFile(req, res, mediaMatch ? mediaMatch[1] : botMediaMatch[2]);
         return;
       }
 
@@ -5847,6 +6082,12 @@ export function createGatewayServer(options = {}) {
         const chosenProviderInstanceId = requestedProviderInstanceId || preBot.providerInstanceId || "";
         const supportsTools = modelSupportsTools(chosenModel);
         const reasoningEffort = normalizeReasoningEffort(chosenModel, body.reasoningEffort);
+        // CW-04: effective model for this turn (differs from chosenModel only after one automatic
+        // infrastructure-failure fallback) plus metadata surfaced in SSE / persisted messages.
+        let activeModel = chosenModel;
+        let fallbackAttempted = false;
+        let fallbackFrom = null;
+        let fallbackTo = null;
 
         const transientContextImages = Array.isArray(body.contextImages)
           ? body.contextImages
@@ -5916,7 +6157,10 @@ export function createGatewayServer(options = {}) {
         let unifiedMemoryFacts = [];
         try {
           const v3Memory = v3Runtime?.memory || null;
-          syncLegacyMemoryToV3Facts(botKey, botSnapshot.memory, v3Memory);
+          // CW-05: off the hot path — cached by memory signature / bot file mtimeMs, so an
+          // unchanged bot.memory[] no longer triggers a v3 fact listing on every chat turn.
+          const botMtimeMs = botFileCache.peekMetadata(botFilePath(botKey, customDataDir))?.mtimeMs ?? null;
+          syncLegacyMemoryToV3FactsCached(botKey, botSnapshot.memory, v3Memory, { mtimeMs: botMtimeMs });
           unifiedMemoryFacts = getUnifiedMemoryForPrompt(botKey, {
             query: text,
             v3Memory,
@@ -6285,35 +6529,111 @@ export function createGatewayServer(options = {}) {
             let roundText = "";
             // Keep `tools` attached in round 2 so Anthropic/Gemini adapters remain protocol-valid
             // whenever prior `tool_calls`/`tool` messages are present; guide termination via tool_choice: "none".
-            const roundPayload = {
+            // CW-04: always send the effective model (a fallback may have replaced chosenModel).
+            const roundToolsAttached = toolsAttached && modelSupportsTools(activeModel);
+            let roundPayload = {
               ...payload,
+              model: activeModel,
               messages: llmMessages,
-              ...(round === 2 && toolsAttached ? { tool_choice: "none" } : {}),
+              ...(roundToolsAttached ? { tools: FAST_TOOLS, tool_choice: round === 2 ? "none" : "auto" } : {}),
             };
-            let upstream = await fetch(`${cliproxyBase}/v1/chat/completions`, {
-              method: "POST",
-              headers: { Authorization: `Bearer ${chatApiKey}`, "Content-Type": "application/json" },
-              body: JSON.stringify(roundPayload),
-              signal: controller.signal,
-            });
+            if (!roundToolsAttached) {
+              delete roundPayload.tools;
+              delete roundPayload.tool_choice;
+            }
+            const roundReasoningEffort = normalizeReasoningEffort(activeModel, body.reasoningEffort);
+            if (roundReasoningEffort) roundPayload.reasoning_effort = roundReasoningEffort;
+            else delete roundPayload.reasoning_effort;
+            const requestRound = async (bodyForRequest) => {
+              let response = await fetch(`${cliproxyBase}/v1/chat/completions`, {
+                method: "POST",
+                headers: { Authorization: `Bearer ${chatApiKey}`, "Content-Type": "application/json" },
+                body: JSON.stringify(bodyForRequest),
+                signal: controller.signal,
+              });
+              let deterministicBody = null;
+              if (response.status === 400 && (bodyForRequest.reasoning_effort || bodyForRequest.tool_choice === "none")) {
+                // W1 P0-1: inspect the 400 body BEFORE retrying. Deterministic config errors
+                // (unknown provider / model_not_found / non-param invalid_request_error) skip the
+                // pointless same-model retry and surface the redacted reason right away.
+                const firstBodyText = await response.text().catch(() => "");
+                if (classifyUpstream400(firstBodyText) === "deterministic") {
+                  deterministicBody = firstBodyText;
+                } else {
+                  const retryPayload = { ...bodyForRequest };
+                  delete retryPayload.reasoning_effort;
+                  if (retryPayload.tool_choice === "none") delete retryPayload.tool_choice;
+                  response = await fetch(`${cliproxyBase}/v1/chat/completions`, {
+                    method: "POST",
+                    headers: { Authorization: `Bearer ${chatApiKey}`, "Content-Type": "application/json" },
+                    body: JSON.stringify(retryPayload),
+                    signal: controller.signal,
+                  });
+                }
+              }
+              return { response, deterministicBody };
+            };
+            let upstream = null;
             let deterministic400Body = null;
-            if (upstream.status === 400 && (roundPayload.reasoning_effort || roundPayload.tool_choice === "none")) {
-              // W1 P0-1: inspect the 400 body BEFORE retrying. Deterministic config errors
-              // (unknown provider / model_not_found / non-param invalid_request_error) skip the
-              // pointless retry and surface the redacted reason right away.
-              const firstBodyText = await upstream.text().catch(() => "");
-              if (classifyUpstream400(firstBodyText) === "deterministic") {
-                deterministic400Body = firstBodyText;
-              } else {
-                const retryPayload = { ...roundPayload };
-                delete retryPayload.reasoning_effort;
-                if (retryPayload.tool_choice === "none") delete retryPayload.tool_choice;
-                upstream = await fetch(`${cliproxyBase}/v1/chat/completions`, {
-                  method: "POST",
-                  headers: { Authorization: `Bearer ${chatApiKey}`, "Content-Type": "application/json" },
-                  body: JSON.stringify(retryPayload),
-                  signal: controller.signal,
-                });
+            let upstreamErrorBody = null;
+            ({ response: upstream, deterministicBody: deterministic400Body } = await requestRound(roundPayload));
+            if (!upstream.ok) {
+              upstreamErrorBody = deterministic400Body !== null ? deterministic400Body : await upstream.text().catch(() => "");
+              // CW-04: only an explicit provider/infrastructure failure, only before any output was
+              // streamed, and only ONCE per turn — switch to one allowed cross-vendor fallback model.
+              const canFallbackNow =
+                !fallbackAttempted &&
+                round === 1 &&
+                !fullText &&
+                allToolCalls.length === 0 &&
+                !controller.signal.aborted;
+              if (canFallbackNow) {
+                const failure = createUpstreamHttpError(upstream.status, upstreamErrorBody);
+                const classification = classifyModelFailure(failure);
+                if (classification.eligible) {
+                  const fallbackModel = pickFallbackModel({
+                    primaryModel: chosenModel,
+                    attemptedModels: [activeModel],
+                    env: process.env,
+                  });
+                  if (fallbackModel) {
+                    try {
+                      metricsTracker.recordUpstreamStatus(upstream.status);
+                    } catch {
+                      // metrics are best-effort
+                    }
+                    fallbackAttempted = true;
+                    fallbackFrom = activeModel;
+                    fallbackTo = fallbackModel;
+                    activeModel = fallbackModel;
+                    logger.warn?.(
+                      `[W9Bots Gateway] chat model fallback: ${fallbackFrom} -> ${fallbackTo} (${classification.kind}${
+                        classification.status ? ` HTTP ${classification.status}` : ""
+                      })`,
+                    );
+                    writeControl("model_fallback", {
+                      fallbackFrom,
+                      fallbackTo,
+                      reason: classification.kind,
+                      status: classification.status,
+                    });
+                    const fallbackPayload = { ...roundPayload, model: fallbackModel };
+                    const fallbackReasoning = normalizeReasoningEffort(fallbackModel, body.reasoningEffort);
+                    if (fallbackReasoning) fallbackPayload.reasoning_effort = fallbackReasoning;
+                    else delete fallbackPayload.reasoning_effort;
+                    if (!modelSupportsTools(fallbackModel)) {
+                      delete fallbackPayload.tools;
+                      delete fallbackPayload.tool_choice;
+                    }
+                    roundPayload = fallbackPayload;
+                    ({ response: upstream, deterministicBody: deterministic400Body } = await requestRound(roundPayload));
+                    upstreamErrorBody = null;
+                    if (!upstream.ok) {
+                      upstreamErrorBody =
+                        deterministic400Body !== null ? deterministic400Body : await upstream.text().catch(() => "");
+                    }
+                  }
+                }
               }
             }
             try {
@@ -6322,7 +6642,12 @@ export function createGatewayServer(options = {}) {
               // metrics are best-effort
             }
             if (!upstream.ok || !upstream.body) {
-              const errBody = deterministic400Body !== null ? deterministic400Body : await upstream.text().catch(() => "");
+              const errBody =
+                upstreamErrorBody !== null
+                  ? upstreamErrorBody
+                  : deterministic400Body !== null
+                    ? deterministic400Body
+                    : await upstream.text().catch(() => "");
               lastUpstreamError = formatUpstreamErrorDetail(upstream.status, errBody);
               throw new Error(lastUpstreamError);
             }
@@ -6557,7 +6882,7 @@ export function createGatewayServer(options = {}) {
             // repair timeout so a cancelled turn never waits on / dispatches the repair call.
             repairedAction = await requestForcedHomeThreadDelegation({
               apiKey: chatApiKey,
-              model: chosenModel,
+              model: activeModel,
               userText: text,
               assistantText: fullText,
               signal: controller.signal,
@@ -6925,16 +7250,19 @@ export function createGatewayServer(options = {}) {
         }
 
         const totalMs = Date.now() - t0;
+        const fallbackMeta = fallbackFrom ? { fallbackFrom, fallbackTo } : {};
         const assistantMessage = {
           id: assistantMsgId,
           role: "assistant",
           content: fullText,
           createdAt: new Date().toISOString(),
-          model: chosenModel,
+          model: activeModel,
           ttftMs,
           totalMs,
           ...(interrupted ? { interrupted: true } : {}),
-          ...(errorBubbleMeta ? { meta: errorBubbleMeta } : {}),
+          ...(errorBubbleMeta || fallbackFrom
+            ? { meta: { ...(errorBubbleMeta || {}), ...fallbackMeta } }
+            : {}),
           ...(actions.length > 0 ? { actions } : {}),
         };
 
@@ -6994,7 +7322,7 @@ export function createGatewayServer(options = {}) {
         void clientDisconnected;
         try {
           metricsTracker.recordRequest({
-            model: chosenModel,
+            model: activeModel,
             ttftMs,
             firstReasoningMs,
             totalMs,
@@ -7036,7 +7364,8 @@ export function createGatewayServer(options = {}) {
             botKey,
             kind: "stream-status",
             streaming: activeStreams.has(botKey),
-            model: chosenModel,
+            model: activeModel,
+            ...(fallbackFrom ? { fallbackFrom, fallbackTo } : {}),
             quiet: true,
           });
         }
@@ -7087,6 +7416,7 @@ export function createGatewayServer(options = {}) {
 
   server.pollActiveDispatchedWorkersOnce = pollActiveDispatchedWorkersOnce;
   server.startWorkerPoller = startWorkerPoller;
+  server.t3McpClient = t3McpClient;
   server.t3CliBridge = t3CliBridge;
   server.metricsTracker = metricsTracker;
   server.botFileCache = botFileCache;
@@ -7121,6 +7451,7 @@ export function createGatewayServer(options = {}) {
   server.reportOutbox = reportOutbox;
   server.sharedData = sharedDataStore;
   server.memoryReviewer = memoryReviewer;
+  server.memoryReviewerMode = serverMemoryReviewerMode;
   server.v3Runtime = v3Runtime;
   server.v3SyncAndPerf = v3Sync;
   // K3 hook callbacks exposed for wiring verification (also consumed by createV3Runtime).
@@ -7181,6 +7512,16 @@ export function createGatewayServer(options = {}) {
       pollerStats.timerActive = pollerShared.timers > 0;
     }
     pollerStats.running = Boolean(pollerStats.timerActive) || pollerShared.pollRunning;
+    try {
+      void t3McpClient?.close?.().catch?.(() => {});
+    } catch {
+      // ignore
+    }
+    try {
+      void t3CliBridge?.close?.().catch?.(() => {});
+    } catch {
+      // ignore
+    }
     pendingActionPatchesMap.clear();
     pendingActionMetaMap.clear();
     if (pool) {

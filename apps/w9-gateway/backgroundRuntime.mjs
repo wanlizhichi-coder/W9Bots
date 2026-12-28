@@ -264,21 +264,78 @@ const DISALLOWED_MODELS = new Set([
   "fable-5.2",
   "fable",
 ]);
+/** Env var that extends the built-in disallowed-model list (comma separated). */
+export const DISALLOWED_MODELS_ENV = "W9_DISALLOWED_MODELS";
 
-/** Match the gateway's model policy, including provider-qualified and spacing/separator variants. */
-export function isDisallowedModel(model) {
+function canonicalModelToken(value) {
+  return String(value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_.-]+/g, "");
+}
+
+function parseModelListEnv(value) {
+  if (Array.isArray(value)) {
+    return value.filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean);
+  }
+  if (typeof value !== "string") return [];
+  return value.split(",").map((item) => item.trim()).filter(Boolean);
+}
+
+/**
+ * Match the gateway's model policy, including provider-qualified and spacing/separator variants.
+ * `opts.env` (defaults to process.env) may extend the built-in denylist via `W9_DISALLOWED_MODELS`.
+ */
+export function isDisallowedModel(model, opts = {}) {
   if (!model || typeof model !== "string") return false;
   const normalized = model.trim().toLowerCase();
   const base = normalized.includes("/") ? normalized.split("/").at(-1) : normalized;
-  const canonical = base.replace(/[\s_.-]+/g, "");
-  return (
+  const canonical = canonicalModelToken(base);
+  if (
     DISALLOWED_MODELS.has(normalized) ||
     DISALLOWED_MODELS.has(base) ||
     base.startsWith("claude-fable-5-2") ||
     base.startsWith("claude-fable-5.2") ||
     canonical === "fable" ||
     canonical.includes("fable52")
-  );
+  ) {
+    return true;
+  }
+  const env = opts && opts.env && typeof opts.env === "object" ? opts.env : process.env;
+  const extraRaw = env && Object.prototype.hasOwnProperty.call(env, DISALLOWED_MODELS_ENV)
+    ? env[DISALLOWED_MODELS_ENV]
+    : process.env[DISALLOWED_MODELS_ENV];
+  for (const entry of parseModelListEnv(extraRaw)) {
+    const entryNormalized = entry.toLowerCase();
+    const entryBase = entryNormalized.includes("/") ? entryNormalized.split("/").at(-1) : entryNormalized;
+    const entryCanonical = canonicalModelToken(entryBase);
+    if (!entryCanonical) continue;
+    if (
+      normalized === entryNormalized ||
+      base === entryBase ||
+      base.startsWith(entryBase) ||
+      canonical === entryCanonical ||
+      canonical.startsWith(entryCanonical)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolve the default background model. `W9_DEFAULT_BACKGROUND_MODEL` can override the built-in
+ * default (e.g. when the shipped default becomes unavailable); disallowed values are ignored.
+ */
+export function resolveDefaultBackgroundModel(opts = {}) {
+  const envObject = opts && opts.env && typeof opts.env === "object" ? opts.env : undefined;
+  const candidate =
+    envObject && Object.prototype.hasOwnProperty.call(envObject, "W9_DEFAULT_BACKGROUND_MODEL")
+      ? envObject.W9_DEFAULT_BACKGROUND_MODEL
+      : process.env.W9_DEFAULT_BACKGROUND_MODEL;
+  const model = typeof candidate === "string" ? candidate.trim() : "";
+  if (!model || isDisallowedModel(model, { env: envObject || process.env })) return DEFAULT_BACKGROUND_MODEL;
+  return model;
 }
 
 /**
@@ -295,7 +352,9 @@ export function selectBackgroundModel(mainModel, opts = {}) {
       ? envObject.W9_BACKGROUND_MODEL
       : process.env.W9_BACKGROUND_MODEL;
   const model = typeof candidate === "string" ? candidate.trim() : "";
-  if (!model || isDisallowedModel(model)) return DEFAULT_BACKGROUND_MODEL;
+  if (!model || isDisallowedModel(model, { env: envObject || process.env })) {
+    return resolveDefaultBackgroundModel({ env: envObject });
+  }
   return model;
 }
 
@@ -610,11 +669,13 @@ export function createIdleMemoryReviewer(options = {}) {
   const withBotLock = options.withBotLock || (async (_botKey, fn) => fn());
   const callLlm = options.callLlm;
   const logger = options.logger || defaultLogger();
-  const idleMs = Number.isFinite(options.idleMs) ? Math.max(0, options.idleMs) : 15 * 60 * 1000;
+  // CW-05: raised idle threshold (120s) and minimum substantive turn count (8) so the legacy
+  // reviewer only fires after a meaningful idle backlog; callers can still override via options.
+  const idleMs = Number.isFinite(options.idleMs) ? Math.max(0, options.idleMs) : 120 * 1000;
   const turnInterval = Number.isFinite(options.turnInterval) ? Math.max(1, options.turnInterval) : 12;
-  const minTurnsForIdle = Number.isFinite(options.minTurnsForIdle) ? Math.max(0, options.minTurnsForIdle) : 3;
+  const minTurnsForIdle = Number.isFinite(options.minTurnsForIdle) ? Math.max(0, options.minTurnsForIdle) : 8;
   const maxMemoryItems = Number.isFinite(options.maxMemoryItems) ? Math.max(0, options.maxMemoryItems) : 80;
-  const enabled = typeof options.enabled === "boolean" ? options.enabled : process.env.W9_DISABLE_BACKGROUND_LLM !== "1";
+  let enabled = typeof options.enabled === "boolean" ? options.enabled : process.env.W9_DISABLE_BACKGROUND_LLM !== "1";
   const states = new Map();
   let disposed = false;
   const stats = { runs: 0, factsAdded: 0, errors: 0 };
@@ -762,6 +823,19 @@ export function createIdleMemoryReviewer(options = {}) {
   return {
     notifyTurnEnded,
     runReviewNow,
+    /**
+     * CW-05: runtime enable/disable switch. When v3 `memoryDream` is active the gateway turns the
+     * legacy reviewer off (dedupe) while keeping the fallback reachable via configuration.
+     */
+    setEnabled(next) {
+      enabled = Boolean(next);
+      if (!enabled) {
+        for (const state of states.values()) clearTimer(state);
+      }
+    },
+    isEnabled() {
+      return enabled;
+    },
     status() {
       let activeTimers = 0;
       let inFlightBots = 0;
