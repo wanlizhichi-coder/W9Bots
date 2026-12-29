@@ -1,12 +1,4 @@
-/**
- * W9Bots Gateway — unified memory bridge (JSON `bot.memory[]` ↔ SQLite `memory_facts`) and the
- * post-hoc "unfulfilled tool promise" detector.
- *
- * The bridge is deliberately defensive: `v3Memory` may be the real v3 memory engine
- * (`rememberFact` / `queryActiveFacts` / `getFact`), a thin adapter exposing
- * `addFact` / `removeFact` / `listFacts`, or `null` when the v3 runtime failed to boot. Every
- * function degrades gracefully to the legacy JSON mirror and never throws into request handling.
- */
+/** W9Bots Gateway — unified memory bridge (JSON `bot.memory[]` ↔ SQLite `memory_facts`) and the */
 import { redactSecretsText } from "./backgroundRuntime.mjs";
 
 const MAX_LEGACY_MEMORY = 80;
@@ -37,7 +29,9 @@ function cleanFactText(value) {
 function factTextOf(fact) {
   if (typeof fact === "string") return cleanFactText(fact);
   if (!fact || typeof fact !== "object") return "";
-  return cleanFactText(fact.factText ?? fact.fact_text ?? fact.text ?? fact.content ?? fact.value ?? "");
+  return cleanFactText(
+    fact.factText ?? fact.fact_text ?? fact.text ?? fact.content ?? fact.value ?? "",
+  );
 }
 
 function factIdOf(fact) {
@@ -55,9 +49,10 @@ function listV3Facts(v3Memory, { botKey, query = "", limit = 100, prefilterLimit
   const ns = unifiedMemoryNamespace(botKey);
   const lim = clampLimit(limit, 100);
   const q = String(query ?? "");
-  const prefilter = Number.isFinite(Number(prefilterLimit)) && Number(prefilterLimit) > 0
-    ? Math.min(MAX_LIST_LIMIT, Math.floor(Number(prefilterLimit)))
-    : 0;
+  const prefilter =
+    Number.isFinite(Number(prefilterLimit)) && Number(prefilterLimit) > 0
+      ? Math.min(MAX_LIST_LIMIT, Math.floor(Number(prefilterLimit)))
+      : 0;
   try {
     if (typeof v3Memory.queryActiveFacts === "function") {
       const rows = v3Memory.queryActiveFacts({
@@ -68,7 +63,8 @@ function listV3Facts(v3Memory, { botKey, query = "", limit = 100, prefilterLimit
       });
       if (!Array.isArray(rows)) return [];
       return rows.filter(
-        (row) => row && typeof row === "object" && (row.status === undefined || row.status === "active"),
+        (row) =>
+          row && typeof row === "object" && (row.status === undefined || row.status === "active"),
       );
     }
     if (typeof v3Memory.listFacts === "function") {
@@ -102,7 +98,9 @@ function addV3Fact(v3Memory, { botKey, factText, sourceRef = "" }) {
   if (!v3Memory || typeof v3Memory !== "object") return unavailable;
   const key = String(botKey ?? "").trim();
   if (!key) return unavailable;
-  const ref = String(sourceRef || "w9bots:unified_memory").trim().slice(0, 200);
+  const ref = String(sourceRef || "w9bots:unified_memory")
+    .trim()
+    .slice(0, 200);
   try {
     if (typeof v3Memory.addFact === "function") {
       const res = v3Memory.addFact({
@@ -111,7 +109,8 @@ function addV3Fact(v3Memory, { botKey, factText, sourceRef = "" }) {
         factText,
         sourceRef: ref,
       });
-      if (isThenable(res)) return { ...unavailable, available: true, error: "async_v3_memory_unsupported" };
+      if (isThenable(res))
+        return { ...unavailable, available: true, error: "async_v3_memory_unsupported" };
       return {
         ok: true,
         available: true,
@@ -131,7 +130,8 @@ function addV3Fact(v3Memory, { botKey, factText, sourceRef = "" }) {
         sourceRef: ref,
         botKey: key,
       });
-      if (isThenable(res)) return { ...unavailable, available: true, error: "async_v3_memory_unsupported" };
+      if (isThenable(res))
+        return { ...unavailable, available: true, error: "async_v3_memory_unsupported" };
       return {
         ok: true,
         available: true,
@@ -165,7 +165,13 @@ function softExpireFactRowSql(v3Memory, { botKey, factId }) {
 }
 
 function removeV3Facts(v3Memory, { botKey, factId = "", factText = "" }) {
-  const unavailable = { ok: false, available: false, removed: 0, removedIds: [], skipped: "v3_memory_unavailable" };
+  const unavailable = {
+    ok: false,
+    available: false,
+    removed: 0,
+    removedIds: [],
+    skipped: "v3_memory_unavailable",
+  };
   if (!v3Memory || typeof v3Memory !== "object") return unavailable;
   const key = String(botKey ?? "").trim();
   const ns = unifiedMemoryNamespace(key);
@@ -188,7 +194,12 @@ function removeV3Facts(v3Memory, { botKey, factId = "", factText = "" }) {
           }
         }
       } else if (typeof v3Memory.listFacts === "function") {
-        const rows = v3Memory.listFacts({ botKey: key, namespace: ns, query: targetText, limit: 200 });
+        const rows = v3Memory.listFacts({
+          botKey: key,
+          namespace: ns,
+          query: targetText,
+          limit: 200,
+        });
         if (Array.isArray(rows)) {
           for (const row of rows) {
             if (factTextOf(row) === targetText) pushId(factIdOf(row));
@@ -219,7 +230,12 @@ function removeV3Facts(v3Memory, { botKey, factId = "", factText = "" }) {
       }
       if (typeof v3Memory.retractFact === "function") {
         anyAvailable = true;
-        const r = v3Memory.retractFact({ factId: id, botKey: key, namespace: ns, reason: "unified_memory_remove" });
+        const r = v3Memory.retractFact({
+          factId: id,
+          botKey: key,
+          namespace: ns,
+          reason: "unified_memory_remove",
+        });
         if (isThenable(r)) return "async";
         return r === false ? "fail" : "ok";
       }
@@ -248,7 +264,9 @@ function removeV3Facts(v3Memory, { botKey, factId = "", factText = "" }) {
     available: anyAvailable,
     removed: removedIds.length,
     removedIds,
-    ...(removedIds.length === 0 && wantedIds.length > 0 ? { skipped: "not_found_or_unsupported" } : {}),
+    ...(removedIds.length === 0 && wantedIds.length > 0
+      ? { skipped: "not_found_or_unsupported" }
+      : {}),
   };
 }
 
@@ -270,9 +288,9 @@ export function syncLegacyMemoryToV3Facts(botKey, memoryList, v3Memory) {
   }
   const available = Boolean(
     key &&
-      v3Memory &&
-      typeof v3Memory === "object" &&
-      (typeof v3Memory.addFact === "function" || typeof v3Memory.rememberFact === "function"),
+    v3Memory &&
+    typeof v3Memory === "object" &&
+    (typeof v3Memory.addFact === "function" || typeof v3Memory.rememberFact === "function"),
   );
   if (!available) {
     return {
@@ -299,7 +317,11 @@ export function syncLegacyMemoryToV3Facts(botKey, memoryList, v3Memory) {
       deduped += 1;
       continue;
     }
-    const res = addV3Fact(v3Memory, { botKey: key, factText: text, sourceRef: "legacy:bot.memory" });
+    const res = addV3Fact(v3Memory, {
+      botKey: key,
+      factText: text,
+      sourceRef: "legacy:bot.memory",
+    });
     if (res.ok) {
       existing.add(text);
       if (res.deduped) deduped += 1;
@@ -340,13 +362,18 @@ function legacyMemorySignature(memoryList) {
  * supplied, the source file `mtimeMs`) is unchanged since the last successful sync. Pass
  * `dirty: true` (or change `mtimeMs`/content) to force a re-sync.
  */
-export function syncLegacyMemoryToV3FactsCached(botKey, memoryList, v3Memory, { mtimeMs = null, dirty = false } = {}) {
+export function syncLegacyMemoryToV3FactsCached(
+  botKey,
+  memoryList,
+  v3Memory,
+  { mtimeMs = null, dirty = false } = {},
+) {
   const key = String(botKey ?? "").trim();
   const available = Boolean(
     key &&
-      v3Memory &&
-      typeof v3Memory === "object" &&
-      (typeof v3Memory.addFact === "function" || typeof v3Memory.rememberFact === "function"),
+    v3Memory &&
+    typeof v3Memory === "object" &&
+    (typeof v3Memory.addFact === "function" || typeof v3Memory.rememberFact === "function"),
   );
   if (!available) return syncLegacyMemoryToV3Facts(key, memoryList, v3Memory);
   const signature = legacyMemorySignature(memoryList);
@@ -397,7 +424,11 @@ export function resetLegacyMemorySyncCache(v3Memory = null) {
  * Writes a fact into v3 `memory_facts` and mirrors it into `bot.memory[]`.
  * `bot` is mutated in place when provided; callers persist the bot record afterwards.
  */
-export function addUnifiedMemoryFact(botKey, factText, { sourceRef = "", v3Memory = null, bot = null } = {}) {
+export function addUnifiedMemoryFact(
+  botKey,
+  factText,
+  { sourceRef = "", v3Memory = null, bot = null } = {},
+) {
   const clean = cleanFactText(factText);
   if (!clean) {
     return {
@@ -434,13 +465,21 @@ export function addUnifiedMemoryFact(botKey, factText, { sourceRef = "", v3Memor
  * Removes a fact from v3 `memory_facts` and from `bot.memory[]` by `factId`, `index` and/or
  * `factText`. Any combination is accepted; missing coordinates are resolved from the other side.
  */
-export function removeUnifiedMemoryFact(botKey, { factId = "", index = null, factText = "", v3Memory = null, bot = null } = {}) {
+export function removeUnifiedMemoryFact(
+  botKey,
+  { factId = "", index = null, factText = "", v3Memory = null, bot = null } = {},
+) {
   let targetText = cleanFactText(factText);
   const targetId = String(factId ?? "").trim();
   let removedFromLegacy = 0;
 
   if (bot && Array.isArray(bot.memory)) {
-    const idxNum = typeof index === "number" ? index : typeof index === "string" && /^\d+$/.test(index.trim()) ? Number(index.trim()) : NaN;
+    const idxNum =
+      typeof index === "number"
+        ? index
+        : typeof index === "string" && /^\d+$/.test(index.trim())
+          ? Number(index.trim())
+          : NaN;
     if (Number.isInteger(idxNum) && idxNum >= 0 && idxNum < bot.memory.length) {
       const atIndex = cleanFactText(bot.memory[idxNum]);
       if (!targetText) targetText = atIndex;
@@ -462,7 +501,9 @@ export function removeUnifiedMemoryFact(botKey, { factId = "", index = null, fac
         if (row) targetText = factTextOf(row);
       }
       if (!targetText) {
-        const hit = listV3Facts(v3Memory, { botKey, limit: MAX_LIST_LIMIT }).find((row) => factIdOf(row) === targetId);
+        const hit = listV3Facts(v3Memory, { botKey, limit: MAX_LIST_LIMIT }).find(
+          (row) => factIdOf(row) === targetId,
+        );
         if (hit) targetText = factTextOf(hit);
       }
     } catch {
@@ -491,8 +532,14 @@ export function removeUnifiedMemoryFact(botKey, { factId = "", index = null, fac
  * CW-05: the v3 side is always pre-filtered with a bounded `LIMIT 120` so prompt assembly never
  * scans or materialises an unbounded fact table; the returned list is still capped at `limit`.
  */
-export function queryCombinedFacts(botKey, { query = "", v3Memory = null, bot = null, limit = DEFAULT_FACT_LIMIT } = {}) {
-  const lim = Math.max(1, Math.min(100, Number.isFinite(Number(limit)) ? Math.floor(Number(limit)) : DEFAULT_FACT_LIMIT));
+export function queryCombinedFacts(
+  botKey,
+  { query = "", v3Memory = null, bot = null, limit = DEFAULT_FACT_LIMIT } = {},
+) {
+  const lim = Math.max(
+    1,
+    Math.min(100, Number.isFinite(Number(limit)) ? Math.floor(Number(limit)) : DEFAULT_FACT_LIMIT),
+  );
   const prefilterLimit = Math.max(lim, COMBINED_FACTS_PREFILTER_LIMIT);
   const out = [];
   const seen = new Set();
@@ -525,13 +572,12 @@ export function queryCombinedFacts(botKey, { query = "", v3Memory = null, bot = 
  * freshness ordered by the memory engine), and falls back smoothly to legacy `bot.memory[]`.
  * Returns `string[]` (redacted fact texts), capped at `limit`.
  */
-export function getUnifiedMemoryForPrompt(botKey, { query = "", v3Memory = null, bot = null, limit = DEFAULT_FACT_LIMIT } = {}) {
+export function getUnifiedMemoryForPrompt(
+  botKey,
+  { query = "", v3Memory = null, bot = null, limit = DEFAULT_FACT_LIMIT } = {},
+) {
   return queryCombinedFacts(botKey, { query, v3Memory, bot, limit });
 }
-
-// ---------------------------------------------------------------------------
-// Unfulfilled tool-promise detector (P0-3 guard, strictly conservative)
-// ---------------------------------------------------------------------------
 
 const USER_NEGATED_ACTION_RE =
   /(不用|不要|别|无需|不必|不需要)\s*(帮我|你|您)?\s*(去|来)?\s*(查|看|改|写|跑|运行|执行|派|动手|操作|处理|弄|搞)/;
@@ -652,14 +698,18 @@ const USER_ACTION_INTENT_EN_RE =
 // Explicit refusals / "you do it yourself" hints are honest, never a promise.
 const ASSISTANT_INABILITY_RE =
   /(无法|不能|没法|没办法|做不到|不具备|没有权限|没有能力|没有工具|不方便)\s*(去|帮你|给你|替你|为你)?\s*(直接)?\s*(执行|操作|访问|查看|读取|修改|运行|测试|帮你|为你|替你做|处理|派发|启动|创建|提交|部署|重启|查|看|改|跑)/;
-const ASSISTANT_MANUAL_HINT_RE = /(请|需要|麻烦)\s*(你|您)\s*(自己|手动|亲自|在本地|在终端|到\s*T3)/;
-const ASSISTANT_SELF_INABILITY_RE = /^(抱歉|对不起|很抱歉)?[，,\s]*(我)?(现在|暂时)?(无法|不能|没法|做不到)/;
+const ASSISTANT_MANUAL_HINT_RE =
+  /(请|需要|麻烦)\s*(你|您)\s*(自己|手动|亲自|在本地|在终端|到\s*T3)/;
+const ASSISTANT_SELF_INABILITY_RE =
+  /^(抱歉|对不起|很抱歉)?[，,\s]*(我)?(现在|暂时)?(无法|不能|没法|做不到)/;
 
 // W1: strong, concrete execution verbs only. Broad verbs ("整理/处理/检查/确认/更新") were removed
 // because replies like "我这边先整理一下：…" / "现在检查一下：…" are ordinary explanations, not
 // promises to run a tool.
-const ACTION_VERB = "查|改|写|跑|运行|测|修|排查|定位|重启|创建|新建|建|提|开|派|启动|搜|找|拉取|推送|提交|部署|安装|清理|统计|生成|调研";
-const LOOK_TARGET = "文件|代码|日志|状态|仓库|机器|本机|目录|配置|服务|进程|端口|报错|错误|测试|页面|结果|进度";
+const ACTION_VERB =
+  "查|改|写|跑|运行|测|修|排查|定位|重启|创建|新建|建|提|开|派|启动|搜|找|拉取|推送|提交|部署|安装|清理|统计|生成|调研";
+const LOOK_TARGET =
+  "文件|代码|日志|状态|仓库|机器|本机|目录|配置|服务|进程|端口|报错|错误|测试|页面|结果|进度";
 
 const ASSISTANT_PROMISE_PATTERNS = [
   // "我先去查…" / "我这就改代码" / "我现在去跑测试" (concrete execution verbs only)
@@ -688,7 +738,9 @@ const ASSISTANT_PROMISE_PATTERNS = [
   // "这就查" / "马上跑" (imperative-commitment without leading 我; broad "处理/检查" removed)
   /(这就|马上|立刻|现在)\s*(去|来)?\s*(查|改|跑|运行|修|排查|定位|重启|建|提|派|启动)/,
   // "让我查一下" / "我先跑一下" / "我来改一下" (concrete action verbs only — "我来看一下…" excluded)
-  new RegExp(`(让我|我先|我来)\\s*(去|来)?\\s*(${ACTION_VERB})(一下|下|看看|看下|一查|查下|改下|跑下)`),
+  new RegExp(
+    `(让我|我先|我来)\\s*(去|来)?\\s*(${ACTION_VERB})(一下|下|看看|看下|一查|查下|改下|跑下)`,
+  ),
   /\b(i'?ll|i will|i'?m going to|let me)\s+(check|look|inspect|run|fix|debug|investigate|search|find|dispatch|restart|deploy|create|update|open)\b/i,
   /\b(already|just)\s+(dispatched|sent|handed|delegated)\b/i,
   /\b(working on it|on it now|running (it|this) in the background)\b/i,
@@ -702,20 +754,13 @@ function assistantAlreadyAnswered(assistant) {
   if (assistant.includes("```")) return true;
   const listItems = assistant.match(/(^|\n)\s*(?:[-*•]|\d+[.、)]|[①②③④⑤⑥⑦⑧⑨])\s+\S/g);
   if (listItems && listItems.length >= 2) return true;
-  if (/(^|\n)\s*(?:第[一二三四1-4]步|步骤\s*[一二三四1-4]|Step\s*[1-4]\b)/i.test(assistant)) return true;
+  if (/(^|\n)\s*(?:第[一二三四1-4]步|步骤\s*[一二三四1-4]|Step\s*[1-4]\b)/i.test(assistant))
+    return true;
   if (/首先[，,：:\s][\s\S]*其次[，,：:\s][\s\S]*最后/.test(assistant)) return true;
   return false;
 }
 
-/**
- * Detects the "empty promise" failure mode: the user clearly asked for a real action (check a
- * file, edit code, run tests, read logs, dispatch to background, …), the model emitted ZERO tool
- * calls, yet its reply promised "我去查 / 我先让后台 / 已经派给后台 / 正在后台帮你 …".
- *
- * Strictly conservative: pure chit-chat, concept Q&A (incl. "帮我整理一下思路"), translation /
- * writing, replies that already contain a substantive answer / steps / code block, negated
- * requests ("不用查"), and honest "无法执行" replies all return `false`.
- */
+/** Detects the "empty promise" failure mode: the user clearly asked for a real action (check a */
 export function detectUnfulfilledToolPromise({ userText, assistantText, toolCallCount = 0 } = {}) {
   if (Number(toolCallCount) > 0) return false;
   const user = String(userText ?? "").trim();
@@ -724,13 +769,11 @@ export function detectUnfulfilledToolPromise({ userText, assistantText, toolCall
   // Already contains the honest fallback notice → never retrigger.
   if (assistant.includes("刚才尚未触发后台派发")) return false;
 
-  // --- user side: must carry explicit action / background intent ---
   if (PURE_NON_ACTION_USER_RE.test(user)) return false;
   if (USER_NEGATED_ACTION_RE.test(user)) return false;
   const hasIntent = USER_ACTION_INTENT_RE.test(user) || USER_ACTION_INTENT_EN_RE.test(user);
   if (!hasIntent) return false;
 
-  // --- assistant side: explicit inability / manual hint → honest, not a promise ---
   if (
     ASSISTANT_INABILITY_RE.test(assistant) ||
     ASSISTANT_MANUAL_HINT_RE.test(assistant) ||
@@ -739,11 +782,11 @@ export function detectUnfulfilledToolPromise({ userText, assistantText, toolCall
     return false;
   }
 
-  // --- assistant side: a substantive answer / steps / code block is not an empty promise ---
   if (assistantAlreadyAnswered(assistant)) return false;
 
   // Only inspect the first ~1200 chars (where promises live) plus the last line to stay strict.
-  const promiseSurface = assistant.length > 1200 ? `${assistant.slice(0, 1200)}\n${assistant.slice(-300)}` : assistant;
+  const promiseSurface =
+    assistant.length > 1200 ? `${assistant.slice(0, 1200)}\n${assistant.slice(-300)}` : assistant;
   for (const pattern of ASSISTANT_PROMISE_PATTERNS) {
     const m = pattern.exec(promiseSurface);
     if (!m) continue;

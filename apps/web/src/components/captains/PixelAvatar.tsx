@@ -1,4 +1,4 @@
-import { type CSSProperties, useMemo } from "react";
+import { type CSSProperties } from "react";
 
 import { cn } from "~/lib/utils";
 import {
@@ -29,7 +29,7 @@ export type Mood = "awake" | "working" | "attention" | "asleep";
  * Keeps the captain's signature face during awake/working/attention so identity stays unmistakable;
  * switches to `drowsy` when asleep (> 12h idle).
  */
-export function bloomSpecFor(
+function bloomSpecFor(
   look: CaptainLook,
   mood?: Mood,
 ): { readonly shape: BloomShapeId; readonly face: BloomFaceId; readonly color: BloomColorId } {
@@ -39,7 +39,10 @@ export function bloomSpecFor(
   return { shape: sprite.shape, face, color };
 }
 
-function inferRenderProfile(className?: string): { readonly size: number; readonly includeFace: boolean } {
+function inferRenderProfile(className?: string): {
+  readonly size: number;
+  readonly includeFace: boolean;
+} {
   if (!className) return { size: 96, includeFace: true };
   // Always keep the Bloom face & hair even at small chat-avatar sizes (Retina 2x renders 64px razor-sharp).
   if (/\bsize-(?:4|4\.5|5|6|7|8)\b/u.test(className)) return { size: 64, includeFace: true };
@@ -56,10 +59,7 @@ export function PixelAvatar(props: {
 }) {
   const { shape, face, color } = bloomSpecFor(props.look, props.mood);
   const { size, includeFace } = inferRenderProfile(props.className);
-  const src = useMemo(
-    () => renderBloomDataUrl(shape, face, color, size, includeFace),
-    [shape, face, color, size, includeFace],
-  );
+  const src = renderBloomDataUrl(shape, face, color, size, includeFace);
   const delay = -((props.look.name.length * 7 + props.look.color.length * 11) % 60) / 10;
 
   if (!src) {
@@ -86,7 +86,7 @@ export function PixelAvatar(props: {
       src={src}
       data-mood={props.mood}
       className={cn(
-        "bloom-avatar size-8 shrink-0 select-none object-contain drop-shadow-[0_1.5px_3.5px_rgba(0,0,0,0.18)] dark:drop-shadow-[0_2px_5px_rgba(0,0,0,0.55)]",
+        "bloom-avatar size-8 shrink-0 select-none object-contain bloom-avatar-shadow dark:bloom-avatar-shadow-dark",
         props.className,
       )}
       style={{ "--captain-delay": `${delay}s` } as CSSProperties}

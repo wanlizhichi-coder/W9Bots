@@ -1,6 +1,6 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 import {
   memo,
-  useCallback,
   useEffect,
   useId,
   useRef,
@@ -10,6 +10,7 @@ import {
   type ReactNode,
   type TouchEvent,
 } from "react";
+import { useStableCallback } from "../../hooks/useStableCallback";
 
 import {
   HEATMAP_COLLAPSED_STORAGE_KEY,
@@ -84,10 +85,7 @@ function readCollapsedPreference(): boolean {
 function writeCollapsedPreference(collapsed: boolean): void {
   try {
     if (typeof window === "undefined") return;
-    window.localStorage.setItem(
-      HEATMAP_COLLAPSED_STORAGE_KEY,
-      serializeCollapsedFlag(collapsed),
-    );
+    window.localStorage.setItem(HEATMAP_COLLAPSED_STORAGE_KEY, serializeCollapsedFlag(collapsed));
   } catch {
     // Storage may be unavailable (private mode, quota); the in-memory state still works.
   }
@@ -103,15 +101,7 @@ function isGridCellTarget(target: EventTarget | null): boolean {
   return target.closest("[role='gridcell']") !== null;
 }
 
-/**
- * Vertical insight carousel card with right-side indicator dots.
- *
- * Interactions (no auto-play):
- * - Click any indicator dot on the right rail
- * - Keyboard ArrowUp / ArrowDown (and Home / End on dot rail) without disrupting heatmap cell arrows
- * - Mouse wheel / trackpad vertical scroll with inertia cooldown
- * - Touch / pen vertical swipe with live rubber-band drag preview
- */
+/** Vertical insight carousel card with right-side indicator dots. */
 export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
   slides,
   activeIndex: rawActiveIndex,
@@ -141,15 +131,16 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
   const activeIndexRef = useRef(activeIndex);
   const slideCountRef = useRef(slideCount);
   const onChangeRef = useRef(onActiveIndexChange);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors active slide props into refs for non-passive DOM wheel listener
   useEffect(() => {
     activeIndexRef.current = activeIndex;
     slideCountRef.current = slideCount;
     onChangeRef.current = onActiveIndexChange;
   }, [activeIndex, slideCount, onActiveIndexChange]);
 
-  const hideTooltip = useCallback(() => setTooltip(null), []);
+  const hideTooltip = () => setTooltip(null);
 
-  const showTooltipAt = useCallback((text: string, clientX: number, clientY: number) => {
+  const showTooltipAt = (text: string, clientX: number, clientY: number) => {
     const card = cardRef.current;
     if (card === null) return;
     const cardRect = card.getBoundingClientRect();
@@ -158,25 +149,46 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
     const left = Math.min(Math.max(rawLeft, TOOLTIP_HALF_WIDTH), maxLeft);
     const bottom = Math.max(8, cardRect.bottom - clientY + 5);
     setTooltip({ text, left, bottom });
-  }, []);
+  };
 
-  const showTooltipForElement = useCallback(
-    (text: string, element: HTMLElement) => {
+  const showTooltipForElement = (text: string, element: HTMLElement) => {
+    const rect = element.getBoundingClientRect();
+    showTooltipAt(text, rect.left + rect.width / 2, rect.top);
+  };
+
+  // Use a stable callback object passed to slide render functions so React Compiler
+  // knows tooltip handlers are event callbacks rather than render-time ref reads.
+  const [tooltipHelpers] = useState<CarouselTooltipHelpers>(() => ({
+    showForElement: (text, element) => {
+      const card = cardRef.current;
+      if (card === null) return;
       const rect = element.getBoundingClientRect();
-      showTooltipAt(text, rect.left + rect.width / 2, rect.top);
+      const cardRect = card.getBoundingClientRect();
+      const rawLeft = rect.left + rect.width / 2 - cardRect.left;
+      const maxLeft = Math.max(TOOLTIP_HALF_WIDTH, cardRect.width - TOOLTIP_HALF_WIDTH);
+      const left = Math.min(Math.max(rawLeft, TOOLTIP_HALF_WIDTH), maxLeft);
+      const bottom = Math.max(8, cardRect.bottom - rect.top + 5);
+      setTooltip({ text, left, bottom });
     },
-    [showTooltipAt],
-  );
+    showAtPoint: (text, clientX, clientY) => {
+      const card = cardRef.current;
+      if (card === null) return;
+      const cardRect = card.getBoundingClientRect();
+      const rawLeft = clientX - cardRect.left;
+      const maxLeft = Math.max(TOOLTIP_HALF_WIDTH, cardRect.width - TOOLTIP_HALF_WIDTH);
+      const left = Math.min(Math.max(rawLeft, TOOLTIP_HALF_WIDTH), maxLeft);
+      const bottom = Math.max(8, cardRect.bottom - clientY + 5);
+      setTooltip({ text, left, bottom });
+    },
+    hide: () => setTooltip(null),
+  }));
 
-  const selectSlide = useCallback(
-    (nextIndex: number) => {
-      const clamped = clampCarouselIndex(nextIndex, slideCountRef.current);
-      if (clamped === activeIndexRef.current) return;
-      setTooltip(null);
-      onChangeRef.current(clamped);
-    },
-    [],
-  );
+  const selectSlide = useStableCallback((nextIndex: number) => {
+    const clamped = clampCarouselIndex(nextIndex, slideCountRef.current);
+    if (clamped === activeIndexRef.current) return;
+    setTooltip(null);
+    onChangeRef.current(clamped);
+  });
 
   const toggleCollapsed = () => {
     const next = !collapsed;
@@ -186,6 +198,7 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
   };
 
   // Non-passive wheel listener so vertical slide switching prevents outer sidebar jump cleanly.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches non-passive DOM wheel listener to carousel stage element
   useEffect(() => {
     const stage = stageRef.current;
     if (stage === null || collapsed || slideCount <= 1) return;
@@ -206,7 +219,9 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
         event.preventDefault();
       }
       if (outcome.delta !== 0) {
-        selectSlide(stepCarouselIndex(activeIndexRef.current, outcome.delta, slideCountRef.current));
+        selectSlide(
+          stepCarouselIndex(activeIndexRef.current, outcome.delta, slideCountRef.current),
+        );
       }
     };
 
@@ -230,11 +245,7 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
   const handleDotKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (slideCount <= 1) return;
     const mappedKey =
-      event.key === "ArrowLeft"
-        ? "ArrowUp"
-        : event.key === "ArrowRight"
-          ? "ArrowDown"
-          : event.key;
+      event.key === "ArrowLeft" ? "ArrowUp" : event.key === "ArrowRight" ? "ArrowDown" : event.key;
     const next = nextCarouselIndexForKey(activeIndex, mappedKey, slideCount);
     if (next === null) return;
     event.preventDefault();
@@ -345,11 +356,6 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
 
   const syncing = Boolean(activeSlide.syncing) && !collapsed;
   const bodyId = `${baseId}-body`;
-  const tooltipHelpers: CarouselTooltipHelpers = {
-    showForElement: showTooltipForElement,
-    showAtPoint: showTooltipAt,
-    hide: hideTooltip,
-  };
   const trackTransform =
     dragOffsetPx === 0
       ? `translate3d(0, ${-activeIndex * 100}%, 0)`
@@ -378,7 +384,7 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
             onClick={toggleCollapsed}
             aria-expanded={!collapsed}
             aria-controls={bodyId}
-            title={collapsed ? `展开 ${activeSlide.label}` : `收起 ${activeSlide.label}`}
+            aria-label={collapsed ? `展开 ${activeSlide.label}` : `收起 ${activeSlide.label}`}
           >
             <span className="ah-title">{activeSlide.label}</span>
             <span className="ah-header-meta">
@@ -416,14 +422,15 @@ export const SidebarInsightCarousel = memo(function SidebarInsightCarousel({
                     aria-selected={isSelected}
                     aria-controls={`${baseId}-panel-${slide.id}`}
                     aria-label={slide.label}
-                    title={slide.label}
                     tabIndex={isSelected ? 0 : -1}
                     data-carousel-dot={slide.id}
                     data-active={isSelected ? "true" : "false"}
                     className="ah-dot-btn"
                     onClick={() => selectSlide(index)}
                     onKeyDown={handleDotKeyDown}
-                    onPointerEnter={(event) => showTooltipForElement(slide.label, event.currentTarget)}
+                    onPointerEnter={(event) =>
+                      showTooltipForElement(slide.label, event.currentTarget)
+                    }
                     onPointerLeave={hideTooltip}
                     onFocus={(event) => showTooltipForElement(slide.label, event.currentTarget)}
                     onBlur={hideTooltip}

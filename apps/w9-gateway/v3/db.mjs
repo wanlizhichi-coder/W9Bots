@@ -6,9 +6,13 @@
  * with ZERO external npm dependencies.
  */
 
-import fs from "node:fs";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+
+const fs = NodeFS;
+const path = NodePath;
+const { DatabaseSync } = NodeSqlite;
 
 export const V3_SCHEMA_VERSION = 1;
 
@@ -620,7 +624,9 @@ CREATE TABLE group_room_members__migrated (
  */
 function migrateGroupRoomMemberHandleIndex(db) {
   const tableSql = String(
-    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'group_room_members'").get()?.sql ?? "",
+    db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'group_room_members'")
+      .get()?.sql ?? "",
   );
   if (!tableSql) return;
   const hasLegacyUnique = /UNIQUE\s*\(\s*room_id\s*,\s*handle\s*\)/i.test(tableSql);
@@ -662,11 +668,21 @@ function migrateGroupRoomMemberHandleIndex(db) {
 /** CW-10: terminal rows older than 7 days are eligible for periodic pruning. */
 export const V3_TERMINAL_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
-const TERMINAL_STREAM_EVENT_STATES = ["completed", "errored", "canceled", "cancelled", "failed", "done", "closed"];
+const TERMINAL_STREAM_EVENT_STATES = [
+  "completed",
+  "errored",
+  "canceled",
+  "cancelled",
+  "failed",
+  "done",
+  "closed",
+];
 
 function sqliteTableExists(db, table) {
   try {
-    return Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table));
+    return Boolean(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table),
+    );
   } catch {
     return false;
   }
@@ -674,26 +690,35 @@ function sqliteTableExists(db, table) {
 
 function sqliteTableColumns(db, table) {
   try {
-    return new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((c) => String(c.name)));
+    return new Set(
+      db
+        .prepare(`PRAGMA table_info(${table})`)
+        .all()
+        .map((c) => String(c.name)),
+    );
   } catch {
     return new Set();
   }
 }
 
-/**
- * CW-10 periodic storage hygiene:
- *  - `PRAGMA wal_checkpoint(PASSIVE)` (non-blocking, safe while readers/writers are active);
- *  - prune terminal `stream_events` rows (when that table exists) and terminal `wakeup_requests`
- *    (`completed` / `cancelled` / `coalesced`) older than `terminalRetentionMs` (default 7 days).
- * Never throws; returns a small summary for logging/tests.
- */
-export function runV3StorageMaintenance(db, { nowMs = Date.now(), terminalRetentionMs = V3_TERMINAL_RETENTION_MS } = {}) {
-  const summary = { passiveCheckpoint: null, purged: { streamEvents: 0, wakeupRequests: 0 }, cutoffMs: 0 };
+/** CW-10 periodic storage hygiene: */
+export function runV3StorageMaintenance(
+  db,
+  { nowMs = Date.now(), terminalRetentionMs = V3_TERMINAL_RETENTION_MS } = {},
+) {
+  const summary = {
+    passiveCheckpoint: null,
+    purged: { streamEvents: 0, wakeupRequests: 0 },
+    cutoffMs: 0,
+  };
   if (!db || typeof db.prepare !== "function") return summary;
   const nowNum = Number(nowMs);
   const now = Number.isFinite(nowNum) ? nowNum : Date.now();
   const retentionNum = Number(terminalRetentionMs);
-  const retention = Number.isFinite(retentionNum) && retentionNum > 0 ? Math.floor(retentionNum) : V3_TERMINAL_RETENTION_MS;
+  const retention =
+    Number.isFinite(retentionNum) && retentionNum > 0
+      ? Math.floor(retentionNum)
+      : V3_TERMINAL_RETENTION_MS;
   const cutoffMs = now - retention;
   summary.cutoffMs = cutoffMs;
   try {
@@ -709,7 +734,9 @@ export function runV3StorageMaintenance(db, { nowMs = Date.now(), terminalRetent
       try {
         const placeholders = TERMINAL_STREAM_EVENT_STATES.map(() => "?").join(", ");
         const info = db
-          .prepare(`DELETE FROM stream_events WHERE lower(${stateCol}) IN (${placeholders}) AND ${timeCol} < ?`)
+          .prepare(
+            `DELETE FROM stream_events WHERE lower(${stateCol}) IN (${placeholders}) AND ${timeCol} < ?`,
+          )
           .run(...TERMINAL_STREAM_EVENT_STATES, cutoffMs);
         summary.purged.streamEvents = Number(info?.changes ?? 0) || 0;
       } catch {

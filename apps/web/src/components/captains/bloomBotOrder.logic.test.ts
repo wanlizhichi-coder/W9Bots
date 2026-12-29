@@ -25,7 +25,12 @@ describe("bloomBotOrder", () => {
   ];
 
   it("falls back to chronological order when no persisted order exists", () => {
-    const ordered = orderBloomBots(sampleBots, [], (b) => b.key, (b) => b.createdAt);
+    const ordered = orderBloomBots(
+      sampleBots,
+      [],
+      (b) => b.key,
+      (b) => b.createdAt,
+    );
     expect(keysOf(ordered)).toEqual([
       "server:musk",
       "client:poteto",
@@ -40,13 +45,23 @@ describe("bloomBotOrder", () => {
       bot("server:zeta", "2026-12-23T08:00:00.000Z"),
       bot("server:alpha", "2026-12-23T08:00:00.000Z"),
     ];
-    const ordered = orderBloomBots(tied, [], (b) => b.key, (b) => b.createdAt);
+    const ordered = orderBloomBots(
+      tied,
+      [],
+      (b) => b.key,
+      (b) => b.createdAt,
+    );
     expect(keysOf(ordered)).toEqual(["server:alpha", "server:zeta"]);
   });
 
   it("places saved bots in user order and appends newly discovered bots chronologically", () => {
     const saved = ["client:tibo", "server:musk", "stale:removed"];
-    const ordered = orderBloomBots(sampleBots, saved, (b) => b.key, (b) => b.createdAt);
+    const ordered = orderBloomBots(
+      sampleBots,
+      saved,
+      (b) => b.key,
+      (b) => b.createdAt,
+    );
     expect(keysOf(ordered)).toEqual([
       "client:tibo",
       "server:musk",
@@ -119,7 +134,12 @@ describe("bloomBotOrder", () => {
     ]);
 
     // When MacBook reconnects, LinXiao stays in its slot and the drag result persists
-    const restored = orderBloomBots(sampleBots, next!, (b) => b.key, (b) => b.createdAt);
+    const restored = orderBloomBots(
+      sampleBots,
+      next!,
+      (b) => b.key,
+      (b) => b.createdAt,
+    );
     expect(keysOf(restored)).toEqual([
       "server:musk",
       "macbook:linxiao",

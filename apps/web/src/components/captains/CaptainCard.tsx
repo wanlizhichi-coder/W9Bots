@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { getLocale } from "gt-react";
@@ -33,7 +34,7 @@ export function PresenceBadge({ presence }: { presence: CaptainPresence }) {
     <span
       role="img"
       aria-label={label}
-      className="inline-flex h-3 w-4.5 items-center justify-center gap-0.5 rounded-full bg-emerald-700 ring-2 ring-sidebar"
+      className="inline-flex h-3 w-4.5 items-center justify-center gap-0.5 rounded-full bg-success ring-2 ring-sidebar"
     >
       {[0, 1, 2].map((dot) => (
         <span
@@ -49,7 +50,7 @@ export function PresenceBadge({ presence }: { presence: CaptainPresence }) {
       aria-label={label}
       className={cn(
         "block size-2.5 rounded-full ring-2 ring-sidebar",
-        presence === "attention" ? "bg-amber-500" : "bg-blue-500",
+        presence === "attention" ? "bg-warning" : "bg-info",
       )}
     />
   );
@@ -75,7 +76,7 @@ export function moodOf(presence: CaptainPresence, lastActive: string, now: numbe
   return presence === "idle" && now - Date.parse(lastActive) > ASLEEP_AFTER_MS ? "asleep" : "awake";
 }
 
-export function nextRunLabel(at: string, now: number): string {
+function nextRunLabel(at: string, now: number): string {
   const time = Date.parse(at);
   return new Intl.DateTimeFormat(getLocale(), {
     ...(time - now > 20 * 60 * 60 * 1000 ? { weekday: "short" } : {}),
@@ -127,8 +128,11 @@ export function CaptainCard(props: {
   const fastChatPreview = useBotOrchestratorStore((state) => {
     const botKey = threadKeyOf(captain.thread);
     const storeLatest = normalizeLatestPreview(
-      (state as { readonly latestPreviewByBotKey?: Readonly<Record<string, CaptainCardPreviewInput>> })
-        .latestPreviewByBotKey?.[botKey],
+      (
+        state as {
+          readonly latestPreviewByBotKey?: Readonly<Record<string, CaptainCardPreviewInput>>;
+        }
+      ).latestPreviewByBotKey?.[botKey],
     );
     if (storeLatest) return storeLatest;
     const incomingList = state.incomingByBotKey[botKey];
@@ -161,7 +165,7 @@ export function CaptainCard(props: {
       <div className="grid gap-1.5">
         {isBusy && doing
           ? fact(
-              <ActivityIcon className="size-3 text-emerald-600 dark:text-emerald-400" />,
+              <ActivityIcon className="size-3 text-success-foreground " />,
               <span className="line-clamp-2 break-words" dir="auto">
                 {doing}
               </span>,
@@ -170,7 +174,7 @@ export function CaptainCard(props: {
         {preview
           ? fact(
               <MessageCircleIcon className="size-3" />,
-              <span className="block truncate" dir="auto" title={preview}>
+              <span className="block truncate" dir="auto">
                 {preview}
               </span>,
             )

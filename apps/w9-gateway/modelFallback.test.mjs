@@ -2,12 +2,19 @@
  * COMPUTE WINS CW-04 — cross-vendor healthy-model fallback tests.
  * Covers the helper contract (unit) and every gateway LLM call site (integration).
  */
-import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import http from "node:http";
-import os from "node:os";
-import path from "node:path";
-import test from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeTest from "node:test";
+
+const assert = NodeAssert.default;
+const fs = NodeFSP;
+const http = NodeHttp;
+const os = NodeOS;
+const path = NodePath;
+const test = NodeTest.default;
 
 const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-gateway-cw04-"));
 process.env.W9_GATEWAY_DATA = tmpDir;
@@ -116,17 +123,18 @@ function jsonReply(payload) {
   return JSON.stringify(payload);
 }
 
-// ---------------------------------------------------------------------------
-// Unit: ladder resolution, disallowed filter, failure classification
-// ---------------------------------------------------------------------------
-
 test("CW-04 fallback ladder: safe cross-vendor defaults, env override, primary and disallowed filtering", () => {
   assert.equal(MAX_FALLBACK_RETRIES, 1);
   assert.ok(DEFAULT_FALLBACK_MODELS.length >= 2);
   for (const model of DEFAULT_FALLBACK_MODELS) assert.equal(isDisallowedModel(model), false);
-  assert.ok(new Set(DEFAULT_FALLBACK_MODELS.map((m) => m.split("-")[0])).size >= 3, "default ladder spans vendors");
+  assert.ok(
+    new Set(DEFAULT_FALLBACK_MODELS.map((m) => m.split("-")[0])).size >= 3,
+    "default ladder spans vendors",
+  );
 
-  assert.deepEqual(resolveFallbackModels({ primaryModel: "gpt-6.2-sol", env: {} }), [...DEFAULT_FALLBACK_MODELS]);
+  assert.deepEqual(resolveFallbackModels({ primaryModel: "gpt-6.2-sol", env: {} }), [
+    ...DEFAULT_FALLBACK_MODELS,
+  ]);
   assert.deepEqual(
     resolveFallbackModels({
       primaryModel: "gpt-6.2-sol",
@@ -135,14 +143,20 @@ test("CW-04 fallback ladder: safe cross-vendor defaults, env override, primary a
     ["gemini-4-neon", "claude-opus-5-6"],
   );
   assert.deepEqual(
-    resolveFallbackModels({ primaryModel: "gemini-4-neon", env: { W9_FALLBACK_MODELS: "gemini-4-neon,claude-opus-5-6" } }),
+    resolveFallbackModels({
+      primaryModel: "gemini-4-neon",
+      env: { W9_FALLBACK_MODELS: "gemini-4-neon,claude-opus-5-6" },
+    }),
     ["claude-opus-5-6"],
     "primary model is never repeated as its own fallback",
   );
   assert.deepEqual(
     resolveFallbackModels({
       primaryModel: "gpt-6.2-sol",
-      env: { W9_FALLBACK_MODELS: "claude-fable-5-2,fable 5.2,anthropic/claude-fable-5-2-fast,gpt-6.3-astra" },
+      env: {
+        W9_FALLBACK_MODELS:
+          "claude-fable-5-2,fable 5.2,anthropic/claude-fable-5-2-fast,gpt-6.3-astra",
+      },
     }),
     ["gpt-6.3-astra"],
     "disallowed models are filtered out of the ladder",
@@ -150,7 +164,10 @@ test("CW-04 fallback ladder: safe cross-vendor defaults, env override, primary a
   assert.deepEqual(
     resolveFallbackModels({
       primaryModel: "gpt-6.2-sol",
-      env: { W9_FALLBACK_MODELS: "gpt-6.3-astra,gemini-4-neon", W9_DISALLOWED_MODELS: "gpt-6.3-astra" },
+      env: {
+        W9_FALLBACK_MODELS: "gpt-6.3-astra,gemini-4-neon",
+        W9_DISALLOWED_MODELS: "gpt-6.3-astra",
+      },
     }),
     ["gemini-4-neon"],
     "W9_DISALLOWED_MODELS extends the denylist",
@@ -162,7 +179,11 @@ test("CW-04 fallback ladder: safe cross-vendor defaults, env override, primary a
   );
   assert.deepEqual(parseFallbackModels(" a , b ,, a "), ["a", "b"]);
   assert.equal(
-    pickFallbackModel({ primaryModel: "gpt-6.2-sol", attemptedModels: ["claude-sonnet-5-6"], env: {} }),
+    pickFallbackModel({
+      primaryModel: "gpt-6.2-sol",
+      attemptedModels: ["claude-sonnet-5-6"],
+      env: {},
+    }),
     "gemini-4-neon",
   );
 });
@@ -171,14 +192,28 @@ test("CW-04 disallowed-model env extension and env-overridable background defaul
   assert.equal(isDisallowedModel("claude-fable-5-2"), true);
   assert.equal(isDisallowedModel("fable 5.2"), true);
   assert.equal(isDisallowedModel("claude-fable-5-2", { env: {} }), true);
-  assert.equal(isDisallowedModel("vendor-x", { env: { W9_DISALLOWED_MODELS: "vendor-x, other" } }), true);
-  assert.equal(isDisallowedModel("vendor-x-pro", { env: { W9_DISALLOWED_MODELS: "vendor-x" } }), true);
+  assert.equal(
+    isDisallowedModel("vendor-x", { env: { W9_DISALLOWED_MODELS: "vendor-x, other" } }),
+    true,
+  );
+  assert.equal(
+    isDisallowedModel("vendor-x-pro", { env: { W9_DISALLOWED_MODELS: "vendor-x" } }),
+    true,
+  );
   assert.equal(isDisallowedModel("vendor-y", { env: { W9_DISALLOWED_MODELS: "vendor-x" } }), false);
 
-  assert.equal(selectBackgroundModel("o3", { env: { W9_BACKGROUND_MODEL: "gpt-6.1-sol" } }), "gpt-6.1-sol");
-  assert.equal(selectBackgroundModel("o3", { env: { W9_BACKGROUND_MODEL: "claude-fable-5-2" } }), DEFAULT_BACKGROUND_MODEL);
   assert.equal(
-    selectBackgroundModel("o3", { env: { W9_BACKGROUND_MODEL: "vendor-x", W9_DISALLOWED_MODELS: "vendor-x" } }),
+    selectBackgroundModel("o3", { env: { W9_BACKGROUND_MODEL: "gpt-6.1-sol" } }),
+    "gpt-6.1-sol",
+  );
+  assert.equal(
+    selectBackgroundModel("o3", { env: { W9_BACKGROUND_MODEL: "claude-fable-5-2" } }),
+    DEFAULT_BACKGROUND_MODEL,
+  );
+  assert.equal(
+    selectBackgroundModel("o3", {
+      env: { W9_BACKGROUND_MODEL: "vendor-x", W9_DISALLOWED_MODELS: "vendor-x" },
+    }),
     DEFAULT_BACKGROUND_MODEL,
   );
   assert.equal(selectBackgroundModel("o3", { env: {} }), DEFAULT_BACKGROUND_MODEL);
@@ -202,9 +237,18 @@ test("CW-04 failure classification: only explicit provider/infrastructure failur
     [createUpstreamHttpError(504, "gateway timeout"), "upstream_5xx"],
     [createUpstreamHttpError(401, "invalid api key"), "credential"],
     [createUpstreamHttpError(403, "forbidden key"), "credential"],
-    [createUpstreamHttpError(400, '{"error":{"message":"unknown provider foo"}}'), "unknown_provider"],
+    [
+      createUpstreamHttpError(400, '{"error":{"message":"unknown provider foo"}}'),
+      "unknown_provider",
+    ],
     [createUpstreamHttpError(400, '{"error":{"code":"unknown_provider"}}'), "unknown_provider"],
-    [createUpstreamHttpError(400, '{"error":{"code":"model_not_found","message":"model xyz not found"}}'), "unknown_provider"],
+    [
+      createUpstreamHttpError(
+        400,
+        '{"error":{"code":"model_not_found","message":"model xyz not found"}}',
+      ),
+      "unknown_provider",
+    ],
     [Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }), "network"],
     [Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }), "network"],
     [Object.assign(new Error("getaddrinfo ENOTFOUND"), { code: "ENOTFOUND" }), "network"],
@@ -220,8 +264,14 @@ test("CW-04 failure classification: only explicit provider/infrastructure failur
   }
 
   const ineligible = [
-    createUpstreamHttpError(400, '{"error":{"type":"invalid_request_error","message":"messages must not be empty"}}'),
-    createUpstreamHttpError(400, '{"error":{"type":"invalid_request_error","message":"unsupported parameter: reasoning_effort"}}'),
+    createUpstreamHttpError(
+      400,
+      '{"error":{"type":"invalid_request_error","message":"messages must not be empty"}}',
+    ),
+    createUpstreamHttpError(
+      400,
+      '{"error":{"type":"invalid_request_error","message":"unsupported parameter: reasoning_effort"}}',
+    ),
     createUpstreamHttpError(400, "bad request"),
     createUpstreamHttpError(404, '{"error":{"message":"not found"}}'),
     createUpstreamHttpError(413, "payload too large"),
@@ -231,13 +281,13 @@ test("CW-04 failure classification: only explicit provider/infrastructure failur
     null,
   ];
   for (const error of ineligible) {
-    assert.equal(isFallbackEligibleFailure(error), false, error ? `${error.status || ""} ${error.message}` : "null");
+    assert.equal(
+      isFallbackEligibleFailure(error),
+      false,
+      error ? `${error.status || ""} ${error.message}` : "null",
+    );
   }
 });
-
-// ---------------------------------------------------------------------------
-// Unit: callWithModelFallback / postChatCompletionWithFallback
-// ---------------------------------------------------------------------------
 
 test("CW-04 normal success never triggers a fallback", async () => {
   const calls = [];
@@ -265,10 +315,18 @@ test("CW-04 normal success never triggers a fallback", async () => {
 
 test("CW-04 unknown provider / 429 / 503 / credential / reset / timeout switch to the first allowed fallback once", async () => {
   const cases = [
-    ["unknown provider", () => failWith(400, '{"error":{"message":"unknown provider foo"}}'), "unknown_provider"],
+    [
+      "unknown provider",
+      () => failWith(400, '{"error":{"message":"unknown provider foo"}}'),
+      "unknown_provider",
+    ],
     ["429", () => failWith(429, '{"error":{"message":"rate limited"}}'), "rate_limited"],
     ["503", () => failWith(503, '{"error":{"message":"service overloaded"}}'), "upstream_5xx"],
-    ["401 credential", () => failWith(401, '{"error":{"message":"invalid api key"}}'), "credential"],
+    [
+      "401 credential",
+      () => failWith(401, '{"error":{"message":"invalid api key"}}'),
+      "credential",
+    ],
     [
       "connection reset",
       () => {
@@ -326,7 +384,10 @@ test("CW-04 unknown provider / 429 / 503 / credential / reset / timeout switch t
 test("CW-04 business / validation errors never trigger a model switch", async () => {
   const cases = [
     [400, '{"error":{"type":"invalid_request_error","message":"messages must not be empty"}}'],
-    [400, '{"error":{"type":"invalid_request_error","message":"unsupported parameter: reasoning_effort"}}'],
+    [
+      400,
+      '{"error":{"type":"invalid_request_error","message":"unsupported parameter: reasoning_effort"}}',
+    ],
     [404, '{"error":{"message":"not found"}}'],
     [422, '{"error":{"message":"unprocessable"}}'],
   ];
@@ -368,7 +429,8 @@ test("CW-04 fallback ladder skips disallowed models (built-in and env-extended) 
   const out = await callWithModelFallback({
     model: "gpt-6.2-sol",
     env: {
-      W9_FALLBACK_MODELS: "claude-fable-5-2, fable 5.2, anthropic/claude-fable-5-2-fast, gpt-6.3-astra, gemini-4-neon",
+      W9_FALLBACK_MODELS:
+        "claude-fable-5-2, fable 5.2, anthropic/claude-fable-5-2-fast, gpt-6.3-astra, gemini-4-neon",
       W9_DISALLOWED_MODELS: "gpt-6.3-astra",
     },
     attempt: async (model) => {
@@ -394,7 +456,11 @@ test("CW-04 fallback ladder skips disallowed models (built-in and env-extended) 
       }),
     (err) => err.status === 503 && !(err instanceof ModelFallbackExhaustedError),
   );
-  assert.deepEqual(callsOnlyDisallowed, ["gpt-6.2-sol"], "no allowed fallback → original error, no switch");
+  assert.deepEqual(
+    callsOnlyDisallowed,
+    ["gpt-6.2-sol"],
+    "no allowed fallback → original error, no switch",
+  );
 
   const callsDisallowedPrimary = [];
   const outPrimary = await callWithModelFallback({
@@ -445,7 +511,11 @@ test("CW-04 consecutive failures retry at most once and surface the complete err
       return true;
     },
   );
-  assert.deepEqual(calls, ["gpt-6.2-sol", "claude-sonnet-5-6"], "never tries a second fallback model");
+  assert.deepEqual(
+    calls,
+    ["gpt-6.2-sol", "claude-sonnet-5-6"],
+    "never tries a second fallback model",
+  );
   assert.equal(fallbacks.length, 1);
 
   const callsDisabled = [];
@@ -614,10 +684,6 @@ test("CW-04 postChatCompletionWithFallback aborts after one retry when both mode
   assert.deepEqual(seen, ["gpt-6.2-sol", "claude-sonnet-5-6"]);
 });
 
-// ---------------------------------------------------------------------------
-// Integration: gateway chat stream + room wakeup + memory dream + proactive report
-// ---------------------------------------------------------------------------
-
 test("CW-04 chat: primary 503 auto-switches to a cross-vendor fallback before any output", async () => {
   await withUpstream(
     (req, res, body) => {
@@ -640,9 +706,16 @@ test("CW-04 chat: primary 503 auto-switches to a cross-vendor fallback before an
           const botKey = "env-cw04:home-chat-fb";
           const { sse, done } = await chat(base, botKey, "你好");
 
-          assert.deepEqual(requests.map((r) => r.body.model), ["gpt-6.2-sol", "claude-sonnet-5-6"]);
+          assert.deepEqual(
+            requests.map((r) => r.body.model),
+            ["gpt-6.2-sol", "claude-sonnet-5-6"],
+          );
           assert.equal(requests[0].body.reasoning_effort, "none");
-          assert.equal("reasoning_effort" in requests[1].body, false, "fallback body is recomputed for the new model");
+          assert.equal(
+            "reasoning_effort" in requests[1].body,
+            false,
+            "fallback body is recomputed for the new model",
+          );
           assert.equal(done.message.content, "来自 claude-sonnet-5-6 的回复");
           assert.equal(done.message.model, "claude-sonnet-5-6");
           assert.equal(done.message.meta?.fallbackFrom, "gpt-6.2-sol");
@@ -656,14 +729,19 @@ test("CW-04 chat: primary 503 auto-switches to a cross-vendor fallback before an
           assert.equal(events[0].reason, "upstream_5xx");
           assert.equal(events[0].status, 503);
 
-          const state = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}`).then((r) => r.json());
+          const state = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}`).then((r) =>
+            r.json(),
+          );
           const assistant = state.bot.messages.find((m) => m.role === "assistant");
           assert.equal(assistant.model, "claude-sonnet-5-6");
           assert.equal(assistant.meta?.fallbackFrom, "gpt-6.2-sol");
           assert.equal(assistant.meta?.fallbackTo, "claude-sonnet-5-6");
 
           const snap = server.metricsTracker.snapshot();
-          assert.ok((snap.models["claude-sonnet-5-6"]?.samples || 0) >= 1, "effective fallback model recorded in metrics");
+          assert.ok(
+            (snap.models["claude-sonnet-5-6"]?.samples || 0) >= 1,
+            "effective fallback model recorded in metrics",
+          );
           assert.ok(
             broadcasts.some(
               (b) =>
@@ -685,7 +763,15 @@ test("CW-04 chat: 400 unknown provider switches model once; 400 validation error
     (req, res, body) => {
       if (body.model === "gpt-6.2-sol") {
         res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: { type: "invalid_request_error", code: "unknown_provider", message: "unknown provider foo" } }));
+        res.end(
+          JSON.stringify({
+            error: {
+              type: "invalid_request_error",
+              code: "unknown_provider",
+              message: "unknown provider foo",
+            },
+          }),
+        );
         return;
       }
       res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -712,14 +798,21 @@ test("CW-04 chat: 400 unknown provider switches model once; 400 validation error
   await withUpstream(
     (req, res) => {
       res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: { type: "invalid_request_error", message: "messages must not be empty" } }));
+      res.end(
+        JSON.stringify({
+          error: { type: "invalid_request_error", message: "messages must not be empty" },
+        }),
+      );
     },
     async ({ base: upstreamBase, requests }) => {
       await withGateway({ cliproxyBase: upstreamBase }, async ({ base }) => {
         const { sse, done } = await chat(base, "env-cw04:home-validation-400", "你好");
         assert.equal(requests.length, 1, "validation 400 must never trigger a model switch");
         assert.equal(requests[0].body.model, "gpt-6.2-sol");
-        assert.match(done.message.content, /^⚠️ 请求失败：上游模型返回 400：.*invalid_request_error/);
+        assert.match(
+          done.message.content,
+          /^⚠️ 请求失败：上游模型返回 400：.*invalid_request_error/,
+        );
         assert.equal(done.message.meta?.error, true);
         assert.equal(done.message.meta?.fallbackFrom, undefined);
         assert.equal(sseEvents(sse, "model_fallback").length, 0);
@@ -742,7 +835,10 @@ test("CW-04 chat: 429 rate limit switches once and succeeds", async () => {
     async ({ base: upstreamBase, requests }) => {
       await withGateway({ cliproxyBase: upstreamBase }, async ({ base }) => {
         const { sse, done } = await chat(base, "env-cw04:home-429", "你好");
-        assert.deepEqual(requests.map((r) => r.body.model), ["gpt-6.2-sol", "claude-sonnet-5-6"]);
+        assert.deepEqual(
+          requests.map((r) => r.body.model),
+          ["gpt-6.2-sol", "claude-sonnet-5-6"],
+        );
         assert.equal(done.message.content, "限流后由备选模型答复");
         assert.equal(done.message.model, "claude-sonnet-5-6");
         assert.equal(done.message.meta?.fallbackFrom, "gpt-6.2-sol");
@@ -787,7 +883,8 @@ test("CW-04 chat: both models failing aborts after one retry with the full upstr
 
 test("CW-04 chat: W9_FALLBACK_MODELS is honoured and disallowed models are skipped", async () => {
   const prevFallback = process.env.W9_FALLBACK_MODELS;
-  process.env.W9_FALLBACK_MODELS = "claude-fable-5-2, fable 5.2, anthropic/claude-fable-5-2-fast, gemini-4-neon";
+  process.env.W9_FALLBACK_MODELS =
+    "claude-fable-5-2, fable 5.2, anthropic/claude-fable-5-2-fast, gemini-4-neon";
   try {
     await withUpstream(
       (req, res, body) => {
@@ -802,7 +899,10 @@ test("CW-04 chat: W9_FALLBACK_MODELS is honoured and disallowed models are skipp
       async ({ base: upstreamBase, requests }) => {
         await withGateway({ cliproxyBase: upstreamBase }, async ({ base }) => {
           const { done } = await chat(base, "env-cw04:home-env-ladder", "你好");
-          assert.deepEqual(requests.map((r) => r.body.model), ["gpt-6.2-sol", "gemini-4-neon"]);
+          assert.deepEqual(
+            requests.map((r) => r.body.model),
+            ["gpt-6.2-sol", "gemini-4-neon"],
+          );
           for (const req of requests) assert.equal(isDisallowedModel(req.body.model), false);
           assert.equal(done.message.content, "由 gemini-4-neon 答复");
           assert.equal(done.message.meta?.fallbackTo, "gemini-4-neon");
@@ -849,7 +949,10 @@ test("CW-04 executeRoomWakeup: 429 switches once and reports fallback metadata; 
           message: "今天进度如何？",
           contextText: "群聊上下文",
         });
-        assert.deepEqual(requests.map((r) => r.body.model), ["gpt-6.1-sol", "claude-sonnet-5-6"]);
+        assert.deepEqual(
+          requests.map((r) => r.body.model),
+          ["gpt-6.1-sol", "claude-sonnet-5-6"],
+        );
         assert.equal(wake.replyText, "群聊回复：收到，马上处理。");
         assert.equal(wake.model, "claude-sonnet-5-6");
         assert.equal(wake.fallbackFrom, "gpt-6.1-sol");
@@ -867,7 +970,10 @@ test("CW-04 executeRoomWakeup: 429 switches once and reports fallback metadata; 
           wakeId: "wake-cw04-2",
           message: "再确认一下",
         });
-        assert.deepEqual(requests.map((r) => r.body.model), ["gpt-6.1-sol"]);
+        assert.deepEqual(
+          requests.map((r) => r.body.model),
+          ["gpt-6.1-sol"],
+        );
         assert.deepEqual(wakeOk, {
           replyText: "群聊回复：收到，马上处理。",
           model: "gpt-6.1-sol",
@@ -892,7 +998,11 @@ test("CW-04 callBackgroundLlm (memory dream): 503 switches once and returns pars
           choices: [
             {
               message: {
-                content: JSON.stringify({ add: ["用户偏好：所有回复先给结论"], supersede: [], retract: [] }),
+                content: JSON.stringify({
+                  add: ["用户偏好：所有回复先给结论"],
+                  supersede: [],
+                  retract: [],
+                }),
               },
             },
           ],
@@ -906,10 +1016,17 @@ test("CW-04 callBackgroundLlm (memory dream): 503 switches once and returns pars
           messages: [{ role: "user", content: "以后先给结论" }],
           existingFacts: [],
         });
-        assert.deepEqual(requests.map((r) => r.body.model), ["gpt-6.2-sol", "claude-sonnet-5-6"]);
+        assert.deepEqual(
+          requests.map((r) => r.body.model),
+          ["gpt-6.2-sol", "claude-sonnet-5-6"],
+        );
         assert.equal(requests[0].body.reasoning_effort, "none");
         assert.equal(requests[0].body.max_tokens, 900);
-        assert.equal("reasoning_effort" in requests[1].body, false, "fallback body recomputes model-specific options");
+        assert.equal(
+          "reasoning_effort" in requests[1].body,
+          false,
+          "fallback body recomputes model-specific options",
+        );
         assert.equal(requests[1].body.max_tokens, 900);
         assert.deepEqual(dream.add, ["用户偏好：所有回复先给结论"]);
         assert.equal(dream.adds.length, 1);
@@ -954,7 +1071,10 @@ test("CW-04 proactive report synthesis: 503 switches once and records fallback m
         });
         const result = await res.json();
         assert.equal(res.status, 200);
-        assert.deepEqual(requests.map((r) => r.body.model), ["gpt-6.2-sol", "claude-sonnet-5-6"]);
+        assert.deepEqual(
+          requests.map((r) => r.body.model),
+          ["gpt-6.2-sol", "claude-sonnet-5-6"],
+        );
         assert.equal(requests[0].body.reasoning_effort, "none");
         assert.equal("reasoning_effort" in requests[1].body, false);
         assert.equal(result.quiet, false);

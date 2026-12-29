@@ -1,18 +1,4 @@
-/**
- * COMPUTE WINS CW-04 — cross-vendor healthy-model fallback for gateway LLM calls.
- *
- * One dependency-free helper shared by every upstream model request:
- * - fallback ladder configured via `W9_FALLBACK_MODELS` (comma separated) with a safe
- *   cross-vendor default;
- * - hard disallowed-model filter (built-in denylist + `W9_DISALLOWED_MODELS` extension) —
- *   a disallowed model is never selected automatically;
- * - only explicit provider/infrastructure failures trigger a switch: HTTP 429, 5xx,
- *   400 unknown provider / model_not_found, credential failures (401/403) and upstream
- *   connection reset / timeout. Business or 4xx validation errors never trigger a switch;
- * - at most ONE automatic model-switch retry. If the fallback also fails, the call aborts
- *   and throws a `ModelFallbackExhaustedError` carrying both failures;
- * - every switch is logged and surfaced through `fallbackFrom` / `fallbackTo` metadata.
- */
+/** COMPUTE WINS CW-04 — cross-vendor healthy-model fallback for gateway LLM calls. */
 
 import { isDisallowedModel, redactSecretsText } from "./backgroundRuntime.mjs";
 
@@ -63,10 +49,16 @@ const NETWORK_ERROR_MESSAGE_RE =
 
 function splitModelList(value) {
   if (Array.isArray(value)) {
-    return value.filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean);
+    return value
+      .filter((item) => typeof item === "string")
+      .map((item) => item.trim())
+      .filter(Boolean);
   }
   if (typeof value !== "string") return [];
-  return value.split(",").map((item) => item.trim()).filter(Boolean);
+  return value
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
 }
 
 function dedupeModels(list) {
@@ -91,7 +83,12 @@ export function parseFallbackModels(value) {
  * - `fallbackModels` option wins, then `W9_FALLBACK_MODELS` from `env`/process.env, then defaults;
  * - the primary model itself, duplicates and any disallowed model are removed.
  */
-export function resolveFallbackModels({ primaryModel, env = process.env, fallbackModels, limit = 8 } = {}) {
+export function resolveFallbackModels({
+  primaryModel,
+  env = process.env,
+  fallbackModels,
+  limit = 8,
+} = {}) {
   const envObj = env && typeof env === "object" ? env : {};
   const rawConfigured =
     fallbackModels !== undefined
@@ -117,7 +114,12 @@ export function resolveFallbackModels({ primaryModel, env = process.env, fallbac
 }
 
 /** Pick the first allowed fallback model that has not been attempted in this call. */
-export function pickFallbackModel({ primaryModel, attemptedModels = [], env = process.env, fallbackModels } = {}) {
+export function pickFallbackModel({
+  primaryModel,
+  attemptedModels = [],
+  env = process.env,
+  fallbackModels,
+} = {}) {
   const attempted = new Set(
     [primaryModel, ...attemptedModels]
       .filter((model) => typeof model === "string" && model.trim())
@@ -157,22 +159,48 @@ export function classifyModelFailure(input) {
     else if (typeof input.errorBody === "string") bodyText = input.errorBody;
   }
   let code = isObject && typeof input.code === "string" ? input.code : "";
-  if (!code && isObject && input.cause && typeof input.cause === "object" && typeof input.cause.code === "string") {
+  if (
+    !code &&
+    isObject &&
+    input.cause &&
+    typeof input.cause === "object" &&
+    typeof input.cause.code === "string"
+  ) {
     code = input.cause.code;
   }
-  const message = isObject && typeof input.message === "string" ? input.message : String(input ?? "");
+  const message =
+    isObject && typeof input.message === "string" ? input.message : String(input ?? "");
   const name = isObject && typeof input.name === "string" ? input.name : "";
 
   if (status !== null) {
-    if (status === 429) return { eligible: true, kind: "rate_limited", status, reason: "HTTP 429 rate limited" };
-    if (status === 408) return { eligible: true, kind: "timeout", status, reason: "HTTP 408 request timeout" };
-    if (status >= 500 && status <= 599) return { eligible: true, kind: "upstream_5xx", status, reason: `HTTP ${status}` };
-    if (status === 401 || status === 403) return { eligible: true, kind: "credential", status, reason: `HTTP ${status} credential failure` };
+    if (status === 429)
+      return { eligible: true, kind: "rate_limited", status, reason: "HTTP 429 rate limited" };
+    if (status === 408)
+      return { eligible: true, kind: "timeout", status, reason: "HTTP 408 request timeout" };
+    if (status >= 500 && status <= 599)
+      return { eligible: true, kind: "upstream_5xx", status, reason: `HTTP ${status}` };
+    if (status === 401 || status === 403)
+      return {
+        eligible: true,
+        kind: "credential",
+        status,
+        reason: `HTTP ${status} credential failure`,
+      };
     if (status === 400) {
       if (MODEL_CONFIG_400_RE.test(bodyText) || MODEL_CONFIG_400_RE.test(message)) {
-        return { eligible: true, kind: "unknown_provider", status, reason: "HTTP 400 unknown provider / model unavailable" };
+        return {
+          eligible: true,
+          kind: "unknown_provider",
+          status,
+          reason: "HTTP 400 unknown provider / model unavailable",
+        };
       }
-      return { eligible: false, kind: "invalid_request", status, reason: "HTTP 400 request validation error" };
+      return {
+        eligible: false,
+        kind: "invalid_request",
+        status,
+        reason: "HTTP 400 request validation error",
+      };
     }
     if (status >= 400 && status < 500) {
       return { eligible: false, kind: "client_error", status, reason: `HTTP ${status}` };
@@ -192,7 +220,12 @@ export function classifyModelFailure(input) {
   if (NETWORK_ERROR_MESSAGE_RE.test(`${bodyText}\n${message}`)) {
     return { eligible: true, kind: "network", status, reason: "upstream connection failure" };
   }
-  return { eligible: false, kind: "unknown", status, reason: redactSecretsText(message).slice(0, 120) };
+  return {
+    eligible: false,
+    kind: "unknown",
+    status,
+    reason: redactSecretsText(message).slice(0, 120),
+  };
 }
 
 export function isFallbackEligibleFailure(input) {
@@ -210,7 +243,14 @@ function summarizeFailure(error) {
 
 /** Thrown when the primary model failed with an infrastructure error and the one fallback also failed. */
 export class ModelFallbackExhaustedError extends Error {
-  constructor({ primaryModel, fallbackModel, primaryError, fallbackError, classification, attempts }) {
+  constructor({
+    primaryModel,
+    fallbackModel,
+    primaryError,
+    fallbackError,
+    classification,
+    attempts,
+  }) {
     const primarySummary = summarizeFailure(primaryError);
     const fallbackSummary = summarizeFailure(fallbackError);
     super(
@@ -232,15 +272,7 @@ export class ModelFallbackExhaustedError extends Error {
   }
 }
 
-/**
- * Execute `attempt(model, meta)` and, on an explicit infrastructure failure, retry ONCE with the
- * first healthy allowed fallback model.
- *
- * Returns `{ value, model, fallbackFrom, fallbackTo, attempts }` on success
- * (`fallbackFrom`/`fallbackTo` are `null` when no switch happened).
- * Throws the original error when the failure is not fallback-eligible or no fallback exists, and
- * `ModelFallbackExhaustedError` when the single fallback attempt also fails.
- */
+/** Execute `attempt(model, meta)` and, on an explicit infrastructure failure, retry ONCE with the */
 export async function callWithModelFallback({
   model,
   attempt,
@@ -257,7 +289,9 @@ export async function callWithModelFallback({
   const envObj = env && typeof env === "object" ? env : process.env;
   const requestedBudget = Number(maxFallbacks);
   const retryBudget = Math.min(
-    Number.isFinite(requestedBudget) && requestedBudget >= 0 ? Math.floor(requestedBudget) : MAX_FALLBACK_RETRIES,
+    Number.isFinite(requestedBudget) && requestedBudget >= 0
+      ? Math.floor(requestedBudget)
+      : MAX_FALLBACK_RETRIES,
     MAX_FALLBACK_RETRIES,
   );
   const attempts = [];
@@ -267,7 +301,8 @@ export async function callWithModelFallback({
   // Defensive: never send a disallowed primary model upstream; switch to the first allowed model.
   if (isDisallowedModel(primaryModel, { env: envObj })) {
     const allowed = resolveFallbackModels({ primaryModel: "", env: envObj, fallbackModels });
-    if (allowed.length === 0) throw new Error(`Model is disallowed by global policy: ${primaryModel}`);
+    if (allowed.length === 0)
+      throw new Error(`Model is disallowed by global policy: ${primaryModel}`);
     initialFallbackFrom = primaryModel;
     primaryModel = allowed[0];
   }
@@ -275,7 +310,10 @@ export async function callWithModelFallback({
   const runAttempt = async (usedModel, attemptNumber) => {
     const startedAt = Date.now();
     try {
-      const value = await attempt(usedModel, { attempt: attemptNumber, isFallback: attemptNumber > 1 });
+      const value = await attempt(usedModel, {
+        attempt: attemptNumber,
+        isFallback: attemptNumber > 1,
+      });
       attempts.push({ model: usedModel, ok: true, durationMs: Date.now() - startedAt });
       return { ok: true, value };
     } catch (error) {
@@ -444,7 +482,8 @@ export async function postChatCompletionWithFallback({
   onFallback,
   label = "llm",
 } = {}) {
-  const makeBody = typeof buildBody === "function" ? buildBody : (usedModel) => ({ ...(body || {}), model: usedModel });
+  const makeBody =
+    typeof buildBody === "function" ? buildBody : (usedModel) => ({ ...body, model: usedModel });
   const outcome = await callWithModelFallback({
     model,
     env,

@@ -20,7 +20,6 @@ import { resolveOlderSettledScopes } from "@t3tools/client-runtime/state/thread-
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { AsyncResult, Atom } from "effect/reactivity";
-import { useMemo } from "react";
 
 import { environmentCatalog } from "../../connection/catalog";
 import { connectionAtomRuntime } from "../../connection/runtime";
@@ -34,15 +33,7 @@ import {
   olderSettledFingerprint,
 } from "./activityHeatmap.logic";
 
-/**
- * Read-only backfill for the Activity heatmap.
- *
- * Older settled threads that the shell snapshot omitted (`olderSettled` cut) are paged from
- * `orchestration.getOlderSettledThreads` (limit 50, all projects) until the page leaves the
- * 20-week window. This module deliberately never touches `useOlderSettledShelf` or
- * `threadFamilies.mountRows`: results stay local to the heatmap, so the sidebar's Settled
- * shelf, thread list and scroll position are unaffected.
- */
+/** Read-only backfill for the Activity heatmap. */
 
 interface OlderSettledReadInput {
   readonly generation: number;
@@ -282,19 +273,9 @@ export function useActivityHeatmapOlderThreads(
   options: UseActivityHeatmapOlderOptions,
 ): ActivityHeatmapOlderState {
   const { enabled, excludedEnvironmentIds, scopedProjectKeys, windowStartMs } = options;
-  const excluded = useMemo(
-    () => [...new Set(excludedEnvironmentIds)].sort(),
-    [excludedEnvironmentIds],
-  );
-  const scoped = useMemo(
-    () =>
-      scopedProjectKeys == null ? null : [...new Set(scopedProjectKeys)].sort(),
-    [scopedProjectKeys],
-  );
-  const key = useMemo(
-    () => JSON.stringify({ windowStartMs, excluded, scoped } satisfies OlderStateKey),
-    [windowStartMs, excluded, scoped],
-  );
+  const excluded = [...new Set(excludedEnvironmentIds)].sort();
+  const scoped = scopedProjectKeys == null ? null : [...new Set(scopedProjectKeys)].sort();
+  const key = JSON.stringify({ windowStartMs, excluded, scoped } satisfies OlderStateKey);
   const active = enabled && Number.isFinite(windowStartMs);
   return useAtomValue(active ? olderStateAtom(key) : EMPTY_OLDER_ATOM);
 }

@@ -1,7 +1,13 @@
-import test from "node:test";
-import assert from "node:assert/strict";
+import * as NodeTest from "node:test";
+import * as NodeAssert from "node:assert/strict";
 import { openV3Database } from "./db.mjs";
-import { canonicalJson, sha256Hex, W9Error, CHECKPOINT_CHANNELS, APPROVAL_STATUS } from "./contracts.mjs";
+import {
+  canonicalJson,
+  sha256Hex,
+  W9Error,
+  CHECKPOINT_CHANNELS,
+  APPROVAL_STATUS,
+} from "./contracts.mjs";
 import {
   createLineageTracker,
   createApprovalManager,
@@ -12,6 +18,9 @@ import {
   MAX_AUDIENCE_SESSIONS,
   DEFAULT_HANDOFF_TTL_MS,
 } from "./approvalsAndLineage.mjs";
+
+const test = NodeTest.default;
+const assert = NodeAssert.default;
 
 function setup(opts = {}) {
   const store = openV3Database(":memory:");
@@ -26,12 +35,12 @@ function setup(opts = {}) {
     },
     get: () => t,
   };
-  const lineage = createLineageTracker({ store, now: clock.now, ...(opts.lineage || {}) });
+  const lineage = createLineageTracker({ store, now: clock.now, ...opts.lineage });
   const approvals = createApprovalManager({
     store,
     lineageTracker: lineage,
     now: clock.now,
-    ...(opts.approvals || {}),
+    ...opts.approvals,
   });
   const cp = createRunCheckpointer({ store, now: clock.now });
   return { store, clock, lineage, approvals, cp, close: () => store.close() };
@@ -45,10 +54,6 @@ function assertW9(fn, code, status) {
     return true;
   });
 }
-
-// ---------------------------------------------------------------------------
-// 1. Execution lineage
-// ---------------------------------------------------------------------------
 
 test("lineage: records tree, derives depth, inherits parent session, enforces max depth 16", () => {
   assert.equal(MAX_LINEAGE_DEPTH, 16);
@@ -126,9 +131,20 @@ test("lineage: records tree, derives depth, inherits parent session, enforces ma
     );
 
     // Invalid args
-    assertW9(() => s.lineage.recordLineage({ runId: "", instanceId: "i", botId: "b", sessionKey: "s" }), "INVALID_ARGUMENT", 400);
     assertW9(
-      () => s.lineage.recordLineage({ runId: "r", instanceId: "i", botId: "b", sessionKey: "s", lifecycleGeneration: 0 }),
+      () => s.lineage.recordLineage({ runId: "", instanceId: "i", botId: "b", sessionKey: "s" }),
+      "INVALID_ARGUMENT",
+      400,
+    );
+    assertW9(
+      () =>
+        s.lineage.recordLineage({
+          runId: "r",
+          instanceId: "i",
+          botId: "b",
+          sessionKey: "s",
+          lifecycleGeneration: 0,
+        }),
       "INVALID_ARGUMENT",
       400,
     );
@@ -173,10 +189,28 @@ test("lineage: resolveAudienceSessions walks ancestors, dedupes, stops on cycles
 
     // root -> child -> grandchild
     s.lineage.recordLineage({ runId: "r0", instanceId: "i", botId: "b0", sessionKey: "sess:root" });
-    s.lineage.recordLineage({ runId: "r1", instanceId: "i", botId: "b1", sessionKey: "sess:child", parentRunId: "r0" });
-    s.lineage.recordLineage({ runId: "r2", instanceId: "i", botId: "b2", sessionKey: "sess:grand", parentRunId: "r1" });
+    s.lineage.recordLineage({
+      runId: "r1",
+      instanceId: "i",
+      botId: "b1",
+      sessionKey: "sess:child",
+      parentRunId: "r0",
+    });
+    s.lineage.recordLineage({
+      runId: "r2",
+      instanceId: "i",
+      botId: "b2",
+      sessionKey: "sess:grand",
+      parentRunId: "r1",
+    });
     // Duplicate session in tree (another run for the same child session)
-    s.lineage.recordLineage({ runId: "r3", instanceId: "i", botId: "b3", sessionKey: "sess:grand", parentRunId: "r1" });
+    s.lineage.recordLineage({
+      runId: "r3",
+      instanceId: "i",
+      botId: "b3",
+      sessionKey: "sess:grand",
+      parentRunId: "r1",
+    });
 
     assert.deepEqual(s.lineage.resolveAudienceSessions("sess:grand"), [
       "sess:grand",
@@ -235,10 +269,6 @@ test("lineage: resolveAudienceSessions walks ancestors, dedupes, stops on cycles
     s.close();
   }
 });
-
-// ---------------------------------------------------------------------------
-// 2. One-time handoff tokens
-// ---------------------------------------------------------------------------
 
 test("handoff: issues 60s TTL token, redeems once atomically, rejects replay / expiry / mismatch", () => {
   assert.equal(DEFAULT_HANDOFF_TTL_MS, 60_000);
@@ -335,21 +365,32 @@ test("handoff: issues 60s TTL token, redeems once atomically, rejects replay / e
 
     // Argument validation
     assertW9(() => s.lineage.redeemHandoff(""), "INVALID_ARGUMENT", 400);
-    assertW9(() => s.lineage.createHandoff({ runId: "", botId: "b", sessionKey: "s", instanceId: "i" }), "INVALID_ARGUMENT", 400);
+    assertW9(
+      () => s.lineage.createHandoff({ runId: "", botId: "b", sessionKey: "s", instanceId: "i" }),
+      "INVALID_ARGUMENT",
+      400,
+    );
   } finally {
     s.close();
   }
 });
 
-// ---------------------------------------------------------------------------
-// 3. 5-state CAS approvals + audience escalation
-// ---------------------------------------------------------------------------
-
 test("approvals: canonical requestBinding is key-order independent, audience escalates, pending cap enforced", () => {
   const s = setup({ approvals: { maxPendingPerBot: 2 } });
   try {
-    s.lineage.recordLineage({ runId: "r0", instanceId: "i", botId: "bot:root", sessionKey: "sess:root" });
-    s.lineage.recordLineage({ runId: "r1", instanceId: "i", botId: "bot:child", sessionKey: "sess:child", parentRunId: "r0" });
+    s.lineage.recordLineage({
+      runId: "r0",
+      instanceId: "i",
+      botId: "bot:root",
+      sessionKey: "sess:root",
+    });
+    s.lineage.recordLineage({
+      runId: "r1",
+      instanceId: "i",
+      botId: "bot:child",
+      sessionKey: "sess:child",
+      parentRunId: "r0",
+    });
 
     const payloadA = { command: "rm -rf /tmp/x", nested: { b: 2, a: [1, { z: true, y: null }] } };
     const payloadB = { nested: { a: [1, { y: null, z: true }], b: 2 }, command: "rm -rf /tmp/x" };
@@ -928,8 +969,19 @@ test("approvals: allow-once CAS consume is single-use, binding-checked and rejec
 test("approvals: subscribe replays pending cards first, then pushes revision-ordered increments with audience fan-out", () => {
   const s = setup();
   try {
-    s.lineage.recordLineage({ runId: "r0", instanceId: "i", botId: "bot:root", sessionKey: "sess:root" });
-    s.lineage.recordLineage({ runId: "r1", instanceId: "i", botId: "bot:child", sessionKey: "sess:child", parentRunId: "r0" });
+    s.lineage.recordLineage({
+      runId: "r0",
+      instanceId: "i",
+      botId: "bot:root",
+      sessionKey: "sess:root",
+    });
+    s.lineage.recordLineage({
+      runId: "r1",
+      instanceId: "i",
+      botId: "bot:child",
+      sessionKey: "sess:child",
+      parentRunId: "r0",
+    });
 
     const a1 = s.approvals.createApproval({
       kind: "tool.call",
@@ -1078,10 +1130,6 @@ test("approvals: subscribe replays pending cards first, then pushes revision-ord
   }
 });
 
-// ---------------------------------------------------------------------------
-// 4. LangGraphJS-style dual-table checkpointer + interrupt()/resume()
-// ---------------------------------------------------------------------------
-
 test("checkpointer: saveCheckpoint / getLatestCheckpoint / listCheckpoints with namespaces and parent linkage", () => {
   const s = setup();
   try {
@@ -1142,7 +1190,10 @@ test("checkpointer: saveCheckpoint / getLatestCheckpoint / listCheckpoints with 
 
     const nsLatest = s.cp.getLatestCheckpoint("th-1", "sub");
     assert.equal(nsLatest.checkpointId, "cp-ns-1");
-    assert.deepEqual(s.cp.listCheckpoints("th-1", "sub").map((c) => c.checkpointId), ["cp-ns-1"]);
+    assert.deepEqual(
+      s.cp.listCheckpoints("th-1", "sub").map((c) => c.checkpointId),
+      ["cp-ns-1"],
+    );
 
     assert.equal(s.cp.getLatestCheckpoint("th-unknown"), null);
     assert.deepEqual(s.cp.listCheckpoints("th-unknown"), []);
@@ -1156,9 +1207,21 @@ test("checkpointer: saveCheckpoint / getLatestCheckpoint / listCheckpoints with 
       409,
     );
     // Validation
-    assertW9(() => s.cp.saveCheckpoint({ threadId: "", checkpointId: "x", step: 0, state: {} }), "INVALID_ARGUMENT", 400);
-    assertW9(() => s.cp.saveCheckpoint({ threadId: "th-1", checkpointId: "x", step: -1, state: {} }), "INVALID_ARGUMENT", 400);
-    assertW9(() => s.cp.saveCheckpoint({ threadId: "th-1", checkpointId: "x", step: 0 }), "INVALID_ARGUMENT", 400);
+    assertW9(
+      () => s.cp.saveCheckpoint({ threadId: "", checkpointId: "x", step: 0, state: {} }),
+      "INVALID_ARGUMENT",
+      400,
+    );
+    assertW9(
+      () => s.cp.saveCheckpoint({ threadId: "th-1", checkpointId: "x", step: -1, state: {} }),
+      "INVALID_ARGUMENT",
+      400,
+    );
+    assertW9(
+      () => s.cp.saveCheckpoint({ threadId: "th-1", checkpointId: "x", step: 0 }),
+      "INVALID_ARGUMENT",
+      400,
+    );
   } finally {
     s.close();
   }
@@ -1197,7 +1260,11 @@ test("checkpointer: putWrites uses OR IGNORE for regular channels and OR REPLACE
     });
     let rows = s.cp.getWrites("th", "", "cp-1", { taskId: "task-1" });
     assert.equal(rows.length, 2);
-    assert.deepEqual(rows[0].value, { text: "first" }, "OR IGNORE must not overwrite existing regular write");
+    assert.deepEqual(
+      rows[0].value,
+      { text: "first" },
+      "OR IGNORE must not overwrite existing regular write",
+    );
 
     // Auto idx continues after the max existing idx (no clobbering)
     s.cp.putWrites({
@@ -1326,7 +1393,8 @@ test("checkpointer: putWrites uses OR IGNORE for regular channels and OR REPLACE
       404,
     );
     assertW9(
-      () => s.cp.putWrites({ threadId: "th", checkpointId: "cp-1", taskId: "task-1", writes: "nope" }),
+      () =>
+        s.cp.putWrites({ threadId: "th", checkpointId: "cp-1", taskId: "task-1", writes: "nope" }),
       "INVALID_ARGUMENT",
       400,
     );
@@ -1426,7 +1494,9 @@ test("checkpointer: interrupt() suspends with GraphInterruptSignal and resume() 
     assert.equal(pending.taskId, "task-deploy");
     assert.equal(pending.interruptId, signal.interruptId);
     assert.equal(pending.prompt, "Approve production deploy?");
-    assert.deepEqual(pending.questions, [{ id: "q1", text: "Allow deploy to prod?", options: ["allow-once", "deny"] }]);
+    assert.deepEqual(pending.questions, [
+      { id: "q1", text: "Allow deploy to prod?", options: ["allow-once", "deny"] },
+    ]);
     assert.equal(pending.approvalId, "apr_123");
 
     // Resume on a task with no pending interrupt fails closed
@@ -1514,7 +1584,13 @@ test("checkpointer: interrupt() suspends with GraphInterruptSignal and resume() 
 
     // Direct putWrites RESUME without deleting INTERRUPT still supersedes by recency,
     // and a newer INTERRUPT re-suspends the thread.
-    s.cp.saveCheckpoint({ threadId: "th-run", checkpointId: "cp-step-3", parentCheckpointId: "cp-step-2", step: 3, state: {} });
+    s.cp.saveCheckpoint({
+      threadId: "th-run",
+      checkpointId: "cp-step-3",
+      parentCheckpointId: "cp-step-2",
+      step: 3,
+      state: {},
+    });
     s.cp.putWrites({
       threadId: "th-run",
       checkpointId: "cp-step-3",
@@ -1568,7 +1644,14 @@ test("checkpointer: interrupt() suspends with GraphInterruptSignal and resume() 
       400,
     );
     assertW9(
-      () => s.cp.interruptRun({ threadId: "th-run", checkpointId: "cp-step-3", taskId: "t", prompt: "q", questions: "bad" }),
+      () =>
+        s.cp.interruptRun({
+          threadId: "th-run",
+          checkpointId: "cp-step-3",
+          taskId: "t",
+          prompt: "q",
+          questions: "bad",
+        }),
       "INVALID_ARGUMENT",
       400,
     );
@@ -1579,9 +1662,6 @@ test("checkpointer: interrupt() suspends with GraphInterruptSignal and resume() 
   }
 });
 
-// ---------------------------------------------------------------------------
-// P1-3: allow-once TTL enforcement + single-use atomic CAS
-// ---------------------------------------------------------------------------
 test("approvals: consumeAllowOnce enforces TTL and returns expired without consuming (P1-3)", () => {
   const s = setup();
   try {

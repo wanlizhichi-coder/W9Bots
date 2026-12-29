@@ -82,11 +82,7 @@ function mergeVisibleOrderIntoSaved(
   return merged;
 }
 
-function moveKeyToIndex(
-  keys: ReadonlyArray<string>,
-  fromIndex: number,
-  toIndex: number,
-): string[] {
+function moveKeyToIndex(keys: ReadonlyArray<string>, fromIndex: number, toIndex: number): string[] {
   const next = [...keys];
   const [moved] = next.splice(fromIndex, 1);
   if (moved === undefined) return next;

@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
   hasUnseenCompletion,
@@ -15,22 +16,13 @@ import {
 
 import { SPRITES } from "./sprites";
 
-/*
- * Everything here lives in T3 Code's own thread groups, so any agent can change the sidebar with
- * `t3_thread_group`, and other clients show the same groups:
- *
- * - A section is a thread group. Groups that share a name share a section.
- * - A captain is a thread that leads its own group, `captain-<its thread id>`. Threads that it
- *   launches join that group on the server. The group's icon is the captain's look, and its name
- *   holds the subtitle and the section: "marketing: Campaigns and launches @ Growth".
- * - A pinned captain is a big tile at the top.
- */
+/** Everything here lives in T3 Code's own thread groups, so any agent can change the sidebar with */
 
 type Thread = EnvironmentThreadShell;
 
 const MAX_GROUP_NAME = 80;
 export const MAX_ROLE_LENGTH = 32;
-export const MAX_SECTION_LENGTH = 24;
+const MAX_SECTION_LENGTH = 24;
 const CAPTAIN_GROUP_PREFIX = "captain-";
 
 /** The Lucide icon and color on a captain's group. */
@@ -133,7 +125,7 @@ const isOpen = (thread: Thread, now: string) =>
   thread.settledOverride !== "settled" && !effectiveSnoozed(thread, { now });
 
 /** The section a thread's group puts it in. A captain's group outlives its captain by name. */
-export const sectionNameOf = (group: ThreadGroup) =>
+const sectionNameOf = (group: ThreadGroup) =>
   group.id.startsWith(CAPTAIN_GROUP_PREFIX) ? parseCaptainGroupName(group.name).title : group.name;
 
 const byAge = (a: Thread, b: Thread) => a.createdAt.localeCompare(b.createdAt);
@@ -426,12 +418,6 @@ const URGENCY: ReadonlyArray<CaptainPresence> = ["attention", "working", "unread
 export const urgentPresence = (presences: ReadonlyArray<CaptainPresence>): CaptainPresence =>
   URGENCY.find((presence) => presences.includes(presence)) ?? "idle";
 
-/** Every open thread, for the Inbox and Active work views. */
-export const openThreads = (threads: ReadonlyArray<Thread>, now: string) =>
-  threads
-    .filter((thread) => isOwnRow(thread) && isOpen(thread, now))
-    .toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-
 export function captainBrief(input: {
   readonly threadId: ThreadId;
   readonly traits: Pick<CaptainTraits, "role" | "look" | "section"> & { readonly name: string };
@@ -443,9 +429,7 @@ export function captainBrief(input: {
   const { name, role } = input.traits;
   const group = captainGroup(input.threadId, input.traits);
   const notes =
-    input.project === null
-      ? "MEMORY.md in this folder"
-      : "MEMORY.md in this project folder";
+    input.project === null ? "MEMORY.md in this folder" : "MEMORY.md in this project folder";
   return `You are ${name}, a captain in T3 Code: a permanent agent that owns one job. This thread is your home and never ends. The user comes back here to talk to you, and expects you to run your job, not to wait to be told each step.
 
 ## Your job${role ? `: ${role}` : ""}
@@ -458,7 +442,7 @@ You live on ${input.machine}, ${
   }${input.routine === null ? "" : `\nYour routine: ${input.routine}. It is already scheduled and posts here.`}
 
 ## Conversational rhythm (fast chat, heavy background work)
-- Treat this thread as a responsive, continuous chat with the user — NOT a slow coding ticket.
+- Treat this thread as a responsive, continuous chat with the user, NOT a slow coding ticket.
 - For ordinary questions, brainstorming, direction checks, or status already in memory: reply directly in 2–5 natural, concise sentences with NO unnecessary tool calls or long thinking.
 - For real heavy work (writing code, repo audits, tests, browser verification, multi-thread checks, generating prototypes/reports): NEVER block this chat thread doing it yourself. Immediately launch a dedicated background thread via \`t3_thread_launch\` (with \`notifyOnCompletion: true\`), confirm in one short sentence, and end your turn so the user can keep chatting right away.
 

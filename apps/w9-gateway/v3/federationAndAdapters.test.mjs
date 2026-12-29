@@ -1,9 +1,10 @@
-import test from "node:test";
-import assert from "node:assert/strict";
-import os from "node:os";
-import fs from "node:fs";
-import path from "node:path";
-import { PassThrough } from "node:stream";
+/* oxlint-disable t3code/no-real-time-wait-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
+import * as NodeTest from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeOS from "node:os";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeStream from "node:stream";
 import { openV3Database } from "./db.mjs";
 import {
   A2A_TASK_STATE,
@@ -27,9 +28,12 @@ import {
   verifyAgentCardSignature,
 } from "./federationAndAdapters.mjs";
 
-// ============================================================================
-// 1. Tailscale Address Detection, Orca pairing_revision Fencing & AgentCard
-// ============================================================================
+const test = NodeTest.default;
+const assert = NodeAssert.default;
+const os = NodeOS;
+const fs = NodeFS;
+const path = NodePath;
+const { PassThrough } = NodeStream;
 
 test("detectTailscaleAddresses accurately identifies 100.64.0.0/10 and fd7a:115c:a1e0::/48 without hardcoded IPs", () => {
   assert.equal(isTailscaleIpv4("100.63.255.255"), false);
@@ -171,10 +175,6 @@ test("Orca pairing_revision fencing increments on fingerprint rotation and block
     store.close();
   }
 });
-
-// ============================================================================
-// 2. A2A-lite 8-State Task Machine, Hot-Potato Closure, Webhooks & Deduplication
-// ============================================================================
 
 test("A2A 8-state machine enforces Hot-Potato closureReason, terminal immutability, ordered signed webhooks & generation dedup", async () => {
   const store = openV3Database(":memory:");
@@ -356,13 +356,12 @@ test("A2A 8-state machine enforces Hot-Potato closureReason, terminal immutabili
   }
 });
 
-// ============================================================================
-// 3. Paperclip 4-Method W9Adapter Registry & Disallowed Model Policy
-// ============================================================================
-
 test("createAdapterRegistry exposes 3 built-in 4-method adapters, parses local_cli JSON metrics, and bans fable 5.2", async () => {
   const registry = createAdapterRegistry();
-  const types = registry.list().map((a) => a.type).sort();
+  const types = registry
+    .list()
+    .map((a) => a.type)
+    .sort();
   assert.deepEqual(types, ["local_cli", "openclaw_gateway", "t3_thread"]);
 
   // 1. local_cli: real parameterized Node subprocess emitting JSON metrics + disallowed model ban
@@ -499,10 +498,6 @@ test("createAdapterRegistry exposes 3 built-in 4-method adapters, parses local_c
   assert.equal(registry.list().length, 4);
 });
 
-// ============================================================================
-// 4. OpenRig ACP NDJSON Stdio Bidirectional Bridge over In-Memory PassThrough
-// ============================================================================
-
 test("ACP NDJSON bridge completes full bidirectional initialize -> session/new -> session/prompt -> session/request_permission -> session/update conversation over PassThrough", async () => {
   const clientToAgent = new PassThrough();
   const agentToClient = new PassThrough();
@@ -618,10 +613,6 @@ test("ACP NDJSON bridge completes full bidirectional initialize -> session/new -
     agentPeer.close();
   }
 });
-
-// ============================================================================
-// 5. CowAgent Multi-Instance IM Channel Router, Persistent Dedup & Trace Guard
-// ============================================================================
 
 test("CowAgent channel router supports multi-instance platforms, credential whitelisting, cross-restart dedup, @mention routing & delegation anti-loop", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "w9v3-chan-"));
@@ -836,15 +827,13 @@ test("Stdio JSON-RPC peer handles split UTF-8 NDJSON chunks, request timeouts, a
   assert.equal(cancelledRun.status, "cancelled");
 });
 
-
-// ============================================================================
-// Wave 2 / Slice W2 — A2A webhook SSRF protection & 10s timeout
-// ============================================================================
-
 test("P0-7 validateWebhookUrl enforces https/trusted-peer rules and blocks private/internal SSRF targets", () => {
   assert.equal(validateWebhookUrl(null), null);
   assert.equal(validateWebhookUrl(""), null);
-  assert.equal(validateWebhookUrl("https://hooks.example.com/a2a"), "https://hooks.example.com/a2a");
+  assert.equal(
+    validateWebhookUrl("https://hooks.example.com/a2a"),
+    "https://hooks.example.com/a2a",
+  );
 
   const blocked = [
     "http://hooks.example.com/a2a",
@@ -879,11 +868,16 @@ test("P0-7 validateWebhookUrl enforces https/trusted-peer rules and blocks priva
 
   // Explicit trusted peer may use http/private addresses, but not another origin.
   assert.equal(
-    validateWebhookUrl("http://127.0.0.1:9100/hook", { trustedPeers: ["http://127.0.0.1:9100/a2a"] }),
+    validateWebhookUrl("http://127.0.0.1:9100/hook", {
+      trustedPeers: ["http://127.0.0.1:9100/a2a"],
+    }),
     "http://127.0.0.1:9100/hook",
   );
   assert.throws(
-    () => validateWebhookUrl("http://127.0.0.1:9101/hook", { trustedPeers: ["http://127.0.0.1:9100/a2a"] }),
+    () =>
+      validateWebhookUrl("http://127.0.0.1:9101/hook", {
+        trustedPeers: ["http://127.0.0.1:9100/a2a"],
+      }),
     (err) => err.code === "WEBHOOK_URL_FORBIDDEN",
   );
   // allowPrivateWebhooks remains available for loopback unit tests.
@@ -914,7 +908,13 @@ test("P0-7 A2A engine rejects SSRF webhookUrl, honors allowPrivateWebhooks/trust
       "https://localhost/hook",
     ]) {
       assert.throws(
-        () => engine.sendMessage({ taskId: `bad-${calls.length}`, targetBotId: "bot-b", message: "hi", webhookUrl }),
+        () =>
+          engine.sendMessage({
+            taskId: `bad-${calls.length}`,
+            targetBotId: "bot-b",
+            message: "hi",
+            webhookUrl,
+          }),
         (err) => err.code === "WEBHOOK_URL_FORBIDDEN" && err.status === 400,
         webhookUrl,
       );
@@ -931,7 +931,10 @@ test("P0-7 A2A engine rejects SSRF webhookUrl, honors allowPrivateWebhooks/trust
     await engine.flushWebhooks("pub-https");
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, "https://hooks.example.com/a2a");
-    assert.ok(calls[0].init.signal instanceof AbortSignal, "webhookFetch must receive an AbortSignal timeout");
+    assert.ok(
+      calls[0].init.signal instanceof AbortSignal,
+      "webhookFetch must receive an AbortSignal timeout",
+    );
     assert.equal(calls[0].init.signal.aborted, false);
 
     // Loopback plain-http works only with allowPrivateWebhooks or trustedPeers.

@@ -1,10 +1,17 @@
-import test from "node:test";
-import assert from "node:assert/strict";
-import { mkdtemp, rm, readFile, writeFile, readdir } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
+/* oxlint-disable t3code/no-polling-loop-in-tests, t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
+import * as NodeTest from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 
 import { createSharedDataStore, SAFE_IDENTIFIER_RE } from "./sharedData.mjs";
+
+const test = NodeTest.default;
+const assert = NodeAssert.default;
+const { mkdtemp, rm, readFile, writeFile, readdir } = NodeFSP;
+const { tmpdir } = NodeOS;
+const path = NodePath;
 
 async function makeStore(t, options = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "w9-shared-data-"));
@@ -88,7 +95,15 @@ test("table lifecycle: create, list, idempotent create, alter, drop", async (t) 
   );
 
   // Invalid table identifiers.
-  for (const badName of ["_ledger", "led ger", "ledger-1", "1ledger", "", "a;drop", "x".repeat(65)]) {
+  for (const badName of [
+    "_ledger",
+    "led ger",
+    "ledger-1",
+    "1ledger",
+    "",
+    "a;drop",
+    "x".repeat(65),
+  ]) {
     await assert.rejects(
       store.createTable({ botKey: "Tibo", table: badName, columns: ["item"] }),
       /identifier|table name/i,
@@ -156,10 +171,7 @@ test("table lifecycle: create, list, idempotent create, alter, drop", async (t) 
     store.alterTable({ botKey: "Poteto", table: "ledger", addColumns: [] }),
     /owner|permission/i,
   );
-  await assert.rejects(
-    store.dropTable({ botKey: "Poteto", table: "ledger" }),
-    /owner|permission/i,
-  );
+  await assert.rejects(store.dropTable({ botKey: "Poteto", table: "ledger" }), /owner|permission/i);
 
   const dropped = await store.dropTable({ botKey: "Tibo", table: "ledger" });
   assert.deepEqual(dropped, { ok: true, dropped: "ledger" });
@@ -176,7 +188,10 @@ test("table lifecycle: create, list, idempotent create, alter, drop", async (t) 
   assert.deepEqual(forced, { ok: true, dropped: "t2" });
 
   const remaining = await adminStore.listTables();
-  assert.deepEqual(remaining.tables.map((tbl) => tbl.name), ["t3"]);
+  assert.deepEqual(
+    remaining.tables.map((tbl) => tbl.name),
+    ["t3"],
+  );
 
   await assert.rejects(
     store.alterTable({ botKey: "Tibo", table: "missing", addColumns: ["a"] }),
@@ -201,10 +216,7 @@ test("creator-only governance while other bots can collaborate on rows", async (
     store.alterTable({ botKey: "Poteto", table: "orders", addColumns: ["status"] }),
     /owner|permission/i,
   );
-  await assert.rejects(
-    store.dropTable({ botKey: "Poteto", table: "orders" }),
-    /owner|permission/i,
-  );
+  await assert.rejects(store.dropTable({ botKey: "Poteto", table: "orders" }), /owner|permission/i);
 
   // Other bots can upsert and query.
   const inserted = await store.upsertRow({
@@ -531,8 +543,14 @@ test("queryTable filters, sorts deterministically, pages, and enforces bounds", 
     orderDir: "desc",
     limit: 10,
   });
-  assert.deepEqual(fruitDesc.rows.map((r) => r.qty), [7, 5, 2, 2]);
-  assert.deepEqual(fruitDesc.rows.slice(0, 2).map((r) => r.sku), ["F", "A"]);
+  assert.deepEqual(
+    fruitDesc.rows.map((r) => r.qty),
+    [7, 5, 2, 2],
+  );
+  assert.deepEqual(
+    fruitDesc.rows.slice(0, 2).map((r) => r.sku),
+    ["F", "A"],
+  );
   const fruitDescAgain = await store.queryTable({
     table: "items",
     where: { category: "fruit" },
@@ -540,7 +558,10 @@ test("queryTable filters, sorts deterministically, pages, and enforces bounds", 
     orderDir: "desc",
     limit: 10,
   });
-  assert.deepEqual(fruitDescAgain.rows.map((r) => r.sku), fruitDesc.rows.map((r) => r.sku));
+  assert.deepEqual(
+    fruitDescAgain.rows.map((r) => r.sku),
+    fruitDesc.rows.map((r) => r.sku),
+  );
 
   // Offset + limit paging.
   const page = await store.queryTable({
@@ -553,7 +574,10 @@ test("queryTable filters, sorts deterministically, pages, and enforces bounds", 
   });
   assert.equal(page.total, 4);
   assert.equal(page.offset, 1);
-  assert.deepEqual(page.rows.map((r) => r.qty), [2, 5]);
+  assert.deepEqual(
+    page.rows.map((r) => r.qty),
+    [2, 5],
+  );
   assert.equal(page.truncated, true);
 
   // Asking for everything remaining is not truncated.
@@ -601,10 +625,7 @@ test("queryTable filters, sorts deterministically, pages, and enforces bounds", 
     store.queryTable({ table: "items", orderBy: "_id", orderDir: "sideways" }),
     /orderDir|asc|desc/i,
   );
-  await assert.rejects(
-    store.queryTable({ table: "missing" }),
-    /not found|does not exist|missing/i,
-  );
+  await assert.rejects(store.queryTable({ table: "missing" }), /not found|does not exist|missing/i);
 });
 
 test("queryTable caps serialized row bytes and reports truncation", async (t) => {
@@ -913,13 +934,13 @@ test("failed persistence rolls back in-memory mutations", async (t) => {
     store.alterTable({ botKey: "Tibo", table: "ledger", addColumns: ["extra"] }),
     persistError,
   );
-  await assert.rejects(
-    store.dropTable({ botKey: "Tibo", table: "ledger" }),
-    persistError,
-  );
+  await assert.rejects(store.dropTable({ botKey: "Tibo", table: "ledger" }), persistError);
 
   const listed = await store.listTables();
-  assert.deepEqual(listed.tables.map((tbl) => tbl.name), ["ledger"]);
+  assert.deepEqual(
+    listed.tables.map((tbl) => tbl.name),
+    ["ledger"],
+  );
   assert.deepEqual(listed.tables[0].columns, ["id", "value"]);
   assert.equal(listed.tables[0].rowCount, 2);
 
@@ -946,10 +967,7 @@ test("validates constructor options", async () => {
     () => createSharedDataStore({ dataDir: "/tmp/x", redact: "not-a-function" }),
     /redact/i,
   );
-  assert.throws(
-    () => createSharedDataStore({ dataDir: "/tmp/x", maxTables: 0 }),
-    /maxTables/i,
-  );
+  assert.throws(() => createSharedDataStore({ dataDir: "/tmp/x", maxTables: 0 }), /maxTables/i);
   assert.throws(
     () => createSharedDataStore({ dataDir: "/tmp/x", maxQueryRows: -1 }),
     /maxQueryRows/i,
@@ -960,7 +978,17 @@ test("rejects disk snapshots that exceed configured table, column, row, or row-b
   const dir = await mkdtemp(path.join(tmpdir(), "w9-shared-data-limits-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = path.join(dir, "shared-data.json");
-  const payload = { version: 1, tables: { items: { name: "items", ownerBotKey: "Tibo", columns: ["a", "b"], rows: [{ _id: "1", a: "xxxxxxxxxxxxxxxx", _updatedBy: "Tibo", _updatedAt: "now" }] } } };
+  const payload = {
+    version: 1,
+    tables: {
+      items: {
+        name: "items",
+        ownerBotKey: "Tibo",
+        columns: ["a", "b"],
+        rows: [{ _id: "1", a: "xxxxxxxxxxxxxxxx", _updatedBy: "Tibo", _updatedAt: "now" }],
+      },
+    },
+  };
   await writeFile(file, JSON.stringify(payload), "utf8");
   const store = createSharedDataStore({ dataDir: dir, maxColumnsPerTable: 1, maxRowBytes: 4 });
   await assert.rejects(store.listTables(), /maxColumnsPerTable|maxRowBytes|corrupt/i);
@@ -973,14 +1001,19 @@ test("two shared-data instances merge concurrent writes without lost rows", asyn
   const first = createSharedDataStore({ dataDir: dir });
   const second = createSharedDataStore({ dataDir: dir });
   await first.createTable({ botKey: "Tibo", table: "events", columns: ["id"] });
-  await Promise.all(Array.from({ length: 20 }, (_, index) => (index % 2 ? first : second).upsertRow({ botKey: "Tibo", table: "events", row: { id: String(index) }, keyColumn: "id" })));
+  await Promise.all(
+    Array.from({ length: 20 }, (_, index) =>
+      (index % 2 ? first : second).upsertRow({
+        botKey: "Tibo",
+        table: "events",
+        row: { id: String(index) },
+        keyColumn: "id",
+      }),
+    ),
+  );
   const reopened = createSharedDataStore({ dataDir: dir });
   assert.equal((await reopened.queryTable({ table: "events", limit: 100 })).total, 20);
 });
-
-// ---------------------------------------------------------------------------
-// Nonce-guarded lockfile
-// ---------------------------------------------------------------------------
 
 test("shared data lock: a fresh foreign lock blocks until timeout and is never deleted", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "w9-shared-data-lock-fresh-"));
@@ -1085,7 +1118,12 @@ test("shared data lock: the store writes pid/nonce/acquiredAt and never deletes 
     lockPollMinMs: 2,
     lockPollMaxMs: 6,
   });
-  const write = store.upsertRow({ botKey: "Tibo", table: "events", row: { id: "new", payload: "y" }, keyColumn: "id" });
+  const write = store.upsertRow({
+    botKey: "Tibo",
+    table: "events",
+    row: { id: "new", payload: "y" },
+    keyColumn: "id",
+  });
   let observed = null;
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {
@@ -1127,7 +1165,13 @@ test("shared data lock: concurrent stores over a stale lock stay mutually exclus
     "utf8",
   );
   const stores = Array.from({ length: 4 }, () =>
-    createSharedDataStore({ dataDir: dir, lockStaleMs: 5000, lockTimeoutMs: 4000, lockPollMinMs: 2, lockPollMaxMs: 6 }),
+    createSharedDataStore({
+      dataDir: dir,
+      lockStaleMs: 5000,
+      lockTimeoutMs: 4000,
+      lockPollMinMs: 2,
+      lockPollMaxMs: 6,
+    }),
   );
   await stores[0].createTable({ botKey: "Tibo", table: "events", columns: ["id"] });
   await Promise.all(
@@ -1145,10 +1189,6 @@ test("shared data lock: concurrent stores over a stale lock stay mutually exclus
   await assert.rejects(readFile(lockPath, "utf8"), (error) => error.code === "ENOENT");
 });
 
-// ---------------------------------------------------------------------------
-// Wave 2 / Slice W2 — read-only listTables/queryTable (mtimeMs, size) cache
-// ---------------------------------------------------------------------------
-
 test("W2 read-only listTables/queryTable reuse the (mtimeMs, size) snapshot without locking while file is unchanged", async (t) => {
   const { store, dir } = await makeStore(t);
   await seedItems(store, [
@@ -1159,7 +1199,11 @@ test("W2 read-only listTables/queryTable reuse the (mtimeMs, size) snapshot with
   // Prime the snapshot.
   const firstList = await store.listTables();
   assert.equal(firstList.tables.length, 1);
-  const firstQuery = await store.queryTable({ table: "items", where: { category: "tools" }, limit: 10 });
+  const firstQuery = await store.queryTable({
+    table: "items",
+    where: { category: "tools" },
+    limit: 10,
+  });
   assert.equal(firstQuery.rows.length, 1);
 
   // Make the directory read-only: acquiring a new file lock would now fail,
@@ -1169,8 +1213,16 @@ test("W2 read-only listTables/queryTable reuse the (mtimeMs, size) snapshot with
   try {
     const cachedList = await store.listTables();
     assert.equal(cachedList.tables[0].rowCount, 2);
-    const cachedQuery = await store.queryTable({ table: "items", orderBy: "sku", orderDir: "asc", limit: 10 });
-    assert.deepEqual(cachedQuery.rows.map((r) => r.sku), ["A1", "B2"]);
+    const cachedQuery = await store.queryTable({
+      table: "items",
+      orderBy: "sku",
+      orderDir: "asc",
+      limit: 10,
+    });
+    assert.deepEqual(
+      cachedQuery.rows.map((r) => r.sku),
+      ["A1", "B2"],
+    );
   } finally {
     await chmod(dir, 0o755);
   }
@@ -1178,11 +1230,19 @@ test("W2 read-only listTables/queryTable reuse the (mtimeMs, size) snapshot with
   // An external writer changes the file: the next read detects the new
   // (mtimeMs, size) signature under lock and reloads the fresh snapshot.
   const other = createSharedDataStore({ dataDir: dir });
-  await other.createTable({ botKey: "Tibo", table: "extra", columns: ["k"], description: "external" });
+  await other.createTable({
+    botKey: "Tibo",
+    table: "extra",
+    columns: ["k"],
+    description: "external",
+  });
   await other.upsertRow({ botKey: "Tibo", table: "extra", row: { k: "v1" }, keyColumn: "k" });
 
   const refreshed = await store.listTables();
-  assert.deepEqual(refreshed.tables.map((x) => x.name), ["extra", "items"]);
+  assert.deepEqual(
+    refreshed.tables.map((x) => x.name),
+    ["extra", "items"],
+  );
   const refreshedQuery = await store.queryTable({ table: "extra", limit: 10 });
   assert.equal(refreshedQuery.rows.length, 1);
   assert.equal(refreshedQuery.rows[0].k, "v1");

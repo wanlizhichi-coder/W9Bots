@@ -900,7 +900,16 @@ export function selectMessageImageResources(
   for (const attachment of attachments ?? []) {
     if (!isImageAttachment(attachment)) continue;
     const previewUrl = attachment.previewUrl;
-    if (previewUrl?.startsWith("blob:") || previewUrl?.startsWith("data:") || previewUrl?.startsWith("http://") || previewUrl?.startsWith("https://")) continue;
+    if (
+      previewUrl?.startsWith("blob:") ||
+      previewUrl?.startsWith("data:") ||
+      // Gateway-hosted bot media URLs (/api/media/...) are already directly reachable.
+      (previewUrl !== undefined &&
+        (previewUrl.startsWith("http://") || previewUrl.startsWith("https://")) &&
+        previewUrl.includes("/api/media/"))
+    ) {
+      continue;
+    }
     attachmentIds.add(attachment.id);
   }
   return attachmentIds.size === 0

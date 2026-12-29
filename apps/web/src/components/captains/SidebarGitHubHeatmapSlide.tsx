@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useMemo, useState, type FormEvent, type KeyboardEvent } from "react";
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
+import { memo, useEffect, useState, type FormEvent, type KeyboardEvent } from "react";
 
 import { HeatmapGridBody } from "./ActivityHeatmapView";
 import { HEATMAP_WEEKS, type HeatmapDay } from "./activityHeatmap.logic";
@@ -57,7 +58,9 @@ function writeStoredUsername(username: string | null): void {
 function readCachedEntries(username: string): ReadonlyArray<GitHubContributionEntry> | null {
   try {
     if (typeof window === "undefined") return null;
-    const raw = window.localStorage.getItem(`${GITHUB_CACHE_STORAGE_KEY_PREFIX}${username.toLowerCase()}`);
+    const raw = window.localStorage.getItem(
+      `${GITHUB_CACHE_STORAGE_KEY_PREFIX}${username.toLowerCase()}`,
+    );
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<CachedGitHubData>;
     if (typeof parsed.savedAt !== "number" || Date.now() - parsed.savedAt > GITHUB_CACHE_TTL_MS) {
@@ -127,16 +130,16 @@ export function useGitHubContributions(options: {
   const [source, setSource] = useState<"static" | "public-api" | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
-  const setUsername = useCallback((raw: string): boolean => {
+  const setUsername = (raw: string): boolean => {
     const cleaned = sanitizeGitHubUsername(raw);
     if (cleaned === null) return false;
     setStoredUsername(cleaned);
     writeStoredUsername(cleaned);
     setError(null);
     return true;
-  }, []);
+  };
 
-  const refresh = useCallback(() => {
+  const refresh = () => {
     if (storedUsername !== null) {
       try {
         window.localStorage.removeItem(
@@ -147,8 +150,9 @@ export function useGitHubContributions(options: {
       }
     }
     setReloadNonce((n) => n + 1);
-  }, [storedUsername]);
+  };
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fetches GitHub contribution heatmap with AbortController cleanup
   useEffect(() => {
     if (!enabled || explicitEntries !== undefined) return;
     const controller = new AbortController();
@@ -240,17 +244,14 @@ export interface SidebarGitHubSlideProps {
   readonly onHideTooltip: () => void;
 }
 
-export function useGitHubSlideSummary(
+export function buildGitHubSlideSummary(
   data: SidebarGitHubDataState,
   anchor: Date,
 ): {
   readonly model: ReturnType<typeof buildGitHubHeatmapModel>;
   readonly metaLabel: string;
 } {
-  const model = useMemo(
-    () => buildGitHubHeatmapModel(data.entries ?? [], anchor),
-    [data.entries, anchor],
-  );
+  const model = buildGitHubHeatmapModel(data.entries ?? [], anchor);
   const metaLabel =
     data.entries !== null
       ? githubSummaryLabel(model.totalContributions)
@@ -278,26 +279,31 @@ export const SidebarGitHubHeatmapSlide = memo(function SidebarGitHubHeatmapSlide
 }) {
   const [uncontrolledEditing, setUncontrolledEditing] = useState(false);
   const editing = controlledEditing ?? uncontrolledEditing;
-  const setEditing = useCallback(
-    (next: boolean) => {
-      if (onEditingChange !== undefined) {
-        onEditingChange(next);
-      } else {
-        setUncontrolledEditing(next);
-      }
-    },
-    [onEditingChange],
-  );
+  const setEditing = (next: boolean) => {
+    if (onEditingChange !== undefined) {
+      onEditingChange(next);
+    } else {
+      setUncontrolledEditing(next);
+    }
+  };
   const [draft, setDraft] = useState(data.username ?? "");
   const [validationError, setValidationError] = useState<string | null>(null);
-
-  useEffect(() => {
+  const [prevEditSyncKey, setPrevEditSyncKey] = useState(`${editing}:${data.username ?? ""}`);
+  const editSyncKey = `${editing}:${data.username ?? ""}`;
+  if (editSyncKey !== prevEditSyncKey) {
+    setPrevEditSyncKey(editSyncKey);
     if (editing) {
       setDraft(data.username ?? "");
       setValidationError(null);
+    }
+  }
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- dismisses floating tooltip overlay when entering username edit mode
+  useEffect(() => {
+    if (editing) {
       onHideTooltip();
     }
-  }, [editing, data.username, onHideTooltip]);
+  }, [editing, onHideTooltip]);
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();

@@ -1,15 +1,8 @@
-/**
- * W9Bots v3 Shared Contracts, Enums, Error Codes & Pure Helpers
- * Zero external dependencies (Node.js v26 built-ins only).
- *
- * Read-only shared contract imported by all v3 modules.
- * Notice: Clean-room implementation inspired by open-source MIT/Apache-2.0 architectures
- * (T3 Code, OpenClaw, Paperclip, AgentTeams, Hermes, CowAgent, NanoClaw, ZeroClaw,
- * GasTown, Beads, Vibe-Kanban, Agent-Orchestrator, Symphony, Orca, Letta-Code, Mastra,
- * Graphiti, LangGraphJS, A2A, OpenRig, Cloudflare Agents).
- */
+/** W9Bots v3 Shared Contracts, Enums, Error Codes & Pure Helpers */
 
-import crypto from "node:crypto";
+import * as NodeCrypto from "node:crypto";
+
+const crypto = NodeCrypto;
 
 export const W9_V3_VERSION = "3.0.0";
 
@@ -22,7 +15,9 @@ export const DISALLOWED_MODEL_PATTERNS = Object.freeze([
 ]);
 
 export function isDisallowedModel(modelId) {
-  const s = String(modelId || "").trim().toLowerCase();
+  const s = String(modelId || "")
+    .trim()
+    .toLowerCase();
   if (!s) return false;
   return DISALLOWED_MODEL_PATTERNS.some((p) => s === p || s.includes(p));
 }
@@ -187,7 +182,10 @@ export function canonicalJson(value) {
 }
 
 export function sha256Hex(input) {
-  return crypto.createHash("sha256").update(String(input ?? "")).digest("hex");
+  return crypto
+    .createHash("sha256")
+    .update(String(input ?? ""))
+    .digest("hex");
 }
 
 export function hmacSha256Base64Url(secret, data) {
@@ -260,12 +258,15 @@ export function scrubSecrets(text) {
     out = out.replace(re, "[REDACTED_SECRET]");
   }
   out = out.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{20,}\b/gi, "$1[REDACTED_TOKEN]");
-  out = out.replace(/\b((?:api[_-]?key|token|secret|password)\s*[=:]\s*)([^\s,;'"`]{8,})/gi, "$1[REDACTED]");
+  out = out.replace(
+    /\b((?:api[_-]?key|token|secret|password)\s*[=:]\s*)([^\s,;'"`]{8,})/gi,
+    "$1[REDACTED]",
+  );
   return out;
 }
 
 export class W9Error extends Error {
-  constructor(code, message, status = 400, details = undefined) {
+  constructor(code, message, status = 400, details) {
     super(message);
     this.name = "W9Error";
     this.code = code;

@@ -1,14 +1,4 @@
-/**
- * W9Bots v3 — Execution Lineage, One-Time Handoffs, 5-State CAS Approvals,
- * Audience Escalation & LangGraphJS-style Dual-Table Checkpointer with interrupt()/resume().
- *
- * Zero external dependencies (Node.js v26 built-ins only).
- * Clean-room implementation inspired by the OpenClaw (MIT) approval/lineage patterns
- * and LangGraphJS (MIT) dual-table checkpoint + interrupt/resume design.
- *
- * Tables reused from db.mjs:
- *   execution_lineage, lineage_handoffs, approvals, run_checkpoints, run_writes
- */
+/** W9Bots v3 — Execution Lineage, One-Time Handoffs, 5-State CAS Approvals, */
 
 import {
   APPROVAL_STATUS,
@@ -37,12 +27,13 @@ const SYSTEM_CHANNEL_ALIASES = new Map([
   ["__resume__", CHECKPOINT_CHANNELS.RESUME],
 ]);
 
-// ---------------------------------------------------------------------------
-// Shared validation / normalization helpers
-// ---------------------------------------------------------------------------
-
 function requireStore(store, fnName) {
-  if (!store || !store.db || typeof store.db.prepare !== "function" || typeof store.withWriteTx !== "function") {
+  if (
+    !store ||
+    !store.db ||
+    typeof store.db.prepare !== "function" ||
+    typeof store.withWriteTx !== "function"
+  ) {
     throw new W9Error("INVALID_ARGUMENT", `${fnName} requires an openV3Database() store`, 400);
   }
 }
@@ -111,10 +102,6 @@ export function compareCodePoints(a, b) {
   return ca.length < cb.length ? -1 : 1;
 }
 
-// ---------------------------------------------------------------------------
-// 1. Execution lineage tracker + one-time handoff tokens
-// ---------------------------------------------------------------------------
-
 function rowToLineage(row) {
   if (!row) return null;
   return {
@@ -163,13 +150,7 @@ export function createLineageTracker({
   const db = store.db;
   const clock = makeClock(now);
 
-  /**
-   * Record a run in the execution lineage tree.
-   * Depth is derived from parentRunId (max MAX_LINEAGE_DEPTH). When parentRunId is
-   * supplied and parentSessionKey is omitted, the parent's session_key is inherited
-   * so resolveAudienceSessions() can walk upward. relation defaults to "root" for
-   * roots and "child" for runs with a parent.
-   */
+  /** Record a run in the execution lineage tree. */
   function recordLineage(input = {}) {
     const {
       runId,
@@ -221,9 +202,14 @@ export function createLineageTracker({
           .prepare("SELECT run_id, session_key, depth FROM execution_lineage WHERE run_id = ?")
           .get(effectiveParentRunId);
         if (!parent) {
-          throw new W9Error("LINEAGE_PARENT_NOT_FOUND", `parent run ${effectiveParentRunId} not found`, 404, {
-            parentRunId: effectiveParentRunId,
-          });
+          throw new W9Error(
+            "LINEAGE_PARENT_NOT_FOUND",
+            `parent run ${effectiveParentRunId} not found`,
+            404,
+            {
+              parentRunId: effectiveParentRunId,
+            },
+          );
         }
         depth = parent.depth + 1;
         if (depth > MAX_LINEAGE_DEPTH) {
@@ -345,7 +331,9 @@ export function createLineageTracker({
 
   function getHandoff(handoffToken) {
     requireNonEmptyString(handoffToken, "handoffToken");
-    return rowToHandoff(db.prepare("SELECT * FROM lineage_handoffs WHERE handoff_token = ?").get(handoffToken));
+    return rowToHandoff(
+      db.prepare("SELECT * FROM lineage_handoffs WHERE handoff_token = ?").get(handoffToken),
+    );
   }
 
   /**
@@ -359,12 +347,8 @@ export function createLineageTracker({
     if (expectations === null || typeof expectations !== "object") {
       throw new W9Error("INVALID_ARGUMENT", "expectations must be an object", 400);
     }
-    const {
-      expectedBotId,
-      expectedSessionKey,
-      expectedInstanceId,
-      expectedGeneration,
-    } = expectations;
+    const { expectedBotId, expectedSessionKey, expectedInstanceId, expectedGeneration } =
+      expectations;
     const nowMs = clock();
 
     return store.withWriteTx((tx) => {
@@ -383,11 +367,17 @@ export function createLineageTracker({
         };
       }
       if (nowMs >= row.expires_at_ms) {
-        return { ok: false, code: "HANDOFF_EXPIRED", reason: "expired", handoff: rowToHandoff(row) };
+        return {
+          ok: false,
+          code: "HANDOFF_EXPIRED",
+          reason: "expired",
+          handoff: rowToHandoff(row),
+        };
       }
 
       const mismatches = [];
-      if (typeof expectedBotId !== "string" || expectedBotId !== row.bot_id) mismatches.push("botId");
+      if (typeof expectedBotId !== "string" || expectedBotId !== row.bot_id)
+        mismatches.push("botId");
       if (typeof expectedSessionKey !== "string" || expectedSessionKey !== row.session_key) {
         mismatches.push("sessionKey");
       }
@@ -403,7 +393,13 @@ export function createLineageTracker({
         mismatches.push("generation");
       }
       if (mismatches.length > 0) {
-        return { ok: false, code: "HANDOFF_MISMATCH", reason: "mismatch", fields: mismatches, handoff: null };
+        return {
+          ok: false,
+          code: "HANDOFF_MISMATCH",
+          reason: "mismatch",
+          fields: mismatches,
+          handoff: null,
+        };
       }
 
       const upd = tx
@@ -471,10 +467,6 @@ export function createLineageTracker({
     resolveAudienceSessions,
   };
 }
-
-// ---------------------------------------------------------------------------
-// 2. 5-state CAS approval manager + audience escalation + subscriptions
-// ---------------------------------------------------------------------------
 
 function rowToApproval(row) {
   if (!row) return null;
@@ -572,7 +564,11 @@ function normalizeAllowedDecisions(input) {
   const out = [];
   for (const d of input) {
     if (typeof d !== "string" || !VALID_DECISIONS.has(d)) {
-      throw new W9Error("INVALID_ARGUMENT", `unsupported decision in allowedDecisions: ${String(d)}`, 400);
+      throw new W9Error(
+        "INVALID_ARGUMENT",
+        `unsupported decision in allowedDecisions: ${String(d)}`,
+        400,
+      );
     }
     if (!out.includes(d)) out.push(d);
   }
@@ -609,7 +605,10 @@ export function createApprovalManager({
 
   function emit(approval, action) {
     if (!approval || subscribers.size === 0) return;
-    const sessions = dedupeSessions([approval.sourceSessionKey, ...(approval.audienceSessions || [])]);
+    const sessions = dedupeSessions([
+      approval.sourceSessionKey,
+      ...(approval.audienceSessions || []),
+    ]);
     for (const sessionKey of sessions) {
       const set = subscribers.get(sessionKey);
       if (!set || set.size === 0) continue;
@@ -652,7 +651,9 @@ export function createApprovalManager({
 
   function getApproval(approvalId) {
     requireNonEmptyString(approvalId, "approvalId");
-    return rowToApproval(db.prepare("SELECT * FROM approvals WHERE approval_id = ?").get(approvalId));
+    return rowToApproval(
+      db.prepare("SELECT * FROM approvals WHERE approval_id = ?").get(approvalId),
+    );
   }
 
   /**
@@ -708,7 +709,11 @@ export function createApprovalManager({
         actionPayload: payload,
       });
     } catch {
-      throw new W9Error("INVALID_ARGUMENT", "presentation/actionPayload must be JSON-serializable", 400);
+      throw new W9Error(
+        "INVALID_ARGUMENT",
+        "presentation/actionPayload must be JSON-serializable",
+        400,
+      );
     }
 
     let resolvedAudience = [sourceSessionKey];
@@ -793,14 +798,23 @@ export function createApprovalManager({
     if (typeof decision !== "string" || !VALID_DECISIONS.has(decision)) {
       throw new W9Error("INVALID_DECISION", `unsupported decision: ${String(decision)}`, 400);
     }
-    if (terminalReason !== null && terminalReason !== undefined && typeof terminalReason !== "string") {
+    if (
+      terminalReason !== null &&
+      terminalReason !== undefined &&
+      typeof terminalReason !== "string"
+    ) {
       throw new W9Error("INVALID_ARGUMENT", "terminalReason must be a string or null", 400);
     }
     const roleNorm = resolvedRole.trim().toLowerCase();
     if (roleNorm === PRINCIPAL_ROLES.ENV_WORKER) {
-      throw new W9Error("FORBIDDEN_APPROVER", "env-worker principals may not decide approvals", 403, {
-        resolvedRole,
-      });
+      throw new W9Error(
+        "FORBIDDEN_APPROVER",
+        "env-worker principals may not decide approvals",
+        403,
+        {
+          resolvedRole,
+        },
+      );
     }
     const nowMs = clock();
 
@@ -834,16 +848,27 @@ export function createApprovalManager({
              WHERE approval_id = ? AND status = 'pending' AND revision = ?`,
           )
           .run(nowMs, nowMs, approvalId, row.revision);
-        const fresh = rowToApproval(tx.prepare("SELECT * FROM approvals WHERE approval_id = ?").get(approvalId));
+        const fresh = rowToApproval(
+          tx.prepare("SELECT * FROM approvals WHERE approval_id = ?").get(approvalId),
+        );
         if (upd.changes !== 1) {
-          return { result: { outcome: "conflict", reason: "cas_failed", approval: fresh }, events: [] };
+          return {
+            result: { outcome: "conflict", reason: "cas_failed", approval: fresh },
+            events: [],
+          };
         }
-        return { result: { outcome: "expired", approval: fresh }, events: [{ approval: fresh, action: "expired" }] };
+        return {
+          result: { outcome: "expired", approval: fresh },
+          events: [{ approval: fresh, action: "expired" }],
+        };
       }
 
       const allowed = parseJsonSafe(row.allowed_decisions_json, []);
       if (!Array.isArray(allowed) || !allowed.includes(decision)) {
-        return { result: { outcome: "conflict", reason: "decision_not_allowed", approval: current }, events: [] };
+        return {
+          result: { outcome: "conflict", reason: "decision_not_allowed", approval: current },
+          events: [],
+        };
       }
       if (expectedRequestBinding !== null && expectedRequestBinding !== undefined) {
         if (
@@ -888,11 +913,19 @@ export function createApprovalManager({
           approvalId,
           row.revision,
         );
-      const fresh = rowToApproval(tx.prepare("SELECT * FROM approvals WHERE approval_id = ?").get(approvalId));
+      const fresh = rowToApproval(
+        tx.prepare("SELECT * FROM approvals WHERE approval_id = ?").get(approvalId),
+      );
       if (upd.changes !== 1) {
-        return { result: { outcome: "conflict", reason: "cas_failed", approval: fresh }, events: [] };
+        return {
+          result: { outcome: "conflict", reason: "cas_failed", approval: fresh },
+          events: [],
+        };
       }
-      return { result: { outcome: "resolved", approval: fresh }, events: [{ approval: fresh, action: "resolved" }] };
+      return {
+        result: { outcome: "resolved", approval: fresh },
+        events: [{ approval: fresh, action: "resolved" }],
+      };
     });
 
     for (const ev of events) emit(ev.approval, ev.action);
@@ -931,7 +964,11 @@ export function createApprovalManager({
       }
       if (row.decision !== APPROVAL_DECISIONS.ALLOW_ONCE) {
         return {
-          result: { outcome: "not_allow_once", reason: `decision:${row.decision}`, approval: current },
+          result: {
+            outcome: "not_allow_once",
+            reason: `decision:${row.decision}`,
+            approval: current,
+          },
           events: [],
         };
       }
@@ -959,19 +996,29 @@ export function createApprovalManager({
              AND consumed_at_ms IS NULL AND request_binding = ? AND expires_at_ms >= ?`,
         )
         .run(nowMs, consumedBy, nowMs, approvalId, row.request_binding, nowMs);
-      const fresh = rowToApproval(tx.prepare("SELECT * FROM approvals WHERE approval_id = ?").get(approvalId));
+      const fresh = rowToApproval(
+        tx.prepare("SELECT * FROM approvals WHERE approval_id = ?").get(approvalId),
+      );
       if (upd.changes !== 1) {
-        const outcome = fresh?.consumedAtMs != null
-          ? "already_consumed"
-          : fresh?.expiresAtMs != null && Number(fresh.expiresAtMs) < nowMs
-            ? "expired"
-            : "conflict";
+        const outcome =
+          fresh?.consumedAtMs != null
+            ? "already_consumed"
+            : fresh?.expiresAtMs != null && Number(fresh.expiresAtMs) < nowMs
+              ? "expired"
+              : "conflict";
         return {
-          result: { outcome, ...(outcome === "expired" ? { reason: "ttl_expired" } : {}), approval: fresh },
+          result: {
+            outcome,
+            ...(outcome === "expired" ? { reason: "ttl_expired" } : {}),
+            approval: fresh,
+          },
           events: [],
         };
       }
-      return { result: { outcome: "consumed", approval: fresh }, events: [{ approval: fresh, action: "consumed" }] };
+      return {
+        result: { outcome: "consumed", approval: fresh },
+        events: [{ approval: fresh, action: "consumed" }],
+      };
     });
 
     for (const ev of events) emit(ev.approval, ev.action);
@@ -1010,11 +1057,19 @@ export function createApprovalManager({
              WHERE approval_id = ? AND status = 'pending' AND revision = ?`,
           )
           .run(nowMs, nowMs, approvalId, row.revision);
-        const fresh = rowToApproval(tx.prepare("SELECT * FROM approvals WHERE approval_id = ?").get(approvalId));
+        const fresh = rowToApproval(
+          tx.prepare("SELECT * FROM approvals WHERE approval_id = ?").get(approvalId),
+        );
         if (upd.changes !== 1) {
-          return { result: { outcome: "conflict", reason: "cas_failed", approval: fresh }, events: [] };
+          return {
+            result: { outcome: "conflict", reason: "cas_failed", approval: fresh },
+            events: [],
+          };
         }
-        return { result: { outcome: "expired", approval: fresh }, events: [{ approval: fresh, action: "expired" }] };
+        return {
+          result: { outcome: "expired", approval: fresh },
+          events: [{ approval: fresh, action: "expired" }],
+        };
       }
       const upd = tx
         .prepare(
@@ -1024,11 +1079,19 @@ export function createApprovalManager({
            WHERE approval_id = ? AND status = 'pending' AND revision = ?`,
         )
         .run(reason ?? "cancelled", nowMs, nowMs, approvalId, row.revision);
-      const fresh = rowToApproval(tx.prepare("SELECT * FROM approvals WHERE approval_id = ?").get(approvalId));
+      const fresh = rowToApproval(
+        tx.prepare("SELECT * FROM approvals WHERE approval_id = ?").get(approvalId),
+      );
       if (upd.changes !== 1) {
-        return { result: { outcome: "conflict", reason: "cas_failed", approval: fresh }, events: [] };
+        return {
+          result: { outcome: "conflict", reason: "cas_failed", approval: fresh },
+          events: [],
+        };
       }
-      return { result: { outcome: "cancelled", approval: fresh }, events: [{ approval: fresh, action: "cancelled" }] };
+      return {
+        result: { outcome: "cancelled", approval: fresh },
+        events: [{ approval: fresh, action: "cancelled" }],
+      };
     });
 
     for (const ev of events) emit(ev.approval, ev.action);
@@ -1126,10 +1189,6 @@ export function createApprovalManager({
   };
 }
 
-// ---------------------------------------------------------------------------
-// 3. LangGraphJS-style dual-table checkpointer + interrupt()/resume()
-// ---------------------------------------------------------------------------
-
 /** Structured signal thrown by interruptRun() — analogous to LangGraph's GraphInterrupt. */
 export class GraphInterruptSignal extends Error {
   constructor(payload = {}) {
@@ -1190,7 +1249,11 @@ function normalizeChannel(channel) {
   if (typeof channel === "string") {
     const s = channel.trim();
     if (s === "") {
-      throw new W9Error("INVALID_CHANNEL", "channel must be a non-empty string or system channel code", 400);
+      throw new W9Error(
+        "INVALID_CHANNEL",
+        "channel must be a non-empty string or system channel code",
+        400,
+      );
     }
     if (SYSTEM_CHANNEL_ALIASES.has(s)) {
       const code = SYSTEM_CHANNEL_ALIASES.get(s);
@@ -1203,7 +1266,11 @@ function normalizeChannel(channel) {
     }
     return { stored: s, code: null, system: false };
   }
-  throw new W9Error("INVALID_CHANNEL", "channel must be a string or one of CHECKPOINT_CHANNELS", 400);
+  throw new W9Error(
+    "INVALID_CHANNEL",
+    "channel must be a string or one of CHECKPOINT_CHANNELS",
+    400,
+  );
 }
 
 function rowToCheckpoint(row) {
@@ -1311,7 +1378,16 @@ export function createRunCheckpointer({ store, now = () => Date.now() } = {}) {
           (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, step,
            state_json, metadata_json, created_at_ms)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(threadId, checkpointNs, checkpointId, parentCheckpointId ?? null, stepNo, stateJson, metadataJson, createdAtMs);
+      ).run(
+        threadId,
+        checkpointNs,
+        checkpointId,
+        parentCheckpointId ?? null,
+        stepNo,
+        stateJson,
+        metadataJson,
+        createdAtMs,
+      );
     });
 
     return {
@@ -1373,15 +1449,7 @@ export function createRunCheckpointer({ store, now = () => Date.now() } = {}) {
       .map(rowToCheckpoint);
   }
 
-  /**
-   * Persist task writes for a checkpoint.
-   *  - Negative system channels (ERROR -1, SCHEDULED -2, INTERRUPT -3, RESUME -4) use
-   *    INSERT OR REPLACE at idx = channel code (unless an explicit idx is given), so a
-   *    RESUME write supersedes a pending INTERRUPT state.
-   *  - Regular channels use INSERT OR IGNORE so concurrent writers can never overwrite an
-   *    existing (taskId, idx) slot; omitted idx auto-increments after the current max.
-   * Returns the task's writes in deterministic (taskId, idx) order.
-   */
+  /** Persist task writes for a checkpoint. */
   function putWrites(input = {}) {
     const { threadId, checkpointNs = "", checkpointId, taskId, writes } = input ?? {};
     requireNonEmptyString(threadId, "threadId");
@@ -1402,7 +1470,11 @@ export function createRunCheckpointer({ store, now = () => Date.now() } = {}) {
         )
         .get(threadId, checkpointNs, checkpointId);
       if (!cp) {
-        throw new W9Error("CHECKPOINT_NOT_FOUND", `checkpoint ${checkpointId} not found for thread ${threadId}`, 404);
+        throw new W9Error(
+          "CHECKPOINT_NOT_FOUND",
+          `checkpoint ${checkpointId} not found for thread ${threadId}`,
+          404,
+        );
       }
       const maxRow = tx
         .prepare(
@@ -1441,10 +1513,17 @@ export function createRunCheckpointer({ store, now = () => Date.now() } = {}) {
         }
         if (norm.system) {
           const idx =
-            w.idx === undefined || w.idx === null
-              ? norm.code
-              : requireInteger(w.idx, "write.idx");
-          insertSystem.run(threadId, checkpointNs, checkpointId, taskId, idx, norm.stored, valueJson, nowMs);
+            w.idx === undefined || w.idx === null ? norm.code : requireInteger(w.idx, "write.idx");
+          insertSystem.run(
+            threadId,
+            checkpointNs,
+            checkpointId,
+            taskId,
+            idx,
+            norm.stored,
+            valueJson,
+            nowMs,
+          );
         } else {
           let idx;
           if (w.idx === undefined || w.idx === null) {
@@ -1453,7 +1532,16 @@ export function createRunCheckpointer({ store, now = () => Date.now() } = {}) {
           } else {
             idx = requireInteger(w.idx, "write.idx", { min: 0 });
           }
-          insertRegular.run(threadId, checkpointNs, checkpointId, taskId, idx, norm.stored, valueJson, nowMs);
+          insertRegular.run(
+            threadId,
+            checkpointNs,
+            checkpointId,
+            taskId,
+            idx,
+            norm.stored,
+            valueJson,
+            nowMs,
+          );
         }
       }
     });
@@ -1479,7 +1567,9 @@ export function createRunCheckpointer({ store, now = () => Date.now() } = {}) {
         .all(threadId, checkpointNs, checkpointId, taskId);
     } else {
       rows = db
-        .prepare("SELECT * FROM run_writes WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ?")
+        .prepare(
+          "SELECT * FROM run_writes WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ?",
+        )
         .all(threadId, checkpointNs, checkpointId);
     }
     return rows.map(rowToWrite).sort(compareWrites);
@@ -1490,8 +1580,15 @@ export function createRunCheckpointer({ store, now = () => Date.now() } = {}) {
    * structured GraphInterruptSignal. The checkpoint must already exist.
    */
   function interruptRun(input = {}) {
-    const { threadId, checkpointNs = "", checkpointId, taskId, prompt, questions = [], approvalId = null } =
-      input ?? {};
+    const {
+      threadId,
+      checkpointNs = "",
+      checkpointId,
+      taskId,
+      prompt,
+      questions = [],
+      approvalId = null,
+    } = input ?? {};
     requireNonEmptyString(threadId, "threadId");
     if (typeof checkpointNs !== "string") {
       throw new W9Error("INVALID_ARGUMENT", "checkpointNs must be a string", 400);
@@ -1558,7 +1655,11 @@ export function createRunCheckpointer({ store, now = () => Date.now() } = {}) {
         )
         .get(threadId, checkpointNs, checkpointId);
       if (!cp) {
-        throw new W9Error("CHECKPOINT_NOT_FOUND", `checkpoint ${checkpointId} not found for thread ${threadId}`, 404);
+        throw new W9Error(
+          "CHECKPOINT_NOT_FOUND",
+          `checkpoint ${checkpointId} not found for thread ${threadId}`,
+          404,
+        );
       }
       const interruptRow = tx
         .prepare(
@@ -1577,7 +1678,11 @@ export function createRunCheckpointer({ store, now = () => Date.now() } = {}) {
 
       if (!interruptRow) {
         if (resumeRow) {
-          throw new W9Error("INTERRUPT_ALREADY_RESUMED", `task ${taskId} has already been resumed`, 409);
+          throw new W9Error(
+            "INTERRUPT_ALREADY_RESUMED",
+            `task ${taskId} has already been resumed`,
+            409,
+          );
         }
         throw new W9Error(
           "NO_PENDING_INTERRUPT",
@@ -1586,7 +1691,11 @@ export function createRunCheckpointer({ store, now = () => Date.now() } = {}) {
         );
       }
       if (resumeRow && isRowNewer(resumeRow, interruptRow)) {
-        throw new W9Error("INTERRUPT_ALREADY_RESUMED", `task ${taskId} has already been resumed`, 409);
+        throw new W9Error(
+          "INTERRUPT_ALREADY_RESUMED",
+          `task ${taskId} has already been resumed`,
+          409,
+        );
       }
 
       const interrupt = rowToWrite(interruptRow).value;

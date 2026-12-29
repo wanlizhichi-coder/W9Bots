@@ -66,17 +66,7 @@ function startOfUtcMonthMs(ts) {
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
 }
 
-// ============================================================================
-// 1. Reporting Chain Validation
-// ============================================================================
-
-/**
- * Walk `v3_bots.reports_to` upward from `botId` and assert:
- * - starting bot exists
- * - no cycles (including self-reference)
- * - no broken references (missing upstream manager)
- * - no upstream manager is `terminated` or `paused_budget`
- */
+/** Walk `v3_bots.reports_to` upward from `botId` and assert: */
 export function assertReportingChainValid(store, botId) {
   const db = getDb(store);
   const id = String(botId ?? "").trim();
@@ -136,18 +126,7 @@ export function assertReportingChainValid(store, botId) {
   return { valid: true, botId: bot.bot_id, chain };
 }
 
-// ============================================================================
-// 2. Wake Queue Pure Admission Policy + Coalesce/Defer + CAS Drain
-// ============================================================================
-
-/**
- * Pure wake admission decision function (Paperclip pattern).
- *
- * Returns:
- * - "proceed"  : no conflicting active run (or active run belongs to a different agent)
- * - "coalesce" : same agent already has a queued (not yet started) run and coalescing is allowed
- * - "defer"    : same agent has a running run, or follow-up comment / non-coalesceable queued wake
- */
+/** Pure wake admission decision function (Paperclip pattern). */
 export function decideWakeAdmission({
   activeRunStatus = null,
   sameAgent = true,
@@ -373,7 +352,17 @@ export function createWakeQueue({ store, now = () => Date.now(), enforceReportin
         `INSERT INTO wakeup_requests
            (wake_id, bot_id, task_id, reason, status, coalesced_count, idempotency_key, run_id, payload_json, requested_at_ms, updated_at_ms)
          VALUES (?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?)`,
-      ).run(wakeId, id, taskId, String(reason || "manual"), idempotencyKey, runId, payloadJson, ts, ts);
+      ).run(
+        wakeId,
+        id,
+        taskId,
+        String(reason || "manual"),
+        idempotencyKey,
+        runId,
+        payloadJson,
+        ts,
+        ts,
+      );
 
       const wakeup = db.prepare("SELECT * FROM wakeup_requests WHERE wake_id = ?").get(wakeId);
       const run = db.prepare("SELECT * FROM bot_runs WHERE run_id = ?").get(runId);
@@ -453,7 +442,8 @@ export function createWakeQueue({ store, now = () => Date.now(), enforceReportin
         throw new W9Error("RUN_NOT_FOUND", `Run "${runId}" not found`, 404, { runId });
       }
 
-      const usageJson = usage !== null && usage !== undefined ? JSON.stringify(usage) : run.usage_json;
+      const usageJson =
+        usage !== null && usage !== undefined ? JSON.stringify(usage) : run.usage_json;
       db.prepare(
         `UPDATE bot_runs
          SET status = ?,
@@ -591,10 +581,6 @@ export function createWakeQueue({ store, now = () => Date.now(), enforceReportin
   };
 }
 
-// ============================================================================
-// 3. Three-Layer Budget Hard-Stop Engine
-// ============================================================================
-
 export function createBudgetController({
   store,
   defaultUnpricedReserveCents = 25,
@@ -673,10 +659,9 @@ export function createBudgetController({
       const committedMonthly = spentMonthly + activeReserved + reserveCents;
 
       if (bot.daily_budget_cents > 0 && committedDaily > bot.daily_budget_cents) {
-        db.prepare("UPDATE v3_bots SET status = 'paused_budget', updated_at_ms = ? WHERE bot_id = ?").run(
-          ts,
-          id,
-        );
+        db.prepare(
+          "UPDATE v3_bots SET status = 'paused_budget', updated_at_ms = ? WHERE bot_id = ?",
+        ).run(ts, id);
         return {
           allowed: false,
           reason: "daily_budget_exceeded",
@@ -689,10 +674,9 @@ export function createBudgetController({
       }
 
       if (bot.monthly_budget_cents > 0 && committedMonthly > bot.monthly_budget_cents) {
-        db.prepare("UPDATE v3_bots SET status = 'paused_budget', updated_at_ms = ? WHERE bot_id = ?").run(
-          ts,
-          id,
-        );
+        db.prepare(
+          "UPDATE v3_bots SET status = 'paused_budget', updated_at_ms = ? WHERE bot_id = ?",
+        ).run(ts, id);
         return {
           allowed: false,
           reason: "monthly_budget_exceeded",
@@ -812,7 +796,9 @@ export function createBudgetController({
         ).run(ts, id);
 
         const activeRuns = db
-          .prepare("SELECT run_id FROM bot_runs WHERE bot_id = ? AND status IN ('queued', 'running')")
+          .prepare(
+            "SELECT run_id FROM bot_runs WHERE bot_id = ? AND status IN ('queued', 'running')",
+          )
           .all(id);
 
         db.prepare(
@@ -929,7 +915,11 @@ export function createBudgetController({
           : bot.monthly_budget_cents;
 
       if (!Number.isFinite(nextDaily) || !Number.isFinite(nextMonthly)) {
-        throw new W9Error("INVALID_BUDGET", "Budget limits must be finite non-negative integers", 400);
+        throw new W9Error(
+          "INVALID_BUDGET",
+          "Budget limits must be finite non-negative integers",
+          400,
+        );
       }
 
       db.prepare(
@@ -974,10 +964,6 @@ export function createBudgetController({
     getBudgetStatus,
   };
 }
-
-// ============================================================================
-// 4. Signal-Coverage-Graded Watchdog & Source-Resolved Terminal Fold
-// ============================================================================
 
 function defaultIsPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -1034,7 +1020,9 @@ export function createActiveRunWatchdog({
         .run(snoozeUntilMs, ts, runId);
 
       if (res.changes === 0) {
-        const exists = db.prepare("SELECT run_id, status FROM bot_runs WHERE run_id = ?").get(runId);
+        const exists = db
+          .prepare("SELECT run_id, status FROM bot_runs WHERE run_id = ?")
+          .get(runId);
         if (!exists) {
           throw new W9Error("RUN_NOT_FOUND", `Run "${runId}" not found`, 404, { runId });
         }
@@ -1050,16 +1038,7 @@ export function createActiveRunWatchdog({
     });
   }
 
-  /**
-   * Sweep all `running` runs:
-   * - Respect `snooze_until_ms`
-   * - Silence clock = coalesce(last_output_at_ms, started_at_ms, created_at_ms)
-   * - Only `signal_coverage === 'complete'` is eligible for hard timeout kill;
-   *   `none` / `partial` only record observation metrics without killing.
-   * - Source-Resolved Fold: if hard threshold reached and linked `v3_tasks` row is already
-   *   `completed` or `cancelled` with `execution_run_id === run.run_id`, fold to `succeeded`
-   *   and invoke `cleanupProcess(run)` instead of marking failure/timeout.
-   */
+  /** Sweep all `running` runs: */
   async function sweep({
     cleanupProcess,
     onSoftSilence,
@@ -1142,8 +1121,8 @@ export function createActiveRunWatchdog({
       const linkedTask = run.task_id ? getTaskStmt.get(run.task_id) : null;
       const isSourceResolved = Boolean(
         linkedTask &&
-          SOURCE_RESOLVED_TASK_STATUSES.has(linkedTask.status) &&
-          linkedTask.execution_run_id === run.run_id,
+        SOURCE_RESOLVED_TASK_STATUSES.has(linkedTask.status) &&
+        linkedTask.execution_run_id === run.run_id,
       );
 
       if (isSourceResolved) {
@@ -1289,8 +1268,8 @@ export function createActiveRunWatchdog({
         const linkedTask = run.task_id ? getTaskStmt.get(run.task_id) : null;
         const isSourceResolved = Boolean(
           linkedTask &&
-            SOURCE_RESOLVED_TASK_STATUSES.has(linkedTask.status) &&
-            linkedTask.execution_run_id === run.run_id,
+          SOURCE_RESOLVED_TASK_STATUSES.has(linkedTask.status) &&
+          linkedTask.execution_run_id === run.run_id,
         );
 
         if (isSourceResolved) {
@@ -1354,10 +1333,6 @@ export function createActiveRunWatchdog({
   };
 }
 
-// ============================================================================
-// 5. Unified SQLite Routine Scheduler
-// ============================================================================
-
 function parseCronField(field, min, max) {
   const allowed = new Set();
   const parts = String(field).split(",");
@@ -1395,14 +1370,7 @@ function parseCronField(field, min, max) {
   return allowed;
 }
 
-/**
- * Compute the next execution timestamp (epoch ms) strictly after `fromMs`.
- * Supports:
- * - `interval`: seconds (e.g. "60", 300) or suffixed ("500ms", "30s", "5m", "1h", "1d")
- * - `fixed_time`: UTC "HH:MM" (or "HH:MM:SS"), optionally with offset "HH:MM+08:00"
- * - `cron`: 5-field UTC cron expression ("m h dom mon dow")
- * - `webhook`: returns null
- */
+/** Compute the next execution timestamp (epoch ms) strictly after `fromMs`. */
 export function computeNextRunAtMs(scheduleKind, scheduleExpr, fromMs) {
   if (!VALID_SCHEDULE_KINDS.has(scheduleKind)) {
     throw new W9Error("INVALID_SCHEDULE_KIND", `Unsupported scheduleKind "${scheduleKind}"`, 400);
@@ -1490,7 +1458,11 @@ export function computeNextRunAtMs(scheduleKind, scheduleExpr, fromMs) {
   // scheduleKind === "cron" (5-field UTC cron)
   const fields = expr.split(/\s+/);
   if (fields.length !== 5) {
-    throw new W9Error("INVALID_SCHEDULE_EXPR", `Cron expression must have 5 fields: "${expr}"`, 400);
+    throw new W9Error(
+      "INVALID_SCHEDULE_EXPR",
+      `Cron expression must have 5 fields: "${expr}"`,
+      400,
+    );
   }
   const mins = parseCronField(fields[0], 0, 59);
   const hours = parseCronField(fields[1], 0, 23);
@@ -1514,7 +1486,11 @@ export function computeNextRunAtMs(scheduleKind, scheduleExpr, fromMs) {
     }
     cursor += 60_000;
   }
-  throw new W9Error("INVALID_SCHEDULE_EXPR", `Cron expression never matches within 1 year: "${expr}"`, 400);
+  throw new W9Error(
+    "INVALID_SCHEDULE_EXPR",
+    `Cron expression never matches within 1 year: "${expr}"`,
+    400,
+  );
 }
 
 export function createRoutineScheduler({ store, wakeQueue, now = () => Date.now() }) {

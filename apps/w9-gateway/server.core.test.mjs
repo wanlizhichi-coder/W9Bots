@@ -1,20 +1,20 @@
+/* oxlint-disable t3code/no-polling-loop-in-tests, t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
 /**
  * Gateway server tests — core shard: unit helpers, REST, auto-settle, MCP client, v2.7 runtime, subagent lifecycle, CLI bridge and proactive-report dedup.
  *
  * Split from the former single server.test.mjs so node --test runs the shards in parallel;
  * shared imports and helpers live in _helpers/serverTestHarness.mjs.
  */
-import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import http from "node:http";
-import os from "node:os";
-import path from "node:path";
-import test from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeTest from "node:test";
 
 import {
   createGatewayServer,
   FAST_TOOLS,
-  isAllowedLegacyOrigin,
   isDisallowedModel,
   buildSystemPrompt,
   buildProactiveFallbackText,
@@ -22,28 +22,11 @@ import {
   modelSupportsTools,
   reconcileOrphanedSubagents,
   classifyWorkerReadError,
-  insertAssistantMessageForTurn,
-  detectImageMimeFromMagic,
   summarizeOpenWorkerWaitsForPrompt,
-  broadcastGatewayEventTo,
-  sseWrite,
-  shouldAttachFastTools,
   truncateHeadTail,
-  extractWakeupMessageText,
-  normalizeRoomWakeupUsage,
-  MAX_EVENT_SUBSCRIBERS,
   MAX_EXPIRED_DISPATCHED_RECONCILE_PER_TICK,
-  createTimestampedLogger,
-  redactBotForOutput,
-  classifyUpstream400,
-  formatUpstreamErrorDetail,
   createBotFileCache,
   createGatewayMetricsTracker,
-  collectAbnormalBotsSummary,
-  syncLegacyMemoryToV3Facts,
-  addUnifiedMemoryFact,
-  removeUnifiedMemoryFact,
-  getUnifiedMemoryForPrompt,
   detectUnfulfilledToolPromise,
   AUTO_SETTLE_MAX_RETRIES,
   AUTO_SETTLE_RETRY_BACKOFF_MS,
@@ -64,19 +47,21 @@ import {
   buildSubagentCommandSpec,
   createSubagentManager,
   extractSubagentOutput,
-  buildSubagentLocalPath,
-  truncateUtf8Tail,
-  reapOrphanedSubagentProcess,
   waitForCondition,
   TINY_PNG_DATA_URL,
   tmpDir,
   registerDispatchedWorker,
   ctxHasDisablePair,
-  findBotJsonPath,
   patchBotJson,
   getTrackedWorker,
-  notifyFailedWorker,
 } from "./_helpers/serverTestHarness.mjs";
+
+const assert = NodeAssert.default;
+const fs = NodeFSP;
+const http = NodeHttp;
+const os = NodeOS;
+const path = NodePath;
+const test = NodeTest.default;
 
 test("isDisallowedModel strictly blocks fable 5.2 and aliases", () => {
   assert.equal(isDisallowedModel("claude-fable-5-2"), true);
@@ -370,7 +355,10 @@ test("parseBotKey and normalizeProactiveEventKind handle colons and non-complete
   assert.equal(parseBotKey("invalid-key"), null);
 
   assert.equal(normalizeProactiveEventKind("completed", { runStatus: "completed" }), "completed");
-  assert.equal(normalizeProactiveEventKind("completed", { runStatus: "interrupted" }), "interrupted");
+  assert.equal(
+    normalizeProactiveEventKind("completed", { runStatus: "interrupted" }),
+    "interrupted",
+  );
   assert.equal(normalizeProactiveEventKind("completed", { runStatus: "cancelled" }), "interrupted");
   assert.equal(normalizeProactiveEventKind("completed", { runStatus: "failed" }), "failed");
   assert.equal(normalizeProactiveEventKind("completed", { runStatus: "running" }), "working");
@@ -920,7 +908,11 @@ test("createT3McpClient speaks T3 Streamable HTTP MCP (JSON + SSE) and routes lo
         const envelope = {
           jsonrpc: "2.0",
           id: body.id,
-          result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "t3", version: "0.1.17" } },
+          result: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            serverInfo: { name: "t3", version: "0.1.17" },
+          },
         };
         if (useSse) {
           res.writeHead(200, {
@@ -951,13 +943,22 @@ test("createT3McpClient speaks T3 Streamable HTTP MCP (JSON + SSE) and routes lo
           id: body.id,
           result: fail
             ? { isError: true, content: [{ type: "text", text: "Thread is still running." }] }
-            : { structuredContent: { sequence: 99 }, content: [{ type: "text", text: '{"sequence":99}' }] },
+            : {
+                structuredContent: { sequence: 99 },
+                content: [{ type: "text", text: '{"sequence":99}' }],
+              },
         };
         if (useSse) {
-          res.writeHead(200, { "content-type": "text/event-stream", "mcp-session-id": `sess-${tag}` });
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "mcp-session-id": `sess-${tag}`,
+          });
           res.end(`data: ${JSON.stringify(envelope)}\n\n`);
         } else {
-          res.writeHead(200, { "content-type": "application/json", "mcp-session-id": `sess-${tag}` });
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "mcp-session-id": `sess-${tag}`,
+          });
           res.end(JSON.stringify(envelope));
         }
         return;
@@ -986,7 +987,10 @@ test("createT3McpClient speaks T3 Streamable HTTP MCP (JSON + SSE) and routes lo
     });
 
     // 1. Local environment omits environmentId in tool arguments
-    const localRes = await client.settleThread({ environmentId: "env-server", threadId: "t-local" });
+    const localRes = await client.settleThread({
+      environmentId: "env-server",
+      threadId: "t-local",
+    });
     assert.equal(localRes.ok, true);
     assert.equal(localRes.routeMode, "local");
     assert.equal(localRes.sequence, 99);
@@ -999,7 +1003,10 @@ test("createT3McpClient speaks T3 Streamable HTTP MCP (JSON + SSE) and routes lo
     });
 
     // 2. Linked remote environment passes environmentId for T3 PeerForwarding
-    const remoteRes = await client.settleThread({ environmentId: "env-client", threadId: "t-remote" });
+    const remoteRes = await client.settleThread({
+      environmentId: "env-client",
+      threadId: "t-remote",
+    });
     assert.equal(remoteRes.routeMode, "peer-forward");
     const remoteToolCall = receivedCalls.filter(
       (c) => c.tag === "primary" && c.body.method === "tools/call",
@@ -1010,7 +1017,10 @@ test("createT3McpClient speaks T3 Streamable HTTP MCP (JSON + SSE) and routes lo
     });
 
     // 3. Direct env endpoint routes directly to target machine's /mcp with its own token
-    const directRes = await client.settleThread({ environmentId: "env-direct", threadId: "t-direct" });
+    const directRes = await client.settleThread({
+      environmentId: "env-direct",
+      threadId: "t-direct",
+    });
     assert.equal(directRes.routeMode, "direct-env");
     const directToolCall = receivedCalls.find(
       (c) => c.tag === "direct" && c.body.method === "tools/call",
@@ -1026,13 +1036,25 @@ test("createT3McpClient speaks T3 Streamable HTTP MCP (JSON + SSE) and routes lo
       () => client.settleThread({ environmentId: "env-server", threadId: "fail-thread" }),
       /Thread is still running/,
     );
-    const primaryInits = receivedCalls.filter((c) => c.tag === "primary" && c.body.method === "initialize");
-    const directInits = receivedCalls.filter((c) => c.tag === "direct" && c.body.method === "initialize");
-    assert.equal(primaryInits.length, 1, "Pooled primary endpoint should initialize once across 3 calls");
+    const primaryInits = receivedCalls.filter(
+      (c) => c.tag === "primary" && c.body.method === "initialize",
+    );
+    const directInits = receivedCalls.filter(
+      (c) => c.tag === "direct" && c.body.method === "initialize",
+    );
+    assert.equal(
+      primaryInits.length,
+      1,
+      "Pooled primary endpoint should initialize once across 3 calls",
+    );
     assert.equal(directInits.length, 1, "Pooled direct endpoint should initialize once");
     assert.equal(deletedSessions, 0, "Pooled sessions stay open until explicit close()");
     await client.close();
-    assert.equal(deletedSessions, 2, "close() should clean up every pooled MCP session with DELETE");
+    assert.equal(
+      deletedSessions,
+      2,
+      "close() should clean up every pooled MCP session with DELETE",
+    );
   } finally {
     primaryMcp.closeAllConnections?.();
     directMcp.closeAllConnections?.();
@@ -1057,9 +1079,7 @@ test("Headless backend worker poller reports completed worker and auto-settles w
         pendingRequestCount: 0,
       },
       recentRuns: [{ runId: "run-poll-1", ordinal: 1, status: "completed" }],
-      items: [
-        { type: "assistant_message", text: "已在后台完成数据库索引检查，全部正常。" },
-      ],
+      items: [{ type: "assistant_message", text: "已在后台完成数据库索引检查，全部正常。" }],
     },
     "env-client:w-poll-fail": {
       thread: {
@@ -1089,13 +1109,23 @@ test("Headless backend worker poller reports completed worker and auto-settles w
     },
   };
 
-  assert.equal(inspectThreadReadForProactiveReport(mockThreads["env-client:w-poll-done"]).state, "completed");
-  assert.equal(inspectThreadReadForProactiveReport(mockThreads["env-client:w-poll-fail"]).state, "failed");
-  assert.equal(inspectThreadReadForProactiveReport(mockThreads["env-client:w-poll-int"]).state, "interrupted");
+  assert.equal(
+    inspectThreadReadForProactiveReport(mockThreads["env-client:w-poll-done"]).state,
+    "completed",
+  );
+  assert.equal(
+    inspectThreadReadForProactiveReport(mockThreads["env-client:w-poll-fail"]).state,
+    "failed",
+  );
+  assert.equal(
+    inspectThreadReadForProactiveReport(mockThreads["env-client:w-poll-int"]).state,
+    "interrupted",
+  );
 
   const server = createGatewayServer({
     dataDir: testDir,
-    readWorkerThread: async ({ environmentId, threadId }) => mockThreads[`${environmentId}:${threadId}`],
+    readWorkerThread: async ({ environmentId, threadId }) =>
+      mockThreads[`${environmentId}:${threadId}`],
     settleWorkerThread: async (args) => {
       settleCalls.push(args);
       return { ok: true, via: "t3-mcp", sequence: 7 };
@@ -1132,7 +1162,11 @@ test("Headless backend worker poller reports completed worker and auto-settles w
 
     const summary = await server.pollActiveDispatchedWorkersOnce();
     assert.equal(summary.checked, 3);
-    assert.equal(summary.reported, 2, "Completed and failed workers report; interrupted stays quiet");
+    assert.equal(
+      summary.reported,
+      2,
+      "Completed and failed workers report; interrupted stays quiet",
+    );
     assert.equal(summary.settled, 1, "Only completed worker auto-settles");
     assert.equal(settleCalls.length, 1);
     assert.equal(settleCalls[0].threadId, "w-poll-done");
@@ -1184,7 +1218,11 @@ test("v2.7 proactive reports use the background model, redact output, and quiet-
     req.on("end", () => {
       calls.push(JSON.parse(raw));
       res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ choices: [{ message: { content: "发现 secret=sk-proj-abcdefghijklmnopqrstuv" } }] }));
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: "发现 secret=sk-proj-abcdefghijklmnopqrstuv" } }],
+        }),
+      );
     });
   });
   await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
@@ -1201,10 +1239,28 @@ test("v2.7 proactive reports use the background model, redact output, and quiet-
   const oldDisable = process.env.W9_DISABLE_PROACTIVE_LLM;
   process.env.W9_DISABLE_PROACTIVE_LLM = "0";
   try {
-    await registerDispatchedWorker(base, "env-v27:thread-v27", { messageId: "m-v27", actionId: "act-v27", threadId: "worker-v27", environmentId: "env-v27", title: "检查" });
+    await registerDispatchedWorker(base, "env-v27:thread-v27", {
+      messageId: "m-v27",
+      actionId: "act-v27",
+      threadId: "worker-v27",
+      environmentId: "env-v27",
+      title: "检查",
+    });
     const normal = await fetch(`${base}/api/bots/${botKey}/proactive-report`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ reportId: "v27-normal", eventKind: "completed", worker: { title: "检查", latestAssistantReply: "有发现", threadId: "worker-v27", environmentId: "env-v27", runId: "run-v27", runStatus: "completed" } }),
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        reportId: "v27-normal",
+        eventKind: "completed",
+        worker: {
+          title: "检查",
+          latestAssistantReply: "有发现",
+          threadId: "worker-v27",
+          environmentId: "env-v27",
+          runId: "run-v27",
+          runStatus: "completed",
+        },
+      }),
     }).then((r) => r.json());
     assert.equal(normal.quiet, false);
     assert.match(normal.message.content, /\[REDACTED\]/);
@@ -1212,20 +1268,48 @@ test("v2.7 proactive reports use the background model, redact output, and quiet-
     assert.equal(calls[0].reasoning_effort, "none");
 
     const quiet = await fetch(`${base}/api/bots/${botKey}/proactive-report`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ reportId: "v27-quiet", eventKind: "completed", worker: { title: "静默检查", latestAssistantReply: "[[no-update]]", threadId: "worker-v27", environmentId: "env-v27", runId: "run-v27b", runStatus: "completed" } }),
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        reportId: "v27-quiet",
+        eventKind: "completed",
+        worker: {
+          title: "静默检查",
+          latestAssistantReply: "[[no-update]]",
+          threadId: "worker-v27",
+          environmentId: "env-v27",
+          runId: "run-v27b",
+          runStatus: "completed",
+        },
+      }),
     }).then((r) => r.json());
     assert.equal(quiet.quiet, true);
     assert.equal(quiet.message, null);
-    assert.equal(quiet.bot.messages.some((m) => m.meta?.reportId === "v27-quiet"), false);
+    assert.equal(
+      quiet.bot.messages.some((m) => m.meta?.reportId === "v27-quiet"),
+      false,
+    );
     assert.ok(quiet.bot.reportedIds.includes("v27-quiet"));
     assert.ok(quiet.bot.workerDigests.some((d) => d.reportId === "v27-quiet"));
     assert.equal(settleCalls.length, 2);
 
     // Completed worker carrying an error MUST NOT be silently suppressed even if reply is [[no-update]]
     const notQuietWithErr = await fetch(`${base}/api/bots/${botKey}/proactive-report`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ reportId: "v27-err-not-quiet", eventKind: "completed", worker: { title: "带错检查", latestAssistantReply: "[[no-update]]", latestError: "disk almost full", threadId: "worker-v27", environmentId: "env-v27", runId: "run-v27c", runStatus: "completed" } }),
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        reportId: "v27-err-not-quiet",
+        eventKind: "completed",
+        worker: {
+          title: "带错检查",
+          latestAssistantReply: "[[no-update]]",
+          latestError: "disk almost full",
+          threadId: "worker-v27",
+          environmentId: "env-v27",
+          runId: "run-v27c",
+          runStatus: "completed",
+        },
+      }),
     }).then((r) => r.json());
     assert.equal(notQuietWithErr.quiet, false);
     assert.ok(notQuietWithErr.message);
@@ -1244,18 +1328,41 @@ test("v2.7 shared data and idle memory reviewer persist redacted facts and a cur
     req.resume();
     req.on("end", () => {
       res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ choices: [{ message: { content: '{"facts":["用户偏好极简回复 secret=sk-proj-abcdefghijklmnopqrstuv"]}' } }] }));
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: '{"facts":["用户偏好极简回复 secret=sk-proj-abcdefghijklmnopqrstuv"]}',
+              },
+            },
+          ],
+        }),
+      );
     });
   });
   await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
   // CW-05: v3 memoryDream is active by default, so the legacy reviewer requires the explicit
   // fallback switch to keep running alongside it.
-  const server = createGatewayServer({ dataDir: testDir, cliproxyBase: `http://127.0.0.1:${mock.address().port}`, apiKey: "test-key", enableMemoryReviewer: true, enableLegacyMemoryReviewerWithV3: true });
+  const server = createGatewayServer({
+    dataDir: testDir,
+    cliproxyBase: `http://127.0.0.1:${mock.address().port}`,
+    apiKey: "test-key",
+    enableMemoryReviewer: true,
+    enableLegacyMemoryReviewerWithV3: true,
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   try {
-    for (const [id, role, content] of [["u-v27", "user", "请保持极简"], ["a-v27", "assistant", "好的"]]) {
-      await fetch(`${base}/api/bots/b-v27/messages`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, role, content }) });
+    for (const [id, role, content] of [
+      ["u-v27", "user", "请保持极简"],
+      ["a-v27", "assistant", "好的"],
+    ]) {
+      await fetch(`${base}/api/bots/b-v27/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, role, content }),
+      });
     }
     const reviewed = await server.memoryReviewer.runReviewNow("b-v27");
     assert.equal(reviewed.ok, true);
@@ -1263,9 +1370,17 @@ test("v2.7 shared data and idle memory reviewer persist redacted facts and a cur
     assert.equal(bot.bot.memoryCursorMsgId, "a-v27");
     assert.match(bot.bot.memory[0], /\[REDACTED\]/);
 
-    const table = await server.sharedData.createTable({ botKey: "b-v27", table: "v27_ledger", columns: ["name"] });
+    const table = await server.sharedData.createTable({
+      botKey: "b-v27",
+      table: "v27_ledger",
+      columns: ["name"],
+    });
     assert.equal(table.ok, true);
-    await server.sharedData.upsertRow({ botKey: "b-v27", table: "v27_ledger", row: { name: "one" } });
+    await server.sharedData.upsertRow({
+      botKey: "b-v27",
+      table: "v27_ledger",
+      row: { name: "one" },
+    });
     const listed = await fetch(`${base}/api/shared-data/v27_ledger`).then((r) => r.json());
     assert.equal(listed.rows.length, 1);
   } finally {
@@ -1278,11 +1393,28 @@ test("v2.7 shared data and idle memory reviewer persist redacted facts and a cur
 test("v2.7 report outbox survives a persistence crash and restores without duplicates", async () => {
   const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v27-outbox-"));
   let shouldFail = true;
-  const first = createGatewayServer({ dataDir: testDir, apiKey: "", enableMemoryReviewer: false, outboxFirstRetryMs: 20, outboxMaxRetryMs: 100, onBeforeSaveBot: () => { if (shouldFail) throw new Error("simulated persistence crash"); } });
+  const first = createGatewayServer({
+    dataDir: testDir,
+    apiKey: "",
+    enableMemoryReviewer: false,
+    outboxFirstRetryMs: 20,
+    outboxMaxRetryMs: 100,
+    onBeforeSaveBot: () => {
+      if (shouldFail) throw new Error("simulated persistence crash");
+    },
+  });
   await new Promise((resolve) => first.listen(0, "127.0.0.1", resolve));
   const base1 = `http://127.0.0.1:${first.address().port}`;
   try {
-    const failed = await fetch(`${base1}/api/bots/outbox-v27/proactive-report`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reportId: "outbox-v27", eventKind: "completed", worker: { title: "恢复测试", latestAssistantReply: "完成" } }) });
+    const failed = await fetch(`${base1}/api/bots/outbox-v27/proactive-report`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        reportId: "outbox-v27",
+        eventKind: "completed",
+        worker: { title: "恢复测试", latestAssistantReply: "完成" },
+      }),
+    });
     assert.equal(failed.status, 500);
     const receipt = JSON.parse(await fs.readFile(path.join(testDir, "report-outbox.json"), "utf8"));
     assert.equal(receipt.entries.length, 1);
@@ -1290,7 +1422,13 @@ test("v2.7 report outbox survives a persistence crash and restores without dupli
     await new Promise((resolve) => first.close(resolve));
   }
   shouldFail = false;
-  const second = createGatewayServer({ dataDir: testDir, apiKey: "", enableMemoryReviewer: false, outboxFirstRetryMs: 20, outboxMaxRetryMs: 100 });
+  const second = createGatewayServer({
+    dataDir: testDir,
+    apiKey: "",
+    enableMemoryReviewer: false,
+    outboxFirstRetryMs: 20,
+    outboxMaxRetryMs: 100,
+  });
   await new Promise((resolve) => second.listen(0, "127.0.0.1", resolve));
   try {
     await second.reportOutbox.restore({ autoProcess: true });
@@ -1298,7 +1436,9 @@ test("v2.7 report outbox survives a persistence crash and restores without dupli
     // (`nextAttemptAt = Math.max(rawNext, now)`), so wait for the scheduled retry to drain.
     // outboxFirstRetryMs=20 keeps the backoff real but millisecond-scale.
     await waitForCondition(() => second.reportOutbox.status().pendingCount === 0, 3000, 5);
-    const state = await fetch(`http://127.0.0.1:${second.address().port}/api/bots/outbox-v27`).then((r) => r.json());
+    const state = await fetch(`http://127.0.0.1:${second.address().port}/api/bots/outbox-v27`).then(
+      (r) => r.json(),
+    );
     assert.equal(state.bot.reportedIds.filter((id) => id === "outbox-v27").length, 1);
     assert.equal(second.reportOutbox.status().pendingCount, 0);
   } finally {
@@ -1316,23 +1456,61 @@ test("v2.7 chat performs a bounded internal shared-data tool round trip", async 
       upstreamCalls += 1;
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       if (upstreamCalls === 1) {
-        const tool = { choices: [{ delta: { tool_calls: [{ index: 0, id: "tool-v27", function: { name: "write_shared_data", arguments: JSON.stringify({ action: "create_table", table: "chat_v27", columns: ["value"] }) } }] } }] };
+        const tool = {
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "tool-v27",
+                    function: {
+                      name: "write_shared_data",
+                      arguments: JSON.stringify({
+                        action: "create_table",
+                        table: "chat_v27",
+                        columns: ["value"],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
         res.end(`data: ${JSON.stringify(tool)}\n\ndata: [DONE]\n\n`);
       } else {
-        res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "已写入共享台账" } }] })}\n\ndata: [DONE]\n\n`);
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "已写入共享台账" } }] })}\n\ndata: [DONE]\n\n`,
+        );
       }
     });
   });
   await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
-  const server = createGatewayServer({ dataDir: testDir, cliproxyBase: `http://127.0.0.1:${mock.address().port}`, apiKey: "test-key", enableMemoryReviewer: false });
+  const server = createGatewayServer({
+    dataDir: testDir,
+    cliproxyBase: `http://127.0.0.1:${mock.address().port}`,
+    apiKey: "test-key",
+    enableMemoryReviewer: false,
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
-    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/bots/chat-v27/chat`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: "建一个共享台账" }) });
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/api/bots/chat-v27/chat`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "建一个共享台账" }),
+      },
+    );
     const body = await response.text();
     assert.equal(response.status, 200);
     assert.equal(upstreamCalls, 2);
     assert.match(body, /已写入共享台账/);
-    assert.equal((await server.sharedData.listTables()).tables.some((table) => table.name === "chat_v27"), true);
+    assert.equal(
+      (await server.sharedData.listTables()).tables.some((table) => table.name === "chat_v27"),
+      true,
+    );
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await new Promise((resolve) => mock.close(resolve));
@@ -1342,8 +1520,18 @@ test("v2.7 chat performs a bounded internal shared-data tool round trip", async 
 
 test("v2.7 multi-host sharedState instances share sharedDataStore, reportOutbox, and memoryReviewer without split-brain", async () => {
   const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v27-multihost-"));
-  const srv1 = createGatewayServer({ dataDir: testDir, sharedState: true, apiKey: "", enableMemoryReviewer: false });
-  const srv2 = createGatewayServer({ dataDir: testDir, sharedState: true, apiKey: "", enableMemoryReviewer: false });
+  const srv1 = createGatewayServer({
+    dataDir: testDir,
+    sharedState: true,
+    apiKey: "",
+    enableMemoryReviewer: false,
+  });
+  const srv2 = createGatewayServer({
+    dataDir: testDir,
+    sharedState: true,
+    apiKey: "",
+    enableMemoryReviewer: false,
+  });
   await new Promise((resolve) => srv1.listen(0, "127.0.0.1", resolve));
   await new Promise((resolve) => srv2.listen(0, "127.0.0.1", resolve));
   const base1 = `http://127.0.0.1:${srv1.address().port}`;
@@ -1354,14 +1542,22 @@ test("v2.7 multi-host sharedState instances share sharedDataStore, reportOutbox,
     assert.equal(srv1.memoryReviewer, srv2.memoryReviewer);
 
     await srv1.sharedData.createTable({ botKey: "bot-a", table: "shared_sync", columns: ["val"] });
-    await srv1.sharedData.upsertRow({ botKey: "bot-a", table: "shared_sync", row: { val: "from-1" } });
+    await srv1.sharedData.upsertRow({
+      botKey: "bot-a",
+      table: "shared_sync",
+      row: { val: "from-1" },
+    });
 
     // Listener 2 immediately sees listener 1's writes and writing through listener 2 preserves both
     const q2 = await fetch(`${base2}/api/shared-data/shared_sync`).then((r) => r.json());
     assert.equal(q2.rows.length, 1);
     assert.equal(q2.rows[0].val, "from-1");
 
-    await srv2.sharedData.upsertRow({ botKey: "bot-b", table: "shared_sync", row: { val: "from-2" } });
+    await srv2.sharedData.upsertRow({
+      botKey: "bot-b",
+      table: "shared_sync",
+      row: { val: "from-2" },
+    });
     const q1 = await fetch(`${base1}/api/shared-data/shared_sync`).then((r) => r.json());
     assert.equal(q1.rows.length, 2);
   } finally {
@@ -1391,7 +1587,11 @@ test("v2.7 chat blocks drop_table force bypass, keeps tools+tool_choice none+too
                     id: "tc-drop",
                     function: {
                       name: "write_shared_data",
-                      arguments: JSON.stringify({ action: "drop_table", table: "owner_tbl", force: true }),
+                      arguments: JSON.stringify({
+                        action: "drop_table",
+                        table: "owner_tbl",
+                        force: true,
+                      }),
                     },
                   },
                   {
@@ -1408,7 +1608,9 @@ test("v2.7 chat blocks drop_table force bypass, keeps tools+tool_choice none+too
         };
         res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
       } else {
-        res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "权限已拦截，表仍在。" } }] })}\n\ndata: [DONE]\n\n`);
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "权限已拦截，表仍在。" } }] })}\n\ndata: [DONE]\n\n`,
+        );
       }
     });
   });
@@ -1421,12 +1623,19 @@ test("v2.7 chat blocks drop_table force bypass, keeps tools+tool_choice none+too
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
-    await server.sharedData.createTable({ botKey: "owner-bot", table: "owner_tbl", columns: ["k"] });
-    const resp = await fetch(`http://127.0.0.1:${server.address().port}/api/bots/attacker-bot/chat`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: "删掉 owner_tbl", assistantMessageId: "ast_stable_123" }),
+    await server.sharedData.createTable({
+      botKey: "owner-bot",
+      table: "owner_tbl",
+      columns: ["k"],
     });
+    const resp = await fetch(
+      `http://127.0.0.1:${server.address().port}/api/bots/attacker-bot/chat`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "删掉 owner_tbl", assistantMessageId: "ast_stable_123" }),
+      },
+    );
     const sseText = await resp.text();
     assert.equal(resp.status, 200);
     assert.match(sseText, /ast_stable_123/);
@@ -1434,7 +1643,10 @@ test("v2.7 chat blocks drop_table force bypass, keeps tools+tool_choice none+too
 
     // Owner table MUST still exist!
     const tables = await server.sharedData.listTables();
-    assert.equal(tables.tables.some((t) => t.name === "owner_tbl"), true);
+    assert.equal(
+      tables.tables.some((t) => t.name === "owner_tbl"),
+      true,
+    );
 
     // Round 2 payload MUST retain `tools`, set `tool_choice: "none"`, and include `name` on both tool messages
     assert.equal(upstreamPayloads.length, 2);
@@ -1505,7 +1717,14 @@ test("v2.7 staged outbox retry recovers SSE broadcast failure AND settle bookkee
       body: JSON.stringify({
         reportId: "staged-rep-1",
         eventKind: "completed",
-        worker: { threadId: "w-st-1", environmentId: "env-st", title: "阶段恢复1", runId: "r-st-1", runStatus: "completed", latestAssistantReply: "ok" },
+        worker: {
+          threadId: "w-st-1",
+          environmentId: "env-st",
+          title: "阶段恢复1",
+          runId: "r-st-1",
+          runStatus: "completed",
+          latestAssistantReply: "ok",
+        },
       }),
     });
     assert.equal(res1.status, 500);
@@ -1521,7 +1740,10 @@ test("v2.7 staged outbox retry recovers SSE broadcast failure AND settle bookkee
     assert.equal(settleCalls, 1);
     assert.equal(server.reportOutbox.status().pendingCount, 0);
     const botAfterA = await fetch(`${base}/api/bots/${botKey}`).then((r) => r.json());
-    assert.equal(botAfterA.bot.messages.filter((m) => m.meta?.reportId === "staged-rep-1").length, 1);
+    assert.equal(
+      botAfterA.bot.messages.filter((m) => m.meta?.reportId === "staged-rep-1").length,
+      1,
+    );
     assert.ok(botAfterA.bot.settledReportIds.includes("staged-rep-1"));
 
     // Case B: settle RPC succeeds, bookkeeping save fails -> outbox retains item -> retry completes bookkeeping WITHOUT calling settleWorkerThread again!
@@ -1539,7 +1761,14 @@ test("v2.7 staged outbox retry recovers SSE broadcast failure AND settle bookkee
       body: JSON.stringify({
         reportId: "staged-rep-2",
         eventKind: "completed",
-        worker: { threadId: "w-st-2", environmentId: "env-st", title: "阶段恢复2", runId: "r-st-2", runStatus: "completed", latestAssistantReply: "ok2" },
+        worker: {
+          threadId: "w-st-2",
+          environmentId: "env-st",
+          title: "阶段恢复2",
+          runId: "r-st-2",
+          runStatus: "completed",
+          latestAssistantReply: "ok2",
+        },
       }),
     }).then((r) => r.json());
     assert.equal(res2.ok, true);
@@ -1548,11 +1777,15 @@ test("v2.7 staged outbox retry recovers SSE broadcast failure AND settle bookkee
     assert.equal(server.reportOutbox.status().pendingCount, 1);
 
     await server.reportOutbox.restore({ autoProcess: true });
-    await waitForCondition(async () => {
-      if (server.reportOutbox.status().pendingCount > 0) return false;
-      const state = await fetch(`${base}/api/bots/${botKey}`).then((r) => r.json());
-      return state.bot.settledReportIds.includes("staged-rep-2");
-    }, 3000, 10);
+    await waitForCondition(
+      async () => {
+        if (server.reportOutbox.status().pendingCount > 0) return false;
+        const state = await fetch(`${base}/api/bots/${botKey}`).then((r) => r.json());
+        return state.bot.settledReportIds.includes("staged-rep-2");
+      },
+      3000,
+      10,
+    );
     assert.equal(settleCalls, 2); // MUST NOT call settleWorkerThread a second time!
     assert.equal(server.reportOutbox.status().pendingCount, 0);
     const botAfterB = await fetch(`${base}/api/bots/${botKey}`).then((r) => r.json());
@@ -1568,7 +1801,10 @@ test("subagent tool declaration and prompt snapshot retain active plus newest te
   const toolNames = FAST_TOOLS.map((tool) => tool.function.name);
   assert.equal(toolNames.includes("spawn_subagent"), true);
   assert.equal(toolNames.includes("dispatch_task"), true);
-  assert.ok(toolNames.indexOf("delegate_to_home_thread") < toolNames.indexOf("spawn_subagent"), "delegate_to_home_thread must be declared before spawn_subagent");
+  assert.ok(
+    toolNames.indexOf("delegate_to_home_thread") < toolNames.indexOf("spawn_subagent"),
+    "delegate_to_home_thread must be declared before spawn_subagent",
+  );
   const delegateTool = FAST_TOOLS.find((tool) => tool.function.name === "delegate_to_home_thread");
   assert.match(delegateTool.function.description, /默认主力/);
   assert.match(delegateTool.function.description, /delegate_task/);
@@ -1578,9 +1814,23 @@ test("subagent tool declaration and prompt snapshot retain active plus newest te
   const dispatchTool = FAST_TOOLS.find((tool) => tool.function.name === "dispatch_task");
   assert.match(dispatchTool.function.description, /用户明确要求/);
 
-  const historical = Array.from({ length: 45 }, (_, i) => ({ subagentId: `old-${i}`, title: `旧任务 ${i}`, status: "done", finishedAt: `2026-12-24T00:${String(i).padStart(2, "0")}:00Z` }));
-  historical.push({ subagentId: "latest-running", title: "最新运行中", status: "running", startedAt: new Date().toISOString() });
-  const prompt = buildSystemPrompt({ name: "Bot", role: "助手", memory: [], subagents: historical }, { machine: "Server", projectTitle: "Gateway" }, true);
+  const historical = Array.from({ length: 45 }, (_, i) => ({
+    subagentId: `old-${i}`,
+    title: `旧任务 ${i}`,
+    status: "done",
+    finishedAt: `2026-12-24T00:${String(i).padStart(2, "0")}:00Z`,
+  }));
+  historical.push({
+    subagentId: "latest-running",
+    title: "最新运行中",
+    status: "running",
+    startedAt: new Date().toISOString(),
+  });
+  const prompt = buildSystemPrompt(
+    { name: "Bot", role: "助手", memory: [], subagents: historical },
+    { machine: "Server", projectTitle: "Gateway" },
+    true,
+  );
   assert.match(prompt, /当前后台子代理任务（实时快照，含进行中与近期结果）/);
   assert.match(prompt, /最新运行中/);
   assert.match(prompt, /旧任务 44/);
@@ -1590,7 +1840,11 @@ test("subagent tool declaration and prompt snapshot retain active plus newest te
   assert.match(prompt, /`dispatch_task` 仅在用户明确要求新建一条独立可见的顶层 T3 线程/);
 
   // Pure chat fallback (no native tools) must also default to delegate_to_home_thread.
-  const plainPrompt = buildSystemPrompt({ name: "Bot", role: "助手", memory: [] }, { machine: "Server", projectTitle: "Gateway" }, false);
+  const plainPrompt = buildSystemPrompt(
+    { name: "Bot", role: "助手", memory: [] },
+    { machine: "Server", projectTitle: "Gateway" },
+    false,
+  );
   assert.match(plainPrompt, /"name":"delegate_to_home_thread"/);
   assert.doesNotMatch(plainPrompt, /"name":"spawn_subagent"/);
 });
@@ -1610,7 +1864,6 @@ test("buildSubagentCommandSpec disables nested codex collab sub-agents and forbi
   assert.equal(args[0], "exec");
   assert.ok(args.includes("--ephemeral"), "codex exec keeps --ephemeral");
   for (const flag of ["multi_agent", "multi_agent_v2"]) {
-    const idx = args.indexOf("--disable");
     const pairs = [];
     for (let i = 0; i < args.length - 1; i += 1) {
       if (args[i] === "--disable") pairs.push(args[i + 1]);
@@ -1619,7 +1872,10 @@ test("buildSubagentCommandSpec disables nested codex collab sub-agents and forbi
   }
   assert.ok(ctxHasDisablePair(args, "multi_agent"));
   assert.ok(ctxHasDisablePair(args, "multi_agent_v2"));
-  assert.match(codexSpec.prompt, /禁止在无头进程内嵌套启动内部子代理或 collab 工具，直接独立完成任务。/);
+  assert.match(
+    codexSpec.prompt,
+    /禁止在无头进程内嵌套启动内部子代理或 collab 工具，直接独立完成任务。/,
+  );
 
   const claudeSpec = buildSubagentCommandSpec({
     subagentId: "sub-claude-1",
@@ -1631,28 +1887,58 @@ test("buildSubagentCommandSpec disables nested codex collab sub-agents and forbi
     cwd: "/tmp",
   });
   assert.equal(claudeSpec.agent, "claude");
-  assert.equal(claudeSpec.args.includes("--disable"), false, "claude CLI must not receive codex-only flags");
-  assert.match(claudeSpec.prompt, /禁止在无头进程内嵌套启动内部子代理或 collab 工具，直接独立完成任务。/);
+  assert.equal(
+    claudeSpec.args.includes("--disable"),
+    false,
+    "claude CLI must not receive codex-only flags",
+  );
+  assert.match(
+    claudeSpec.prompt,
+    /禁止在无头进程内嵌套启动内部子代理或 collab 工具，直接独立完成任务。/,
+  );
 });
 
 test("headless subagent REST lifecycle validates model, bot isolation, and health", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-subagent-rest-"));
-  const server = createGatewayServer({ dataDir: dir, enableMemoryReviewer: false, subagentExecutor: async ({ signal }) => {
-    await new Promise((resolve) => { signal.addEventListener("abort", resolve, { once: true }); });
-    return { status: "cancelled" };
-  } });
+  const server = createGatewayServer({
+    dataDir: dir,
+    enableMemoryReviewer: false,
+    subagentExecutor: async ({ signal }) => {
+      await new Promise((resolve) => {
+        signal.addEventListener("abort", resolve, { once: true });
+      });
+      return { status: "cancelled" };
+    },
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   try {
     const health = await (await fetch(`${base}/health`)).json();
     assert.equal(health.subagentsEnabled, true);
-    const blocked = await fetch(`${base}/api/bots/A/subagents`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title: "x", brief: "x", model: "fable_5_2" }) });
+    const blocked = await fetch(`${base}/api/bots/A/subagents`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "x", brief: "x", model: "fable_5_2" }),
+    });
     assert.equal(blocked.status, 400);
-    const created = await (await fetch(`${base}/api/bots/A/subagents`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title: "长任务", brief: "等待取消", timeoutSec: "" }) })).json();
+    const created = await (
+      await fetch(`${base}/api/bots/A/subagents`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: "长任务", brief: "等待取消", timeoutSec: "" }),
+      })
+    ).json();
     assert.equal(created.ok, true);
-    const foreign = await fetch(`${base}/api/bots/B/subagents/${created.subagent.subagentId}/cancel`, { method: "POST" });
+    const foreign = await fetch(
+      `${base}/api/bots/B/subagents/${created.subagent.subagentId}/cancel`,
+      { method: "POST" },
+    );
     assert.equal(foreign.status, 404);
-    const cancelled = await (await fetch(`${base}/api/bots/A/subagents/${created.subagent.subagentId}/cancel`, { method: "POST" })).json();
+    const cancelled = await (
+      await fetch(`${base}/api/bots/A/subagents/${created.subagent.subagentId}/cancel`, {
+        method: "POST",
+      })
+    ).json();
     assert.equal(cancelled.subagent.status, "cancelled");
     assert.equal((await (await fetch(`${base}/api/bots/A/subagents`)).json()).activeCount, 0);
   } finally {
@@ -1663,13 +1949,29 @@ test("headless subagent REST lifecycle validates model, bot isolation, and healt
 
 test("subagent completion creates one proactive report with a complete action patch", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-subagent-report-"));
-  const server = createGatewayServer({ dataDir: dir, enableMemoryReviewer: false, subagentExecutor: async () => ({ exitCode: 0, output: "结论已完成" }) });
+  const server = createGatewayServer({
+    dataDir: dir,
+    enableMemoryReviewer: false,
+    subagentExecutor: async () => ({ exitCode: 0, output: "结论已完成" }),
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
-    const result = await server.startSubagentForBot("bot-report", { title: "报告任务", brief: "生成报告", sourceMessageId: "msg-1", sourceActionId: "act-1" });
+    const result = await server.startSubagentForBot("bot-report", {
+      title: "报告任务",
+      brief: "生成报告",
+      sourceMessageId: "msg-1",
+      sourceActionId: "act-1",
+    });
     await result.completionPromise;
-    const bot = await (await fetch(`http://127.0.0.1:${server.address().port}/api/bots/${encodeURIComponent("bot-report")}`)).json();
-    assert.equal(bot.bot.messages.filter((message) => message.meta?.source === "subagent").length, 1);
+    const bot = await (
+      await fetch(
+        `http://127.0.0.1:${server.address().port}/api/bots/${encodeURIComponent("bot-report")}`,
+      )
+    ).json();
+    assert.equal(
+      bot.bot.messages.filter((message) => message.meta?.source === "subagent").length,
+      1,
+    );
     assert.equal(bot.bot.subagents[0].status, "completed");
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -1702,21 +2004,43 @@ test("subagent terminal state and action status mapping is canonical and redacte
       const add = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}/messages`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id: messageId, role: "assistant", content: "已启动", actions: [{ id: actionId, name: "spawn_subagent", status: "dispatched" }] }),
+        body: JSON.stringify({
+          id: messageId,
+          role: "assistant",
+          content: "已启动",
+          actions: [{ id: actionId, name: "spawn_subagent", status: "dispatched" }],
+        }),
       });
       assert.equal(add.status, 200);
-      const result = await server.startSubagentForBot(botKey, { title: status, brief: "执行", sourceMessageId: messageId, sourceActionId: actionId });
+      const result = await server.startSubagentForBot(botKey, {
+        title: status,
+        brief: "执行",
+        sourceMessageId: messageId,
+        sourceActionId: actionId,
+      });
       await result.completionPromise;
       const bot = await (await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}`)).json();
       const entry = bot.bot.subagents.find((item) => item.subagentId === result.subagentId);
       assert.equal(entry.status, status);
-      for (const field of ["summary", "outputPreview", "error"]) assert.equal(String(entry[field] || "").includes("sk-proj-"), false);
-      const report = events.find((item) => item.payload?.kind === "proactive-report" && item.payload?.subagentId === result.subagentId);
+      for (const field of ["summary", "outputPreview", "error"])
+        assert.equal(String(entry[field] || "").includes("sk-proj-"), false);
+      const report = events.find(
+        (item) =>
+          item.payload?.kind === "proactive-report" &&
+          item.payload?.subagentId === result.subagentId,
+      );
       assert.ok(report);
       assert.equal(report.payload.subagent.status, status);
-      assert.equal(report.payload.actionPatch.patch.status, status === "completed" ? "done" : status === "failed" ? "error" : status);
-      for (const field of ["summary", "outputPreview", "error"]) assert.equal(String(report.payload.subagent[field] || "").includes("sk-proj-"), false);
-      assert.equal(String(report.payload.actionPatch?.patch?.note || "").includes("sk-proj-"), false);
+      assert.equal(
+        report.payload.actionPatch.patch.status,
+        status === "completed" ? "done" : status === "failed" ? "error" : status,
+      );
+      for (const field of ["summary", "outputPreview", "error"])
+        assert.equal(String(report.payload.subagent[field] || "").includes("sk-proj-"), false);
+      assert.equal(
+        String(report.payload.actionPatch?.patch?.note || "").includes("sk-proj-"),
+        false,
+      );
     }
     const startupFrames = events.filter((item) => item.payload?.kind === "subagent-updated");
     assert.equal(startupFrames.length, 4);
@@ -1733,7 +2057,16 @@ test("subagent timeout aborts the executor signal", async () => {
     minTimeoutMs: 15,
     timeoutGraceMs: 0,
     executor: async ({ signal }) => {
-      await new Promise((resolve) => signal.addEventListener("abort", () => { aborted = true; resolve(); }, { once: true }));
+      await new Promise((resolve) =>
+        signal.addEventListener(
+          "abort",
+          () => {
+            aborted = true;
+            resolve();
+          },
+          { once: true },
+        ),
+      );
       return { status: "timeout" };
     },
   });
@@ -1750,9 +2083,27 @@ test("reconcileOrphanedSubagents marks disk orphans and their spawn action", asy
     const botKey = "orphan-bot";
     const cleaned = botKey.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96);
     const { createHash } = await import("node:crypto");
-    const file = path.join(dir, "bots", `${cleaned}__${createHash("sha256").update(botKey).digest("hex").slice(0, 10)}.json`);
+    const file = path.join(
+      dir,
+      "bots",
+      `${cleaned}__${createHash("sha256").update(botKey).digest("hex").slice(0, 10)}.json`,
+    );
     await fs.mkdir(path.dirname(file), { recursive: true });
-    await fs.writeFile(file, JSON.stringify({ botKey, messages: [{ id: "m1", actions: [{ id: "a1", name: "spawn_subagent", subagentId: "orphan-1", status: "dispatched" }] }], subagents: [{ subagentId: "orphan-1", status: "running", title: "孤儿" }] }));
+    await fs.writeFile(
+      file,
+      JSON.stringify({
+        botKey,
+        messages: [
+          {
+            id: "m1",
+            actions: [
+              { id: "a1", name: "spawn_subagent", subagentId: "orphan-1", status: "dispatched" },
+            ],
+          },
+        ],
+        subagents: [{ subagentId: "orphan-1", status: "running", title: "孤儿" }],
+      }),
+    );
     await reconcileOrphanedSubagents(dir);
     const saved = JSON.parse(await fs.readFile(file, "utf8"));
     assert.equal(saved.subagents[0].status, "failed");
@@ -1764,8 +2115,16 @@ test("reconcileOrphanedSubagents marks disk orphans and their spawn action", asy
 });
 
 test("runner helpers preserve structured output and remote stdin shell contract", () => {
-  assert.equal(extractSubagentOutput("codex", '{"item":{"type":"agent_message","text":"ok"}}'), "ok");
-  const command = buildRemoteShellCommand({ bin: "/bin/cat", args: [], cwd: "/tmp", pidfile: "/tmp/w9-test.pid" });
+  assert.equal(
+    extractSubagentOutput("codex", '{"item":{"type":"agent_message","text":"ok"}}'),
+    "ok",
+  );
+  const command = buildRemoteShellCommand({
+    bin: "/bin/cat",
+    args: [],
+    cwd: "/tmp",
+    pidfile: "/tmp/w9-test.pid",
+  });
   assert.match(command, /exec 3<&0/);
   assert.match(command, /child=\$!/);
   assert.match(command, /rm -f/);
@@ -1781,7 +2140,25 @@ test("chat spawn_subagent keeps silent fallback and synchronous terminal states 
       upstreamCalls += 1;
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       const tool = {
-        choices: [{ delta: { tool_calls: [{ index: 0, id: `spawn-${upstreamCalls}`, function: { name: "spawn_subagent", arguments: JSON.stringify({ title: `秒完-${upstreamCalls}`, brief: "执行回归测试" }) } }] } }],
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: `spawn-${upstreamCalls}`,
+                  function: {
+                    name: "spawn_subagent",
+                    arguments: JSON.stringify({
+                      title: `秒完-${upstreamCalls}`,
+                      brief: "执行回归测试",
+                    }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
       };
       res.end(`data: ${JSON.stringify(tool)}\n\ndata: [DONE]\n\n`);
     });
@@ -1794,7 +2171,9 @@ test("chat spawn_subagent keeps silent fallback and synchronous terminal states 
     apiKey: "test-key",
     enableMemoryReviewer: false,
     onBroadcast: (event, payload) => events.push({ event, payload }),
-    subagentExecutor: async ({ title }) => ({ status: title.endsWith("1") ? "timeout" : "cancelled" }),
+    subagentExecutor: async ({ title }) => ({
+      status: title.endsWith("1") ? "timeout" : "cancelled",
+    }),
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -1811,22 +2190,46 @@ test("chat spawn_subagent keeps silent fallback and synchronous terminal states 
       const done = body.match(/event: done\ndata: ([^\n]+)/);
       assert.ok(done, "chat must emit a done frame");
       const donePayload = JSON.parse(done[1]);
-      assert.ok(donePayload.message.content.trim(), "silent spawn response must have fallback content");
+      assert.ok(
+        donePayload.message.content.trim(),
+        "silent spawn response must have fallback content",
+      );
       const doneAction = donePayload.message.actions.find((item) => item.name === "spawn_subagent");
-      assert.equal(doneAction.note, expectedStatus === "timeout" ? "子代理执行超时" : "子代理已取消");
+      assert.equal(
+        doneAction.note,
+        expectedStatus === "timeout" ? "子代理执行超时" : "子代理已取消",
+      );
 
       const bot = await (await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}`)).json();
-      const assistant = bot.bot.messages.find((message) => message.role === "assistant" && message.actions?.some((action) => action.name === "spawn_subagent"));
+      const assistant = bot.bot.messages.find(
+        (message) =>
+          message.role === "assistant" &&
+          message.actions?.some((action) => action.name === "spawn_subagent"),
+      );
       const action = assistant.actions.find((item) => item.name === "spawn_subagent");
       assert.equal(action.status, expectedStatus);
       assert.equal(action.note, expectedStatus === "timeout" ? "子代理执行超时" : "子代理已取消");
       const subagentId = action.subagentId;
-      const report = events.find((item) => item.payload?.kind === "proactive-report" && item.payload.subagentId === subagentId);
+      const report = events.find(
+        (item) =>
+          item.payload?.kind === "proactive-report" && item.payload.subagentId === subagentId,
+      );
       assert.ok(report, "terminal subagent must emit a proactive report");
       const reportIndex = events.indexOf(report);
-      const laterFrames = events.slice(reportIndex + 1).filter((item) => item.payload?.kind === "subagent-updated" && item.payload.subagentId === subagentId);
-      assert.equal(laterFrames.some((item) => item.payload.subagent?.status === "running"), false);
-      assert.equal(bot.bot.subagents.find((item) => item.subagentId === subagentId).status, expectedStatus);
+      const laterFrames = events
+        .slice(reportIndex + 1)
+        .filter(
+          (item) =>
+            item.payload?.kind === "subagent-updated" && item.payload.subagentId === subagentId,
+        );
+      assert.equal(
+        laterFrames.some((item) => item.payload.subagent?.status === "running"),
+        false,
+      );
+      assert.equal(
+        bot.bot.subagents.find((item) => item.subagentId === subagentId).status,
+        expectedStatus,
+      );
     }
     assert.equal(upstreamCalls, outcomes.length);
   } finally {
@@ -1869,11 +2272,17 @@ test("v2.7 concurrent outbox.processDue() skips active HTTP report, non-quiet [[
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       if (mockRound === 1) {
         // Multi-chunk index-less tool call: chunk 1 has id+name, chunk 2 omits index & id (args continuation)
-        res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ id: "tc-mc-1", function: { name: "query_shared_data", arguments: '{"action":' } }] } }] })}\n\n`);
-        res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ function: { arguments: '"list_tables"}' } }] } }] })}\n\n`);
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ id: "tc-mc-1", function: { name: "query_shared_data", arguments: '{"action":' } }] } }] })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ function: { arguments: '"list_tables"}' } }] } }] })}\n\n`,
+        );
         res.end("data: [DONE]\n\n");
       } else {
-        res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "多片工具续传正常" } }] })}\n\ndata: [DONE]\n\n`);
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "多片工具续传正常" } }] })}\n\ndata: [DONE]\n\n`,
+        );
       }
     });
   });
@@ -1909,23 +2318,26 @@ test("v2.7 concurrent outbox.processDue() skips active HTTP report, non-quiet [[
       environmentId: "env-r2",
       title: "检查 key=sk-proj-abcdefghijklmnopqrstuv",
     });
-    const httpPromise = fetch(`${base}/api/bots/${encodeURIComponent("env-r2:home-r2")}/proactive-report`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        reportId: "race-rep-1",
-        eventKind: "completed",
-        worker: {
-          threadId: "w-r2-1",
-          environmentId: "env-r2",
-          title: "检查 key=sk-proj-abcdefghijklmnopqrstuv",
-          runId: "run-r2-1",
-          runStatus: "completed",
-          latestAssistantReply: "运行有告警",
-          latestError: "disk warning",
-        },
-      }),
-    }).then((r) => r.json());
+    const httpPromise = fetch(
+      `${base}/api/bots/${encodeURIComponent("env-r2:home-r2")}/proactive-report`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          reportId: "race-rep-1",
+          eventKind: "completed",
+          worker: {
+            threadId: "w-r2-1",
+            environmentId: "env-r2",
+            title: "检查 key=sk-proj-abcdefghijklmnopqrstuv",
+            runId: "run-r2-1",
+            runStatus: "completed",
+            latestAssistantReply: "运行有告警",
+            latestError: "disk warning",
+          },
+        }),
+      },
+    ).then((r) => r.json());
 
     await settleStarted;
     // Trigger processDue() RIGHT while HTTP report is in flight!
@@ -1995,7 +2407,9 @@ test("v2.7 concurrent outbox.processDue() skips active HTTP report, non-quiet [[
     assert.equal(dupA.ok, true);
     assert.equal(dupB.ok, true);
     assert.notEqual(dupA.deduplicated, dupB.deduplicated);
-    const botFinal = await fetch(`${base}/api/bots/${encodeURIComponent("env-r2:home-r2")}`).then((r) => r.json());
+    const botFinal = await fetch(`${base}/api/bots/${encodeURIComponent("env-r2:home-r2")}`).then(
+      (r) => r.json(),
+    );
     assert.equal(botFinal.bot.reportedIds.filter((id) => id === "race-rep-dup-1").length, 1);
   } finally {
     if (oldDisable === undefined) delete process.env.W9_DISABLE_PROACTIVE_LLM;
@@ -2039,7 +2453,9 @@ test("createT3CliBridge runs t3 CLI locally and over SSH via execFile argv only,
     if (args.includes("show")) {
       setImmediate(() => cb(null, JSON.stringify(showPayload), ""));
     } else {
-      setImmediate(() => cb(null, JSON.stringify({ ok: true, runId: "run-new-9", threadId: "thr-1" }), ""));
+      setImmediate(() =>
+        cb(null, JSON.stringify({ ok: true, runId: "run-new-9", threadId: "thr-1" }), ""),
+      );
     }
     return child;
   };
@@ -2058,11 +2474,23 @@ test("createT3CliBridge runs t3 CLI locally and over SSH via execFile argv only,
   assert.equal(bridge.isConfigured("env-local-abc"), true);
   assert.equal(bridge.isConfigured("env-remote"), true);
   assert.equal(bridge.isConfigured("env-unknown"), false);
-  assert.equal(bridge.isConfigured("env-evil-ssh"), false, "shell-metachar ssh targets must be dropped");
-  assert.equal(bridge.isConfigured("env-evil-bin"), false, "shell-metachar t3Bin paths must be dropped");
+  assert.equal(
+    bridge.isConfigured("env-evil-ssh"),
+    false,
+    "shell-metachar ssh targets must be dropped",
+  );
+  assert.equal(
+    bridge.isConfigured("env-evil-bin"),
+    false,
+    "shell-metachar t3Bin paths must be dropped",
+  );
   assert.equal(bridge.isConfigured(), true);
 
-  const readLocal = await bridge.readThread({ environmentId: "env-local-abc", threadId: "thr-1", limit: 7 });
+  const readLocal = await bridge.readThread({
+    environmentId: "env-local-abc",
+    threadId: "thr-1",
+    limit: 7,
+  });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].cmd, "/opt/t3/bin/t3");
   assert.deepEqual(calls[0].args, ["thread", "show", "thr-1", "--messages", "7", "--json"]);
@@ -2083,17 +2511,33 @@ test("createT3CliBridge runs t3 CLI locally and over SSH via execFile argv only,
   const readRemote = await bridge.readThread({ environmentId: "env-remote", threadId: "thr-1" });
   assert.equal(calls.length, 2);
   assert.equal(calls[1].cmd, "ssh");
-  const controlPathOpt = calls[1].args.find((a) => typeof a === "string" && a.startsWith("ControlPath="));
+  const controlPathOpt = calls[1].args.find(
+    (a) => typeof a === "string" && a.startsWith("ControlPath="),
+  );
   assert.ok(controlPathOpt, "remote ssh call must include ControlPath");
   assert.ok(
     Buffer.byteLength(controlPathOpt.slice("ControlPath=".length), "utf8") <= 96,
     "ControlPath must stay safely under Unix socket path length limit",
   );
   assert.deepEqual(calls[1].args, [
-    "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
-    "-o", "ControlMaster=auto", "-o", controlPathOpt, "-o", "ControlPersist=120s",
-    "dev@100.70.1.2", "/usr/local/bin/t3",
-    "thread", "show", "thr-1", "--messages", "20", "--json",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=6",
+    "-o",
+    "ControlMaster=auto",
+    "-o",
+    controlPathOpt,
+    "-o",
+    "ControlPersist=120s",
+    "dev@100.70.1.2",
+    "/usr/local/bin/t3",
+    "thread",
+    "show",
+    "thr-1",
+    "--messages",
+    "20",
+    "--json",
   ]);
   assert.equal(readRemote.routeMode, "remote");
 
@@ -2104,10 +2548,23 @@ test("createT3CliBridge runs t3 CLI locally and over SSH via execFile argv only,
   });
   assert.equal(calls.length, 3);
   assert.deepEqual(calls[2].args, [
-    "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
-    "-o", "ControlMaster=auto", "-o", controlPathOpt, "-o", "ControlPersist=120s",
-    "dev@100.70.1.2", "/usr/local/bin/t3",
-    "thread", "send", "thr-1", "-", "--json",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=6",
+    "-o",
+    "ControlMaster=auto",
+    "-o",
+    controlPathOpt,
+    "-o",
+    "ControlPersist=120s",
+    "dev@100.70.1.2",
+    "/usr/local/bin/t3",
+    "thread",
+    "send",
+    "thr-1",
+    "-",
+    "--json",
   ]);
   assert.equal(calls[2].stdin, "执行巡检并回报");
   assert.equal(sent.ok, true);
@@ -2129,14 +2586,40 @@ test("createT3CliBridge runs t3 CLI locally and over SSH via execFile argv only,
   assert.equal(sentLocal.runId, "run-new-9");
 
   // Security validation: malicious thread ids / messages / envs are rejected before any exec
-  await assert.rejects(() => bridge.readThread({ environmentId: "env-local-abc", threadId: "thr;rm -rf /" }), /Invalid threadId/);
-  await assert.rejects(() => bridge.readThread({ environmentId: "env-local-abc", threadId: "a$(whoami)" }), /Invalid threadId/);
-  await assert.rejects(() => bridge.readThread({ environmentId: "env-local-abc", threadId: "a b" }), /Invalid threadId/);
-  await assert.rejects(() => bridge.readThread({ environmentId: "env-local-abc", threadId: "a".repeat(129) }), /Invalid threadId/);
-  await assert.rejects(() => bridge.readThread({ environmentId: "env-local-abc", threadId: { toString: () => "thr-1" } }), /Invalid threadId/);
-  await assert.rejects(() => bridge.sendToThread({ environmentId: "env-local-abc", threadId: "thr-1", message: "   " }), /non-empty message/);
-  await assert.rejects(() => bridge.readThread({ environmentId: "env-evil-ssh", threadId: "thr-1" }), /not configured/);
-  await assert.rejects(() => bridge.readThread({ environmentId: "env-evil-bin", threadId: "thr-1" }), /not configured/);
+  await assert.rejects(
+    () => bridge.readThread({ environmentId: "env-local-abc", threadId: "thr;rm -rf /" }),
+    /Invalid threadId/,
+  );
+  await assert.rejects(
+    () => bridge.readThread({ environmentId: "env-local-abc", threadId: "a$(whoami)" }),
+    /Invalid threadId/,
+  );
+  await assert.rejects(
+    () => bridge.readThread({ environmentId: "env-local-abc", threadId: "a b" }),
+    /Invalid threadId/,
+  );
+  await assert.rejects(
+    () => bridge.readThread({ environmentId: "env-local-abc", threadId: "a".repeat(129) }),
+    /Invalid threadId/,
+  );
+  await assert.rejects(
+    () =>
+      bridge.readThread({ environmentId: "env-local-abc", threadId: { toString: () => "thr-1" } }),
+    /Invalid threadId/,
+  );
+  await assert.rejects(
+    () =>
+      bridge.sendToThread({ environmentId: "env-local-abc", threadId: "thr-1", message: "   " }),
+    /non-empty message/,
+  );
+  await assert.rejects(
+    () => bridge.readThread({ environmentId: "env-evil-ssh", threadId: "thr-1" }),
+    /not configured/,
+  );
+  await assert.rejects(
+    () => bridge.readThread({ environmentId: "env-evil-bin", threadId: "thr-1" }),
+    /not configured/,
+  );
   assert.equal(calls.length, 4, "rejected inputs must never spawn execFile");
 
   // Without injected execFile and a non-existent t3Bin -> local env not configured
@@ -2163,13 +2646,31 @@ test("inspectThreadReadForProactiveReport and auto-settle/worker guards protect 
 
   // Every child/subagent in-flight signal must report "running" (never premature completion)
   const runningVariants = [
-    { thread: { ...baseThread, status: "waiting_for_children" }, recentRuns: [{ runId: "run-1", status: "completed" }] },
-    { thread: { ...baseThread, status: "completed", workState: "waiting_for_children" }, recentRuns: [{ runId: "run-1", status: "completed" }] },
-    { thread: { ...baseThread, status: "completed", hasPendingChildRuns: true }, recentRuns: [{ runId: "run-1", status: "completed" }] },
-    { thread: { ...baseThread, status: "completed", pendingBackgroundTasks: [{ id: "child-1" }] }, recentRuns: [{ runId: "run-1", status: "completed" }] },
-    { thread: { ...baseThread, status: "completed", activeRunId: "run-live" }, recentRuns: [{ runId: "run-live", status: "running" }] },
+    {
+      thread: { ...baseThread, status: "waiting_for_children" },
+      recentRuns: [{ runId: "run-1", status: "completed" }],
+    },
+    {
+      thread: { ...baseThread, status: "completed", workState: "waiting_for_children" },
+      recentRuns: [{ runId: "run-1", status: "completed" }],
+    },
+    {
+      thread: { ...baseThread, status: "completed", hasPendingChildRuns: true },
+      recentRuns: [{ runId: "run-1", status: "completed" }],
+    },
+    {
+      thread: { ...baseThread, status: "completed", pendingBackgroundTasks: [{ id: "child-1" }] },
+      recentRuns: [{ runId: "run-1", status: "completed" }],
+    },
+    {
+      thread: { ...baseThread, status: "completed", activeRunId: "run-live" },
+      recentRuns: [{ runId: "run-live", status: "running" }],
+    },
     // Raw CLI `t3 thread show --json` shape: messages + thread.status (no items/recentRuns)
-    { thread: { ...baseThread, status: "waiting_for_children" }, messages: [{ role: "assistant", text: "子代理仍在运行" }] },
+    {
+      thread: { ...baseThread, status: "waiting_for_children" },
+      messages: [{ role: "assistant", text: "子代理仍在运行" }],
+    },
     { thread: { ...baseThread, status: "running" }, messages: [] },
   ];
   for (const variant of runningVariants) {
@@ -2218,8 +2719,12 @@ test("inspectThreadReadForProactiveReport and auto-settle/worker guards protect 
   });
   assert.equal(systemOnly.latestError, "");
 
-  // --- Home thread tracking entry normalization & hard settle red line ---
-  const bot = { botKey: "env-home:mcp:home-thread-1", dispatchedWorkers: [], settledReportIds: [], messages: [] };
+  const bot = {
+    botKey: "env-home:mcp:home-thread-1",
+    dispatchedWorkers: [],
+    settledReportIds: [],
+    messages: [],
+  };
   // Ordinary dispatch_task can NEVER register the home thread
   assert.equal(
     upsertDispatchedWorker(bot, {
@@ -2249,7 +2754,13 @@ test("inspectThreadReadForProactiveReport and auto-settle/worker guards protect 
   assert.equal(homeEntry.watchUntilMs, 1700000000000);
 
   // A normal worker on a different thread is still accepted
-  assert.ok(upsertDispatchedWorker(bot, { threadId: "worker-1", environmentId: "env-home", sourceAction: "dispatch_task" }));
+  assert.ok(
+    upsertDispatchedWorker(bot, {
+      threadId: "worker-1",
+      environmentId: "env-home",
+      sourceAction: "dispatch_task",
+    }),
+  );
   ensureBotAutoSettleState(bot);
   assert.equal(bot.dispatchedWorkers.length, 2);
   const persistedHome = bot.dispatchedWorkers.find((w) => w.threadId === "mcp:home-thread-1");
@@ -2264,7 +2775,11 @@ test("inspectThreadReadForProactiveReport and auto-settle/worker guards protect 
     botKey: "env-home:mcp:home-thread-1",
     dispatchedWorkers: [
       { threadId: "mcp:home-thread-1", environmentId: "env-home", sourceAction: "dispatch_task" },
-      { threadId: "mcp:home-thread-1", environmentId: "env-home", sourceAction: "delegate_to_home_thread" },
+      {
+        threadId: "mcp:home-thread-1",
+        environmentId: "env-home",
+        sourceAction: "delegate_to_home_thread",
+      },
     ],
   };
   ensureBotAutoSettleState(bot2);
@@ -2306,9 +2821,22 @@ test("inspectThreadReadForProactiveReport and auto-settle/worker guards protect 
   // Hard safety red line: NEVER eligible for auto-settle
   const homeThreadId = "mcp:home-thread-1";
   const homeCases = [
-    { threadId: homeThreadId, environmentId: "env-home", runId: "run-1", runStatus: "completed", isHomeThread: true },
+    {
+      threadId: homeThreadId,
+      environmentId: "env-home",
+      runId: "run-1",
+      runStatus: "completed",
+      isHomeThread: true,
+    },
     { threadId: homeThreadId, environmentId: "env-home", runId: "run-2", runStatus: "completed" },
-    { threadId: homeThreadId, env: "env-home", runId: "run-3", runStatus: "completed", isHomeThread: true, isRunning: false },
+    {
+      threadId: homeThreadId,
+      env: "env-home",
+      runId: "run-3",
+      runStatus: "completed",
+      isHomeThread: true,
+      isRunning: false,
+    },
   ];
   for (const worker of homeCases) {
     const elig = evaluateAutoSettleEligibility({
@@ -2327,7 +2855,12 @@ test("inspectThreadReadForProactiveReport and auto-settle/worker guards protect 
   const bot3 = {
     botKey: "env-home:other-home",
     dispatchedWorkers: [
-      { threadId: "mcp:home-thread-1", environmentId: "env-home", sourceAction: "delegate_to_home_thread", isHomeThread: true },
+      {
+        threadId: "mcp:home-thread-1",
+        environmentId: "env-home",
+        sourceAction: "delegate_to_home_thread",
+        isHomeThread: true,
+      },
     ],
     settledReportIds: [],
   };
@@ -2348,7 +2881,12 @@ test("inspectThreadReadForProactiveReport and auto-settle/worker guards protect 
     bot,
     reportId: "rep-worker-1",
     eventKind: "completed",
-    worker: { threadId: "worker-1", environmentId: "env-home", runId: "r-w1", runStatus: "completed" },
+    worker: {
+      threadId: "worker-1",
+      environmentId: "env-home",
+      runId: "r-w1",
+      runStatus: "completed",
+    },
     reportPersisted: true,
   });
   assert.equal(eligOk.eligible, true);
@@ -2396,7 +2934,10 @@ test("Gateway directly dispatches delegate_to_home_thread, tracks multi-run wake
                   id: "tc-delegate-1",
                   function: {
                     name: "delegate_to_home_thread",
-                    arguments: JSON.stringify({ title: "磁盘巡检", instruction: "检查三台 Mac 磁盘并汇总" }),
+                    arguments: JSON.stringify({
+                      title: "磁盘巡检",
+                      instruction: "检查三台 Mac 磁盘并汇总",
+                    }),
                   },
                 },
               ],
@@ -2469,7 +3010,9 @@ test("Gateway directly dispatches delegate_to_home_thread, tracks multi-run wake
     assert.equal(action.isHomeThread, true);
     assert.equal(action.baselineRunId, "run-base");
     assert.equal(action.baselineRunCount, 3);
-    assert.ok(typeof action.watchUntilMs === "number" && action.watchUntilMs > Date.now() + 5 * 3600 * 1000);
+    assert.ok(
+      typeof action.watchUntilMs === "number" && action.watchUntilMs > Date.now() + 5 * 3600 * 1000,
+    );
     assert.equal(action.dispatchedRunId, "run-ord-1");
 
     let botState = await fetch(`${base}/api/bots/${encoded}`).then((r) => r.json());
@@ -2530,11 +3073,17 @@ test("Gateway directly dispatches delegate_to_home_thread, tracks multi-run wake
     assert.equal(pollRound1.settled, 0, "Home thread must NEVER be auto-settled");
     assert.equal(settleCalls.length, 0);
     botState = await fetch(`${base}/api/bots/${encoded}`).then((r) => r.json());
-    const round1Msg = botState.bot.messages.find((m) => m.meta?.proactive && m.meta?.workerRunId === "run-ord-1");
+    const round1Msg = botState.bot.messages.find(
+      (m) => m.meta?.proactive && m.meta?.workerRunId === "run-ord-1",
+    );
     assert.ok(round1Msg, "first completed run must report to chat");
     assert.match(round1Msg.content, /第一轮：已派出 3 个子代理/);
     homeEntry = botState.bot.dispatchedWorkers.find((w) => w.threadId === homeThreadId);
-    assert.equal(homeEntry.status, "dispatched", "home watcher must remain armed after first report");
+    assert.equal(
+      homeEntry.status,
+      "dispatched",
+      "home watcher must remain armed after first report",
+    );
     assert.equal(homeEntry.lastReportedRunId, "run-ord-1");
     assert.ok(typeof homeEntry.lastReportedAt === "string");
 
@@ -2566,7 +3115,9 @@ test("Gateway directly dispatches delegate_to_home_thread, tracks multi-run wake
     assert.equal(pollRound2.settled, 0);
     assert.equal(settleCalls.length, 0);
     botState = await fetch(`${base}/api/bots/${encoded}`).then((r) => r.json());
-    const round2Msg = botState.bot.messages.find((m) => m.meta?.proactive && m.meta?.workerRunId === "run-ord-2");
+    const round2Msg = botState.bot.messages.find(
+      (m) => m.meta?.proactive && m.meta?.workerRunId === "run-ord-2",
+    );
     assert.ok(round2Msg, "second wakeup runId must report to chat");
     assert.match(round2Msg.content, /最终汇总：全部完成/);
     homeEntry = botState.bot.dispatchedWorkers.find((w) => w.threadId === homeThreadId);
@@ -2608,7 +3159,9 @@ test("Gateway directly dispatches delegate_to_home_thread, tracks multi-run wake
     assert.equal(typeof health.workerPoller.lastReported, "number");
     assert.ok("lastError" in health.workerPoller);
 
-    const reconcile = await fetch(`${base}/api/bots/${encoded}/reconcile-workers`, { method: "POST" }).then((r) => r.json());
+    const reconcile = await fetch(`${base}/api/bots/${encoded}/reconcile-workers`, {
+      method: "POST",
+    }).then((r) => r.json());
     assert.equal(reconcile.ok, true);
     assert.equal(typeof reconcile.checked, "number");
     assert.equal(typeof reconcile.reported, "number");
@@ -2679,7 +3232,10 @@ test("Gateway delegate_to_home_thread marks send failures as error with honest f
     cliproxyBase: `http://127.0.0.1:${upstream.address().port}`,
     apiKey: "test-key",
     enableMemoryReviewer: false,
-    readWorkerThread: async () => ({ thread: { latestRunId: "run-prev", runCount: 1 }, recentRuns: [{ runId: "run-prev", status: "completed" }] }),
+    readWorkerThread: async () => ({
+      thread: { latestRunId: "run-prev", runCount: 1 },
+      recentRuns: [{ runId: "run-prev", status: "completed" }],
+    }),
     sendWorkerThread: async () => {
       if (sendBehavior.mode === "throw") throw new Error("send transport boom");
       return { ok: true };
@@ -2706,7 +3262,9 @@ test("Gateway delegate_to_home_thread marks send failures as error with honest f
     assert.equal(actionA.linkedThreadId, undefined);
     assert.match(doneA.message.content, /⚠️ 派发到主线程失败：.*send transport boom/);
     assert.doesNotMatch(doneA.message.content, /已交给后台重型线程处理/);
-    const botA = await fetch(`${base}/api/bots/${encodeURIComponent(botKeyA)}`).then((r) => r.json());
+    const botA = await fetch(`${base}/api/bots/${encodeURIComponent(botKeyA)}`).then((r) =>
+      r.json(),
+    );
     assert.equal(botA.bot.dispatchedWorkers.length, 0);
 
     // Case B: send executor unconfigured (fn removed, env not in t3 CLI hosts/local) -> pending, no error
@@ -2723,7 +3281,9 @@ test("Gateway delegate_to_home_thread marks send failures as error with honest f
     assert.equal(actionB.status, "pending");
     assert.equal(actionB.gatewayDispatchError, undefined);
     assert.equal(actionB.dispatchedBy, undefined);
-    const botB = await fetch(`${base}/api/bots/${encodeURIComponent(botKeyB)}`).then((r) => r.json());
+    const botB = await fetch(`${base}/api/bots/${encodeURIComponent(botKeyB)}`).then((r) =>
+      r.json(),
+    );
     assert.equal(botB.bot.dispatchedWorkers.length, 0);
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -2750,7 +3310,6 @@ test("actionUpdate race buffer: matches by messageId then actionId fallback, que
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }).then((r) => r.json());
-  const getBot = () => fetch(`${base}/api/bots/${botKey}`).then((r) => r.json());
 
   try {
     // 1) Patch arrives BEFORE the assistant message exists -> buffered + immediate worker upsert
@@ -2769,20 +3328,27 @@ test("actionUpdate race buffer: matches by messageId then actionId fallback, que
     assert.equal(queuedRes.matched, false);
     assert.equal(queuedRes.queued, true);
     assert.equal(
-      queuedRes.bot.dispatchedWorkers.some((w) => w.threadId === "w-race-1" && w.status === "dispatched"),
+      queuedRes.bot.dispatchedWorkers.some(
+        (w) => w.threadId === "w-race-1" && w.status === "dispatched",
+      ),
       true,
       "linkedThreadId patch must upsert the dispatched worker immediately",
     );
     assert.equal(server.pendingActionPatches.get(botKeyRaw).length, 1);
     const ttlEntry = server.pendingActionPatches.get(botKeyRaw)[0];
-    assert.ok(ttlEntry.expiresAtMs - ttlEntry.createdAtMs === 5 * 60 * 1000, "pending patch TTL must be 5 minutes");
+    assert.ok(
+      ttlEntry.expiresAtMs - ttlEntry.createdAtMs === 5 * 60 * 1000,
+      "pending patch TTL must be 5 minutes",
+    );
 
     // 2) Final assistant message lands with a different (final ast_*) id -> buffered patch auto-merges
     const landed = await postMessages({
       id: "ast_final_race1",
       role: "assistant",
       content: "收到，已派后台处理「竞态任务」",
-      actions: [{ id: "act_race_1", name: "dispatch_task", args: { title: "竞态任务" }, status: "pending" }],
+      actions: [
+        { id: "act_race_1", name: "dispatch_task", args: { title: "竞态任务" }, status: "pending" },
+      ],
     });
     const landedMsg = landed.bot.messages.find((m) => m.id === "ast_final_race1");
     assert.ok(landedMsg);
@@ -2790,14 +3356,20 @@ test("actionUpdate race buffer: matches by messageId then actionId fallback, que
     assert.equal(landedMsg.actions[0].linkedThreadId, "w-race-1");
     assert.equal(landedMsg.actions[0].linkedEnvironmentId, "env-race");
     assert.equal(landedMsg.actions[0].linkedTitle, "竞态任务");
-    assert.equal(server.pendingActionPatches.has(botKeyRaw), false, "queue must be drained after merge");
+    assert.equal(
+      server.pendingActionPatches.has(botKeyRaw),
+      false,
+      "queue must be drained after merge",
+    );
 
     // 3) Fallback lookup by actionId when messageId drifted (ast_pending_* vs ast_*)
     await postMessages({
       id: "ast_final_race2",
       role: "assistant",
       content: "收到，已派后台处理「漂移任务」",
-      actions: [{ id: "act_race_2", name: "dispatch_task", args: { title: "漂移任务" }, status: "pending" }],
+      actions: [
+        { id: "act_race_2", name: "dispatch_task", args: { title: "漂移任务" }, status: "pending" },
+      ],
     });
     const driftRes = await postMessages({
       messageId: "ast_pending_race2",
@@ -2815,7 +3387,9 @@ test("actionUpdate race buffer: matches by messageId then actionId fallback, que
     assert.equal(driftMsg.actions[0].status, "dispatched");
     assert.equal(driftMsg.actions[0].linkedThreadId, "w-race-2");
     assert.equal(
-      driftRes.bot.dispatchedWorkers.some((w) => w.threadId === "w-race-2" && w.status === "dispatched"),
+      driftRes.bot.dispatchedWorkers.some(
+        (w) => w.threadId === "w-race-2" && w.status === "dispatched",
+      ),
       true,
       "fallback-matched action must still register its dispatched worker",
     );
@@ -2828,7 +3402,10 @@ test("actionUpdate race buffer: matches by messageId then actionId fallback, que
     assert.equal(directRes.ok, true);
     assert.equal(directRes.matched, true);
     assert.equal(directRes.queued, false);
-    assert.equal(directRes.bot.messages.find((m) => m.id === "ast_final_race2").actions[0].status, "completed");
+    assert.equal(
+      directRes.bot.messages.find((m) => m.id === "ast_final_race2").actions[0].status,
+      "completed",
+    );
 
     // 5) Expired pending patch (TTL) is dropped, never merged
     const expiredQueue = await postMessages({
@@ -2848,7 +3425,9 @@ test("actionUpdate race buffer: matches by messageId then actionId fallback, que
       id: "ast_final_race3",
       role: "assistant",
       content: "过期补丁不应生效",
-      actions: [{ id: "act_race_3", name: "dispatch_task", args: { title: "expired" }, status: "pending" }],
+      actions: [
+        { id: "act_race_3", name: "dispatch_task", args: { title: "expired" }, status: "pending" },
+      ],
     });
     const expiredMsg = afterExpiry.bot.messages.find((m) => m.id === "ast_final_race3");
     assert.equal(expiredMsg.actions[0].status, "pending");
@@ -2897,7 +3476,9 @@ test("actionUpdate race buffer: matches by messageId then actionId fallback, que
     });
     assert.equal(metaQueued.queued, true);
     assert.equal(
-      metaQueued.bot.dispatchedWorkers.some((w) => w.threadId === "w-meta-1" && w.title === "元数据任务"),
+      metaQueued.bot.dispatchedWorkers.some(
+        (w) => w.threadId === "w-meta-1" && w.title === "元数据任务",
+      ),
       true,
       "name-less patch must still upsert immediately via captured action meta",
     );
@@ -2905,12 +3486,23 @@ test("actionUpdate race buffer: matches by messageId then actionId fallback, que
       id: "ast_final_meta_1",
       role: "assistant",
       content: "元数据补丁落地",
-      actions: [{ id: "act_meta_1", name: "dispatch_task", args: { title: "元数据任务" }, status: "pending" }],
+      actions: [
+        {
+          id: "act_meta_1",
+          name: "dispatch_task",
+          args: { title: "元数据任务" },
+          status: "pending",
+        },
+      ],
     });
     const metaMsg = metaLanded.bot.messages.find((m) => m.id === "ast_final_meta_1");
     assert.equal(metaMsg.actions[0].status, "dispatched");
     assert.equal(metaMsg.actions[0].linkedThreadId, "w-meta-1");
-    assert.equal(server.pendingActionMeta.has("act_meta_1"), false, "action meta must be cleaned after merge");
+    assert.equal(
+      server.pendingActionMeta.has("act_meta_1"),
+      false,
+      "action meta must be cleaned after merge",
+    );
 
     // 9) Stale action meta (past TTL) must NOT be used for immediate upsert
     server.pendingActionMeta.set("act_stale_meta", {
@@ -2941,7 +3533,6 @@ test("actionUpdate race buffer: matches by messageId then actionId fallback, que
 });
 
 test("deduplicated proactive-report re-evaluates settle: server retry, clientFallbackAllowed when unconfigured, home thread still blocked", async () => {
-  // --- Case A: server-side settle fails once, then dedupe hit retries and settles ---
   const dirA = await fs.mkdtemp(path.join(os.tmpdir(), "w9-dedupe-settle-a-"));
   const settleCallsA = [];
   let failFirstSettle = true;
@@ -3009,7 +3600,11 @@ test("deduplicated proactive-report re-evaluates settle: server retry, clientFal
     assert.equal(r2.autoSettle.clientFallbackAllowed, false);
     assert.equal(settleCallsA.length, 2);
     assert.equal(r2.bot.settledReportIds.includes("dedupe-rep-1"), true);
-    assert.equal(r2.bot.messages.filter((m) => m.meta?.reportId === "dedupe-rep-1").length, 1, "dedupe retry must not duplicate the report bubble");
+    assert.equal(
+      r2.bot.messages.filter((m) => m.meta?.reportId === "dedupe-rep-1").length,
+      1,
+      "dedupe retry must not duplicate the report bubble",
+    );
 
     // Third identical retry -> reportId already settled -> no further settle RPC
     const r3 = await post(reportBody);
@@ -3024,8 +3619,6 @@ test("deduplicated proactive-report re-evaluates settle: server retry, clientFal
     await fs.rm(dirA, { recursive: true, force: true });
   }
 
-  // --- Case B: no settle executor configured -> dedupe still returns clientFallbackAllowed:true ---
-  // --- Case C: Home thread dedupe -> always bot_home_thread, fallback never allowed ---
   const dirB = await fs.mkdtemp(path.join(os.tmpdir(), "w9-dedupe-settle-b-"));
   const serverB = createGatewayServer({
     dataDir: dirB,
@@ -3074,7 +3667,11 @@ test("deduplicated proactive-report re-evaluates settle: server retry, clientFal
     assert.equal(retry.autoSettle.attempted, false);
     assert.equal(retry.autoSettle.settled, false);
     assert.equal(retry.autoSettle.skippedReason, "t3_mcp_unconfigured");
-    assert.equal(retry.autoSettle.clientFallbackAllowed, true, "dedupe must still allow frontend fallback settlement");
+    assert.equal(
+      retry.autoSettle.clientFallbackAllowed,
+      true,
+      "dedupe must still allow frontend fallback settlement",
+    );
 
     // Home thread dedupe: never settles and never allows client fallback
     const homeBotKeyRaw = "env-dedupe-home:mcp:home-dedupe-c";
@@ -3190,7 +3787,15 @@ test("ordinary dispatched worker unsettled after first report keeps watching and
 
     // Thread gets archived/settled externally -> watcher stops permanently
     current = {
-      thread: { threadId: "w-multi-1", title: "多轮唤醒任务", archived: true, settled: true, activeRunId: null, latestRunId: "run-m-2", pendingRequestCount: 0 },
+      thread: {
+        threadId: "w-multi-1",
+        title: "多轮唤醒任务",
+        archived: true,
+        settled: true,
+        activeRunId: null,
+        latestRunId: "run-m-2",
+        pendingRequestCount: 0,
+      },
       recentRuns: [{ runId: "run-m-2", ordinal: 2, status: "completed" }],
       items: [],
     };
@@ -3297,7 +3902,9 @@ test("H1-2 POST /api/bots/:botKey/actions/:actionId/claim is atomic across concu
 
     const results = await Promise.all(
       Array.from({ length: 5 }, () =>
-        fetch(`${base}/api/bots/${encoded}/actions/act-claim-1/claim`, { method: "POST" }).then((r) => r.json()),
+        fetch(`${base}/api/bots/${encoded}/actions/act-claim-1/claim`, { method: "POST" }).then(
+          (r) => r.json(),
+        ),
       ),
     );
     const winners = results.filter((r) => r.claimed === true);
@@ -3307,11 +3914,20 @@ test("H1-2 POST /api/bots/:botKey/actions/:actionId/claim is atomic across concu
       assert.equal(r.actionId, "act-claim-1");
       if (!r.claimed) assert.equal(r.reason, "already_claimed");
     }
-    const again = await fetch(`${base}/api/bots/${encoded}/actions/act-claim-1/claim`, { method: "POST" }).then((r) => r.json());
-    assert.deepEqual(again, { ok: true, claimed: false, reason: "already_claimed", actionId: "act-claim-1" });
+    const again = await fetch(`${base}/api/bots/${encoded}/actions/act-claim-1/claim`, {
+      method: "POST",
+    }).then((r) => r.json());
+    assert.deepEqual(again, {
+      ok: true,
+      claimed: false,
+      reason: "already_claimed",
+      actionId: "act-claim-1",
+    });
 
     // Already-dispatched action in the last 30 messages -> not_pending with its status.
-    const doneRes = await fetch(`${base}/api/bots/${encoded}/actions/act-claim-done/claim`, { method: "POST" }).then((r) => r.json());
+    const doneRes = await fetch(`${base}/api/bots/${encoded}/actions/act-claim-done/claim`, {
+      method: "POST",
+    }).then((r) => r.json());
     assert.deepEqual(doneRes, {
       ok: true,
       claimed: false,
@@ -3336,9 +3952,15 @@ test("H1-2 POST /api/bots/:botKey/actions/:actionId/claim is atomic across concu
       }),
     });
     assert.equal(updRes.status, 200);
-    const afterUpdate = await fetch(`${base}/api/bots/${encoded}/actions/act-claim-upd/claim`, { method: "POST" }).then((r) => r.json());
+    const afterUpdate = await fetch(`${base}/api/bots/${encoded}/actions/act-claim-upd/claim`, {
+      method: "POST",
+    }).then((r) => r.json());
     assert.equal(afterUpdate.ok, true);
-    assert.equal(afterUpdate.claimed, false, "an action already dispatched via actionUpdate must not be claimable");
+    assert.equal(
+      afterUpdate.claimed,
+      false,
+      "an action already dispatched via actionUpdate must not be claimable",
+    );
     assert.ok(["already_claimed", "not_pending"].includes(afterUpdate.reason));
 
     // GET on the claim route is rejected.
@@ -3351,7 +3973,6 @@ test("H1-2 POST /api/bots/:botKey/actions/:actionId/claim is atomic across concu
 });
 
 test("H1-3 delegate_to_home_thread refuses pending confirmations, flags answered deliveries, errors honestly, and honours cancellation", async () => {
-  // --- CLI bridge send timeout override unit check ---
   const cliTimeouts = [];
   const cliBridge = createT3CliBridge({
     t3Bin: "/opt/t3/bin/t3",
@@ -3363,9 +3984,22 @@ test("H1-3 delegate_to_home_thread refuses pending confirmations, flags answered
       return child;
     },
   });
-  await cliBridge.sendToThread({ environmentId: "env-cli-timeout", threadId: "thr-cli", message: "hello" });
-  assert.equal(cliTimeouts[0], 8000, "sendToThread default timeout must be 8000ms (not the 15s read timeout)");
-  await cliBridge.sendToThread({ environmentId: "env-cli-timeout", threadId: "thr-cli", message: "hello", timeoutMs: 1234 });
+  await cliBridge.sendToThread({
+    environmentId: "env-cli-timeout",
+    threadId: "thr-cli",
+    message: "hello",
+  });
+  assert.equal(
+    cliTimeouts[0],
+    8000,
+    "sendToThread default timeout must be 8000ms (not the 15s read timeout)",
+  );
+  await cliBridge.sendToThread({
+    environmentId: "env-cli-timeout",
+    threadId: "thr-cli",
+    message: "hello",
+    timeoutMs: 1234,
+  });
   assert.equal(cliTimeouts[1], 1234, "per-call timeoutMs override must be honoured");
 
   const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-home-guard-"));
@@ -3385,7 +4019,10 @@ test("H1-3 delegate_to_home_thread refuses pending confirmations, flags answered
                   id: "tc-home-guard-1",
                   function: {
                     name: "delegate_to_home_thread",
-                    arguments: JSON.stringify({ title: "日志巡检", instruction: "检查三台 Mac 日志" }),
+                    arguments: JSON.stringify({
+                      title: "日志巡检",
+                      instruction: "检查三台 Mac 日志",
+                    }),
                   },
                 },
               ],
@@ -3462,27 +4099,42 @@ test("H1-3 delegate_to_home_thread refuses pending confirmations, flags answered
     // Phase 1: home thread awaiting confirmation -> never send, mark attention, keep model text honest.
     mode = "pending";
     const donePending = await runChat("env-home:home-guard-pending");
-    const actPending = donePending.message.actions.find((a) => a.name === "delegate_to_home_thread");
+    const actPending = donePending.message.actions.find(
+      (a) => a.name === "delegate_to_home_thread",
+    );
     assert.equal(actPending.status, "attention");
     assert.match(actPending.note, /主线程正在等待你的确认/);
-    assert.equal(sendCalls.length, 0, "must NOT send into a home thread with a pending confirmation");
+    assert.equal(
+      sendCalls.length,
+      0,
+      "must NOT send into a home thread with a pending confirmation",
+    );
     assert.match(donePending.message.content, /好，我这就派发/);
     assert.match(donePending.message.content, /⚠️ 派发未成功：.*等待你的确认/);
     assert.doesNotMatch(donePending.message.content, /已交给后台重型线程处理/);
-    const botPending = await fetch(`${base}/api/bots/${encodeURIComponent("env-home:home-guard-pending")}`).then((r) => r.json());
+    const botPending = await fetch(
+      `${base}/api/bots/${encodeURIComponent("env-home:home-guard-pending")}`,
+    ).then((r) => r.json());
     assert.equal(botPending.bot.dispatchedWorkers.length, 0);
-    assert.equal(botPending.bot.messages.find((m) => m.role === "assistant").actions[0].status, "attention");
+    assert.equal(
+      botPending.bot.messages.find((m) => m.role === "assistant").actions[0].status,
+      "attention",
+    );
 
     // Phase 2: delivery answered -> flagged attention with explicit warning.
     mode = "answered";
     const doneAnswered = await runChat("env-home:home-guard-answered");
-    const actAnswered = doneAnswered.message.actions.find((a) => a.name === "delegate_to_home_thread");
+    const actAnswered = doneAnswered.message.actions.find(
+      (a) => a.name === "delegate_to_home_thread",
+    );
     assert.equal(actAnswered.status, "attention");
     assert.match(actAnswered.note, /确认/);
     assert.equal(sendCalls.length, 1);
     assert.equal(sendCalls[0].timeoutMs, 8000, "gateway dispatch must pass the 8s send timeout");
     assert.match(doneAnswered.message.content, /⚠️ 派发未成功/);
-    const botAnswered = await fetch(`${base}/api/bots/${encodeURIComponent("env-home:home-guard-answered")}`).then((r) => r.json());
+    const botAnswered = await fetch(
+      `${base}/api/bots/${encodeURIComponent("env-home:home-guard-answered")}`,
+    ).then((r) => r.json());
     assert.equal(botAnswered.bot.dispatchedWorkers.length, 0);
 
     // Phase 3: cancelled/preempted while reading the baseline -> never emit the stale instruction.
@@ -3498,19 +4150,26 @@ test("H1-3 delegate_to_home_thread refuses pending confirmations, flags answered
       await new Promise((r) => setTimeout(r, 10));
     }
     assert.equal(typeof releaseBlockedRead, "function", "baseline read must be in flight");
-    const cancelRes = await fetch(`${base}/api/bots/${encodeURIComponent(botKeyCancelled)}/cancel`, { method: "POST" }).then((r) => r.json());
+    const cancelRes = await fetch(
+      `${base}/api/bots/${encodeURIComponent(botKeyCancelled)}/cancel`,
+      { method: "POST" },
+    ).then((r) => r.json());
     assert.equal(cancelRes.cancelled, true);
     releaseBlockedRead();
     const sseCancelled = await (await chatPromise).text();
     const doneCancelled = JSON.parse(sseCancelled.match(/event: done\ndata: ([^\n]+)/)[1]);
-    const actCancelled = doneCancelled.message.actions.find((a) => a.name === "delegate_to_home_thread");
+    const actCancelled = doneCancelled.message.actions.find(
+      (a) => a.name === "delegate_to_home_thread",
+    );
     assert.equal(actCancelled.status, "cancelled");
     // W1: user-initiated /cancel is reported distinctly from new-message preemption.
     assert.match(actCancelled.note, /已手动取消，未派发/);
     assert.doesNotMatch(actCancelled.note, /已被新消息打断/);
     assert.equal(sendCalls.length, 1, "no send may happen after preemption/cancel");
     assert.match(doneCancelled.message.content, /⚠️ 派发未成功：已手动取消，未派发/);
-    const botCancelled = await fetch(`${base}/api/bots/${encodeURIComponent(botKeyCancelled)}`).then((r) => r.json());
+    const botCancelled = await fetch(
+      `${base}/api/bots/${encodeURIComponent(botKeyCancelled)}`,
+    ).then((r) => r.json());
     assert.equal(botCancelled.bot.dispatchedWorkers.length, 0);
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -3544,7 +4203,12 @@ test("H1-6 POST /api/bots/:botKey/read persists read marker and broadcasts bot_u
     assert.deepEqual(body, { ok: true, botKey: botKeyRaw, readAt });
     const ev = broadcastEvents.find((e) => e.event === "bot_updated" && e.payload?.kind === "read");
     assert.ok(ev, "read endpoint must broadcast bot_updated kind=read");
-    assert.deepEqual(ev.payload, { botKey: botKeyRaw, kind: "read", readAt, lastReadMessageId: "msg-9" });
+    assert.deepEqual(ev.payload, {
+      botKey: botKeyRaw,
+      kind: "read",
+      readAt,
+      lastReadMessageId: "msg-9",
+    });
 
     const state = await fetch(`${base}/api/bots/${encoded}`).then((r) => r.json());
     assert.equal(state.bot.lastReadAt, readAt);
@@ -3556,8 +4220,12 @@ test("H1-6 POST /api/bots/:botKey/read persists read marker and broadcasts bot_u
     assert.equal(res2.status, 200);
     const body2 = await res2.json();
     assert.equal(body2.ok, true);
-    assert.ok(Number.isFinite(Date.parse(body2.readAt)) && Date.parse(body2.readAt) >= before - 1000);
-    const ev2 = broadcastEvents.filter((e) => e.event === "bot_updated" && e.payload?.kind === "read").at(-1);
+    assert.ok(
+      Number.isFinite(Date.parse(body2.readAt)) && Date.parse(body2.readAt) >= before - 1000,
+    );
+    const ev2 = broadcastEvents
+      .filter((e) => e.event === "bot_updated" && e.payload?.kind === "read")
+      .at(-1);
     assert.equal(ev2.payload.botKey, botKeyRaw);
     assert.equal(ev2.payload.readAt, body2.readAt);
     assert.equal("lastReadMessageId" in ev2.payload, false);
@@ -3664,7 +4332,12 @@ test("I1 P0-1/P1-2 inspectThreadReadForProactiveReport: attention beats activeRu
   // Unmatched latestRunId + descending runs: deterministic pick is ordinal:31; the only text
   // belongs to ordinal:27, so the reply must be empty (never leak a non-target run's text).
   const descNoText = inspectThreadReadForProactiveReport({
-    thread: { ...baseThread, activeRunId: null, latestRunId: "w:t:ordinal:99", status: "completed" },
+    thread: {
+      ...baseThread,
+      activeRunId: null,
+      latestRunId: "w:t:ordinal:99",
+      status: "completed",
+    },
     recentRuns: descRuns,
     items: [{ type: "assistant_message", runId: "w:t:ordinal:27", text: "更早一轮的回复" }],
   });
@@ -3680,14 +4353,22 @@ test("I1 P0-1/P1-2 inspectThreadReadForProactiveReport: attention beats activeRu
 });
 
 test("I1 P0-2 sendToThread surfaces delivery/requestId (CLI + MCP) and gateway flags raw.delivery=answered as attention", async () => {
-  // --- CLI bridge: parsed delivery/requestId are passed through explicitly ---
   const cliBridge = createT3CliBridge({
     t3Bin: "/opt/t3/bin/t3",
     localEnvironmentId: "env-i1-cli",
     execFileImpl: (cmd, args, opts, cb) => {
       const child = { stdin: { end() {} } };
       setImmediate(() =>
-        cb(null, JSON.stringify({ ok: true, runId: "r-cli-2", delivery: "answered", requestId: "req-cli-2" }), ""),
+        cb(
+          null,
+          JSON.stringify({
+            ok: true,
+            runId: "r-cli-2",
+            delivery: "answered",
+            requestId: "req-cli-2",
+          }),
+          "",
+        ),
       );
       return child;
     },
@@ -3718,7 +4399,6 @@ test("I1 P0-2 sendToThread surfaces delivery/requestId (CLI + MCP) and gateway f
   assert.equal(sentPlain.delivery, null);
   assert.equal(sentPlain.requestId, null);
 
-  // --- MCP client: structuredContent delivery/requestId are passed through explicitly ---
   const mockMcp = http.createServer(async (req, res) => {
     if (req.method === "DELETE") {
       res.writeHead(204);
@@ -3734,7 +4414,11 @@ test("I1 P0-2 sendToThread surfaces delivery/requestId (CLI + MCP) and gateway f
         JSON.stringify({
           jsonrpc: "2.0",
           id: body.id,
-          result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "t3", version: "0.1.17" } },
+          result: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            serverInfo: { name: "t3", version: "0.1.17" },
+          },
         }),
       );
       return;
@@ -3751,7 +4435,12 @@ test("I1 P0-2 sendToThread surfaces delivery/requestId (CLI + MCP) and gateway f
           jsonrpc: "2.0",
           id: body.id,
           result: {
-            structuredContent: { ok: true, runId: "r-mcp-1", delivery: "answered", requestId: "req-mcp-1" },
+            structuredContent: {
+              ok: true,
+              runId: "r-mcp-1",
+              delivery: "answered",
+              requestId: "req-mcp-1",
+            },
             content: [{ type: "text", text: "{}" }],
           },
         }),
@@ -3783,7 +4472,6 @@ test("I1 P0-2 sendToThread surfaces delivery/requestId (CLI + MCP) and gateway f
     await new Promise((resolve) => mockMcp.close(resolve));
   }
 
-  // --- Gateway: an answered delivery surfaced only via raw.delivery still marks attention ---
   const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-i1-answered-"));
   const upstream = http.createServer((req, res) => {
     req.resume();
@@ -3845,7 +4533,11 @@ test("I1 P0-2 sendToThread surfaces delivery/requestId (CLI + MCP) and gateway f
     assert.equal(act.delivery, "answered");
     assert.match(act.note, /确认/);
     assert.equal(sendCalls.length, 1);
-    assert.match(done.message.content, /确认/, "user must be told the main thread is awaiting confirmation");
+    assert.match(
+      done.message.content,
+      /确认/,
+      "user must be told the main thread is awaiting confirmation",
+    );
     assert.doesNotMatch(done.message.content, /已交给后台重型线程处理/);
     const bot = await fetch(`${base}/api/bots/${encoded}`).then((res) => res.json());
     assert.equal(bot.bot.dispatchedWorkers.length, 0);
@@ -3866,7 +4558,9 @@ test("I1 P2-1 claim returns 404 for forged actionIds without poisoning the claim
   const encoded = encodeURIComponent(botKey);
   try {
     // 1) Forged/unknown actionId -> 404 and NOT recorded in claimedActionsMap.
-    const forged = await fetch(`${base}/api/bots/${encoded}/actions/act-forged-1/claim`, { method: "POST" });
+    const forged = await fetch(`${base}/api/bots/${encoded}/actions/act-forged-1/claim`, {
+      method: "POST",
+    });
     assert.equal(forged.status, 404);
     assert.deepEqual(await forged.json(), {
       ok: false,
@@ -3884,15 +4578,27 @@ test("I1 P2-1 claim returns 404 for forged actionIds without poisoning the claim
         role: "assistant",
         content: "最早的旧动作",
         actions: [
-          { id: "act-old-dispatched", name: "dispatch_task", args: { title: "旧任务" }, status: "dispatched" },
-          { id: "act-forged-1", name: "dispatch_task", args: { title: "真动作" }, status: "pending" },
+          {
+            id: "act-old-dispatched",
+            name: "dispatch_task",
+            args: { title: "旧任务" },
+            status: "dispatched",
+          },
+          {
+            id: "act-forged-1",
+            name: "dispatch_task",
+            args: { title: "真动作" },
+            status: "pending",
+          },
         ],
       }),
     });
     assert.equal(addOld.status, 200);
 
     // The forged attempt must not have poisoned the id: the real pending action is claimable.
-    const realClaim = await fetch(`${base}/api/bots/${encoded}/actions/act-forged-1/claim`, { method: "POST" });
+    const realClaim = await fetch(`${base}/api/bots/${encoded}/actions/act-forged-1/claim`, {
+      method: "POST",
+    });
     assert.equal(realClaim.status, 200);
     assert.deepEqual(await realClaim.json(), { ok: true, claimed: true, actionId: "act-forged-1" });
 
@@ -3907,7 +4613,9 @@ test("I1 P2-1 claim returns 404 for forged actionIds without poisoning the claim
     }
 
     // 4) Full-history scan still recognises the >30-message-old dispatched action as not_pending.
-    const oldRes = await fetch(`${base}/api/bots/${encoded}/actions/act-old-dispatched/claim`, { method: "POST" });
+    const oldRes = await fetch(`${base}/api/bots/${encoded}/actions/act-old-dispatched/claim`, {
+      method: "POST",
+    });
     assert.equal(oldRes.status, 200);
     assert.deepEqual(await oldRes.json(), {
       ok: true,
@@ -3916,12 +4624,21 @@ test("I1 P2-1 claim returns 404 for forged actionIds without poisoning the claim
       status: "dispatched",
       actionId: "act-old-dispatched",
     });
-    const oldAgain = await fetch(`${base}/api/bots/${encoded}/actions/act-old-dispatched/claim`, { method: "POST" }).then((r) => r.json());
+    const oldAgain = await fetch(`${base}/api/bots/${encoded}/actions/act-old-dispatched/claim`, {
+      method: "POST",
+    }).then((r) => r.json());
     assert.equal(oldAgain.reason, "not_pending");
 
     // 5) A real claimed action still reports already_claimed.
-    const claimedAgain = await fetch(`${base}/api/bots/${encoded}/actions/act-forged-1/claim`, { method: "POST" }).then((r) => r.json());
-    assert.deepEqual(claimedAgain, { ok: true, claimed: false, reason: "already_claimed", actionId: "act-forged-1" });
+    const claimedAgain = await fetch(`${base}/api/bots/${encoded}/actions/act-forged-1/claim`, {
+      method: "POST",
+    }).then((r) => r.json());
+    assert.deepEqual(claimedAgain, {
+      ok: true,
+      claimed: false,
+      reason: "already_claimed",
+      actionId: "act-forged-1",
+    });
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(testDir, { recursive: true, force: true });
@@ -3946,7 +4663,6 @@ test("J1 P0-1 attention -> same-run completed is reported and auto-settled for o
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   try {
-    // ---- Ordinary dispatch_task worker ----
     const botKey = "env-attn:home-attn-1";
     const encoded = encodeURIComponent(botKey);
     await registerDispatchedWorker(base, botKey, {
@@ -4010,7 +4726,9 @@ test("J1 P0-1 attention -> same-run completed is reported and auto-settled for o
         status: "completed",
       },
       recentRuns: [{ runId: "run-attn-1", ordinal: 1, status: "completed" }],
-      items: [{ type: "assistant_message", runId: "run-attn-1", text: "已按确认完成清理，分支已删除" }],
+      items: [
+        { type: "assistant_message", runId: "run-attn-1", text: "已按确认完成清理，分支已删除" },
+      ],
     });
     const p3 = await server.pollActiveDispatchedWorkersOnce();
     assert.equal(p3.checked, 1);
@@ -4037,7 +4755,6 @@ test("J1 P0-1 attention -> same-run completed is reported and auto-settled for o
     assert.equal(p4.reported, 0);
     assert.equal(p4.settled, 0);
 
-    // ---- Same-run attention -> failed / interrupted must also emit the final report ----
     for (const [threadId, terminal, suffix] of [
       ["w-attn-fail", "failed", "m-attn-fail"],
       ["w-attn-int", "interrupted", "m-attn-int"],
@@ -4080,10 +4797,16 @@ test("J1 P0-1 attention -> same-run completed is reported and auto-settled for o
           status: terminal,
         },
         recentRuns: [{ runId: `run-${terminal}`, ordinal: 1, status: terminal }],
-        items: [{ type: "assistant_message", runId: `run-${terminal}`, text: `最终状态 ${terminal}` }],
+        items: [
+          { type: "assistant_message", runId: `run-${terminal}`, text: `最终状态 ${terminal}` },
+        ],
       });
       const second = await server.pollActiveDispatchedWorkersOnce();
-      assert.equal(second.reported, 1, `${terminal}: same-runId attention -> ${terminal} must report`);
+      assert.equal(
+        second.reported,
+        1,
+        `${terminal}: same-runId attention -> ${terminal} must report`,
+      );
       assert.equal(second.settled, 0, `${terminal} must never auto-settle`);
       const termBot = (await fetch(`${base}/api/bots/${termEncoded}`).then((r) => r.json())).bot;
       const termMsg = termBot.messages.find(
@@ -4097,7 +4820,6 @@ test("J1 P0-1 attention -> same-run completed is reported and auto-settled for o
     }
     assert.equal(settleCalls.length, 1, "failed/interrupted must not trigger settle");
 
-    // ---- Home thread (delegate_to_home_thread) ----
     const homeBotKey = "env-home-attn:home-j1-main";
     const homeEncoded = encodeURIComponent(homeBotKey);
     const homeThreadId = "home-j1-main";
@@ -4141,7 +4863,8 @@ test("J1 P0-1 attention -> same-run completed is reported and auto-settled for o
     assert.equal(h2.reported, 0, "home attention must not be re-reported on every poll");
     bot = (await fetch(`${base}/api/bots/${homeEncoded}`).then((r) => r.json())).bot;
     assert.equal(
-      bot.messages.filter((m) => m.meta?.proactive && m.meta?.workerThreadId === homeThreadId).length,
+      bot.messages.filter((m) => m.meta?.proactive && m.meta?.workerThreadId === homeThreadId)
+        .length,
       1,
     );
 
@@ -4195,28 +4918,42 @@ test("J1 P2-3 GET /api/bots/:botKey/messages pages by last seq, reports hasMore/
       const res = await fetch(`${base}/api/bots/${encoded}/messages`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: `m${i}`, role: i % 2 === 1 ? "user" : "assistant", content: `消息${i}` }),
+        body: JSON.stringify({
+          id: `m${i}`,
+          role: i % 2 === 1 ? "user" : "assistant",
+          content: `消息${i}`,
+        }),
       });
       assert.equal(res.status, 200);
     }
 
     // limit=1 must NOT jump to latestSeq=5: nextSeq is the last returned seq (3), hasMore stays true.
-    const page1 = await fetch(`${base}/api/bots/${encoded}/messages?afterSeq=2&limit=1`).then((r) => r.json());
+    const page1 = await fetch(`${base}/api/bots/${encoded}/messages?afterSeq=2&limit=1`).then((r) =>
+      r.json(),
+    );
     assert.equal(page1.messages.length, 1);
     assert.equal(page1.messages[0].messageId, "m3");
-    assert.equal(page1.nextSeq, 3, "truncated page must advance to the last returned seq, not latestSeq");
+    assert.equal(
+      page1.nextSeq,
+      3,
+      "truncated page must advance to the last returned seq, not latestSeq",
+    );
     assert.equal(page1.hasMore, true);
     assert.equal(page1.latestSeq, 5);
     assert.equal(page1.trimmedBeforeSeq, 1);
     assert.equal(page1.gapDetected, false);
 
     // Following the cursor must not skip messages.
-    const page2 = await fetch(`${base}/api/bots/${encoded}/messages?afterSeq=${page1.nextSeq}&limit=1`).then((r) => r.json());
+    const page2 = await fetch(
+      `${base}/api/bots/${encoded}/messages?afterSeq=${page1.nextSeq}&limit=1`,
+    ).then((r) => r.json());
     assert.equal(page2.messages.length, 1);
     assert.equal(page2.messages[0].messageId, "m4");
     assert.equal(page2.nextSeq, 4);
     assert.equal(page2.hasMore, true);
-    const page3 = await fetch(`${base}/api/bots/${encoded}/messages?afterSeq=${page2.nextSeq}&limit=1`).then((r) => r.json());
+    const page3 = await fetch(
+      `${base}/api/bots/${encoded}/messages?afterSeq=${page2.nextSeq}&limit=1`,
+    ).then((r) => r.json());
     assert.equal(page3.messages.length, 1);
     assert.equal(page3.messages[0].messageId, "m5");
     assert.equal(page3.nextSeq, 5);
@@ -4227,13 +4964,20 @@ test("J1 P2-3 GET /api/bots/:botKey/messages pages by last seq, reports hasMore/
     await new Promise((resolve) => setTimeout(resolve, 8));
     const sinceMs = Date.now();
     await new Promise((resolve) => setTimeout(resolve, 8));
-    server.v3SyncAndPerf.messageStore.patchMessage({ botKey, messageId: "m1", content: "已更新的消息1" });
+    server.v3SyncAndPerf.messageStore.patchMessage({
+      botKey,
+      messageId: "m1",
+      content: "已更新的消息1",
+    });
 
     const updatedAll = await fetch(
       `${base}/api/bots/${encoded}/messages?afterSeq=5&updatedSinceMs=${sinceMs}&updatedAfterSeq=0&limit=10`,
     ).then((r) => r.json());
     assert.equal(updatedAll.messages.length, 0);
-    assert.deepEqual(updatedAll.updatedMessages.map((m) => m.messageId), ["m1"]);
+    assert.deepEqual(
+      updatedAll.updatedMessages.map((m) => m.messageId),
+      ["m1"],
+    );
     assert.equal(updatedAll.updatedMessages[0].content, "已更新的消息1");
     assert.equal(updatedAll.nextSeq, 5);
     assert.equal(updatedAll.hasMore, false);
@@ -4324,7 +5068,8 @@ test("K1 W1-B P1 completed worker with failed auto-settle retries with backoff, 
       JSON.parse(JSON.stringify(readStates.get(`${environmentId}:${threadId}`))),
     settleWorkerThread: async (args) => {
       settleCalls.push(args);
-      if (failThreads.has(args.threadId)) throw new Error("T3 MCP HTTP 503: temporarily unavailable");
+      if (failThreads.has(args.threadId))
+        throw new Error("T3 MCP HTTP 503: temporarily unavailable");
       return { ok: true, via: "t3-mcp", sequence: 11 };
     },
   });
@@ -4354,7 +5099,8 @@ test("K1 W1-B P1 completed worker with failed auto-settle retries with backoff, 
     assert.equal(entry.settleRetryCount, 0);
     const armedAt = Date.now();
     assert.ok(
-      entry.nextSettleRetryAtMs >= armedAt + 55_000 && entry.nextSettleRetryAtMs <= armedAt + 65_000,
+      entry.nextSettleRetryAtMs >= armedAt + 55_000 &&
+        entry.nextSettleRetryAtMs <= armedAt + 65_000,
       `expected ~60s backoff, got ${entry.nextSettleRetryAtMs - armedAt}ms`,
     );
 
@@ -4376,7 +5122,8 @@ test("K1 W1-B P1 completed worker with failed auto-settle retries with backoff, 
     assert.equal(entry.settleRetryCount, 1);
     const armed2 = Date.now();
     assert.ok(
-      entry.nextSettleRetryAtMs >= armed2 + 290_000 && entry.nextSettleRetryAtMs <= armed2 + 310_000,
+      entry.nextSettleRetryAtMs >= armed2 + 290_000 &&
+        entry.nextSettleRetryAtMs <= armed2 + 310_000,
       `expected ~5min backoff, got ${entry.nextSettleRetryAtMs - armed2}ms`,
     );
 
@@ -4398,7 +5145,8 @@ test("K1 W1-B P1 completed worker with failed auto-settle retries with backoff, 
     assert.equal(entry.settleRetryExhaustedAt, null);
     const botState = (await fetch(`${base}/api/bots/${encoded}`).then((r) => r.json())).bot;
     assert.equal(
-      botState.messages.filter((m) => m.meta?.proactive && m.meta?.workerThreadId === "w-retry-1").length,
+      botState.messages.filter((m) => m.meta?.proactive && m.meta?.workerThreadId === "w-retry-1")
+        .length,
       1,
       "retry must never create a duplicate proactive report",
     );
@@ -4409,7 +5157,6 @@ test("K1 W1-B P1 completed worker with failed auto-settle retries with backoff, 
     assert.equal(p5.checked, 0);
     assert.equal(p5.settled, 0);
 
-    // ---- Exhaustion: 1 initial failure + at most 5 automatic retries ----
     const exKey = "env-retry:home-exhaust";
     const exEncoded = encodeURIComponent(exKey);
     readStates.set("env-retry:w-exhaust-1", completedThread("w-exhaust-1", "run-ex1"));
@@ -4458,7 +5205,10 @@ test("K1 W1-A P2-1 expired zombie dispatched workers reconcile once (max 5/tick)
   assert.equal(MAX_EXPIRED_DISPATCHED_RECONCILE_PER_TICK, 5);
   const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-k1-zombie-"));
   const states = new Map();
-  const mk = (threadId, { runStatus, archived = false, settled = false, running = false } = {}) => ({
+  const mk = (
+    threadId,
+    { runStatus, archived = false, settled = false, running = false } = {},
+  ) => ({
     thread: {
       threadId,
       title: threadId,
@@ -4522,27 +5272,41 @@ test("K1 W1-A P2-1 expired zombie dispatched workers reconcile once (max 5/tick)
     const before = (await fetch(`${base}/api/bots/${encoded}`).then((r) => r.json())).bot;
     const messageCountBefore = before.messages.length;
     assert.equal(
-      summarizeOpenWorkerWaitsForPrompt(before.dispatchedWorkers, Date.now()).promptBlock.includes("僵尸任务"),
+      summarizeOpenWorkerWaitsForPrompt(before.dispatchedWorkers, Date.now()).promptBlock.includes(
+        "僵尸任务",
+      ),
       false,
       "expired zombies must not leak into the system prompt",
     );
 
     // Tick 1: capped at 5 reads; terminal states converge, running stops watching, no stale reports.
     const z1 = await server.pollActiveDispatchedWorkersOnce();
-    assert.equal(z1.reported, 0, "zombie reconciliation must not synthesize stale proactive reports");
+    assert.equal(
+      z1.reported,
+      0,
+      "zombie reconciliation must not synthesize stale proactive reports",
+    );
     assert.equal(z1.settled, 0);
     assert.equal(z1.reconciled, 5);
     assert.equal(reads.length, 5);
     const after1 = (await fetch(`${base}/api/bots/${encoded}`).then((r) => r.json())).bot;
     // W1 P1: never-reported expired workers get ONE lightweight redacted `event` notice each
     // (instead of being dropped silently); they are NOT proactive assistant replies.
-    assert.equal(after1.messages.length, messageCountBefore + 5, "one expiry notice event per never-reported zombie");
+    assert.equal(
+      after1.messages.length,
+      messageCountBefore + 5,
+      "one expiry notice event per never-reported zombie",
+    );
     const expiryEvents1 = after1.messages.filter((m) => m.meta?.kind === "worker-expired");
     assert.equal(expiryEvents1.length, 5);
     for (const evt of expiryEvents1) {
       assert.equal(evt.role, "event");
       assert.equal(evt.meta.source, "gateway");
-      assert.equal(Boolean(evt.meta.proactive), false, "expiry notice must not masquerade as a proactive reply");
+      assert.equal(
+        Boolean(evt.meta.proactive),
+        false,
+        "expiry notice must not masquerade as a proactive reply",
+      );
       assert.match(evt.content, /超过 \d+ 小时仍无回报，已停止跟踪/);
     }
     const byThread = (bot, id) => bot.dispatchedWorkers.find((w) => w.threadId === id);
@@ -4551,7 +5315,10 @@ test("K1 W1-A P2-1 expired zombie dispatched workers reconcile once (max 5/tick)
     assert.equal(byThread(after1, "w-z-failed").status, "failed");
     assert.ok(byThread(after1, "w-z-failed").watchStoppedAt);
     assert.equal(byThread(after1, "w-z-running").status, "dispatched");
-    assert.ok(byThread(after1, "w-z-running").watchStoppedAt, "still-running zombie must stop watching");
+    assert.ok(
+      byThread(after1, "w-z-running").watchStoppedAt,
+      "still-running zombie must stop watching",
+    );
     assert.equal(byThread(after1, "w-z-archived").status, "archived");
     assert.ok(byThread(after1, "w-z-archived").watchStoppedAt);
     assert.equal(byThread(after1, "w-z-settled").status, "settled");
@@ -4567,11 +5334,18 @@ test("K1 W1-A P2-1 expired zombie dispatched workers reconcile once (max 5/tick)
     assert.equal(byThread(after2, "w-z-extra-1").status, "completed");
     assert.ok(byThread(after2, "w-z-extra-1").watchStoppedAt);
     assert.equal(byThread(after2, "w-z-extra-2").status, "completed");
-    assert.equal(after2.messages.length, messageCountBefore + 7, "the last two zombies each get one expiry notice");
-    const expiryThreads = new Set(
-      after2.messages.filter((m) => m.meta?.kind === "worker-expired").map((m) => m.meta.workerThreadId),
+    assert.equal(
+      after2.messages.length,
+      messageCountBefore + 7,
+      "the last two zombies each get one expiry notice",
     );
-    for (const threadId of threadIds) assert.equal(expiryThreads.has(threadId), true, `missing expiry notice for ${threadId}`);
+    const expiryThreads = new Set(
+      after2.messages
+        .filter((m) => m.meta?.kind === "worker-expired")
+        .map((m) => m.meta.workerThreadId),
+    );
+    for (const threadId of threadIds)
+      assert.equal(expiryThreads.has(threadId), true, `missing expiry notice for ${threadId}`);
 
     // Tick 3: everything converged -> no more reads, no duplicate notices.
     const z3 = await server.pollActiveDispatchedWorkersOnce();
@@ -4642,24 +5416,44 @@ test("K1 W1-A P2-1 summarizeOpenWorkerWaitsForPrompt drops zombie dispatched wor
 });
 
 test("K1 W1-B P2 classifyWorkerReadError prioritizes explicit HTTP 401/403/5xx and env errors over 'thread not found'", () => {
-  assert.equal(classifyWorkerReadError(new Error("T3 MCP HTTP 401: thread not found")), "transport");
-  assert.equal(classifyWorkerReadError(new Error("T3 MCP HTTP 403: thread not found: w-1")), "transport");
-  assert.equal(classifyWorkerReadError(new Error("T3 MCP HTTP 502: thread not found")), "transport");
+  assert.equal(
+    classifyWorkerReadError(new Error("T3 MCP HTTP 401: thread not found")),
+    "transport",
+  );
+  assert.equal(
+    classifyWorkerReadError(new Error("T3 MCP HTTP 403: thread not found: w-1")),
+    "transport",
+  );
+  assert.equal(
+    classifyWorkerReadError(new Error("T3 MCP HTTP 502: thread not found")),
+    "transport",
+  );
   assert.equal(classifyWorkerReadError(new Error("HTTP 500 thread not found")), "transport");
-  assert.equal(classifyWorkerReadError(new Error("T3 Code has moved or been removed; thread not found")), "transport");
+  assert.equal(
+    classifyWorkerReadError(new Error("T3 Code has moved or been removed; thread not found")),
+    "transport",
+  );
   assert.equal(classifyWorkerReadError(new Error("exit 127: thread not found")), "transport");
-  assert.equal(classifyWorkerReadError(Object.assign(new Error("thread not found"), { code: "ENOENT" })), "transport");
+  assert.equal(
+    classifyWorkerReadError(Object.assign(new Error("thread not found"), { code: "ENOENT" })),
+    "transport",
+  );
   assert.equal(classifyWorkerReadError(new Error("T3 MCP HTTP 404: thread not found")), "thread");
   assert.equal(classifyWorkerReadError(new Error("HTTP 404: no such thread")), "thread");
-  assert.equal(classifyWorkerReadError(new Error("Thread abc is no longer available (HTTP 404)")), "thread");
-  assert.equal(classifyWorkerReadError(Object.assign(new Error("boom"), { code: "T3_MCP_UNCONFIGURED" })), "thread");
+  assert.equal(
+    classifyWorkerReadError(new Error("Thread abc is no longer available (HTTP 404)")),
+    "thread",
+  );
+  assert.equal(
+    classifyWorkerReadError(Object.assign(new Error("boom"), { code: "T3_MCP_UNCONFIGURED" })),
+    "thread",
+  );
 });
 
 test("M1 P0-3 detectUnfulfilledToolPromise: strict on empty promises, zero false positives on chat / concept Q / translation / negation / honest inability", () => {
   const hit = (userText, assistantText, toolCallCount = 0) =>
     detectUnfulfilledToolPromise({ userText, assistantText, toolCallCount });
 
-  // --- True: explicit action intent + explicit dispatch/execution promise, zero tool calls ---
   assert.equal(hit("帮我看下日志文件报错", "好的，我马上去查日志，稍等。"), true);
   assert.equal(hit("把代码改一下，跑测试", "我先让后台处理一下，马上回来。"), true);
   assert.equal(hit("派后台查一下状态", "已经派给后台了。"), true);
@@ -4668,37 +5462,32 @@ test("M1 P0-3 detectUnfulfilledToolPromise: strict on empty promises, zero false
   assert.equal(hit("帮我重启服务并排查端口", "我先去看服务状态，然后马上重启。"), true);
   assert.equal(hit("帮我查一下日志", "I'll check the logs right away."), true);
 
-  // --- False: any real tool call happened ---
   assert.equal(hit("帮我看下日志文件报错", "好的，我马上去查日志，稍等。", 1), false);
 
-  // --- False: pure chat / small talk / concept Q&A / writing ---
   assert.equal(hit("你好呀，今天心情怎么样", "我很好，谢谢关心！"), false);
   assert.equal(hit("什么是闭包？", "闭包是指函数与其词法环境的组合，我举个例子说明一下。"), false);
   assert.equal(hit("讲个笑话", "从前有只程序猿，他去查日志，发现全是 200。"), false);
   assert.equal(hit("帮我写一首关于秋天的诗", "好的，这就为你写：秋风起兮白云飞……"), false);
 
-  // --- False: translation / polish of action-sounding text ---
   assert.equal(hit("帮我翻译这段注释：我去查日志", "Translation: I will check the logs."), false);
   assert.equal(hit("润色一下这句话：我马上改代码", "润色后：我这就去修改代码。"), false);
 
-  // --- False: user negated the action ---
   assert.equal(hit("不用查日志了，直接告诉我结论", "好的，我马上看一下。"), false);
 
-  // --- False: assistant honestly says it cannot execute / asks the user to do it ---
   assert.equal(hit("帮我改代码", "抱歉，我无法直接修改文件，请你手动修改。"), false);
   assert.equal(hit("帮我跑测试", "我这边没有权限执行测试，请你在终端自己运行。"), false);
 
-  // --- False: explanatory "我来看一下你的问题：…" is not a promise to execute ---
-  assert.equal(hit("帮我排查下这个报错", "我来看一下你的问题：这个报错通常是因为端口被占用。"), false);
+  assert.equal(
+    hit("帮我排查下这个报错", "我来看一下你的问题：这个报错通常是因为端口被占用。"),
+    false,
+  );
   assert.equal(hit("查下文件", "我先说明一下：这个文件里只有配置项。"), false);
 
-  // --- False: empty inputs ---
   assert.equal(hit("", "我马上去查"), false);
   assert.equal(hit("帮我看下日志", ""), false);
 });
 
 test("M1 P0-3 official t3 thread settle: createT3CliBridge().settleThread (local + SSH, execFile argv only) and gateway auto-settle via CLI + health.autoSettleConfigured", async () => {
-  // ---- Unit: bridge settleThread ----
   const calls = [];
   const execFileImpl = (cmd, args, opts, cb) => {
     calls.push({ cmd, args, opts });
@@ -4707,10 +5496,15 @@ test("M1 P0-3 official t3 thread settle: createT3CliBridge().settleThread (local
   const bridge = createT3CliBridge({
     t3Bin: "/opt/t3/bin/t3",
     localEnvironmentId: "env-local",
-    cliHosts: JSON.stringify({ "env-remote": { ssh: "dev@100.64.0.12", t3Bin: "/home/frank/.t3/bin/t3" } }),
+    cliHosts: JSON.stringify({
+      "env-remote": { ssh: "dev@100.64.0.12", t3Bin: "/home/frank/.t3/bin/t3" },
+    }),
     execFileImpl,
   });
-  const localRes = await bridge.settleThread({ environmentId: "env-local", threadId: "thread-abc" });
+  const localRes = await bridge.settleThread({
+    environmentId: "env-local",
+    threadId: "thread-abc",
+  });
   assert.equal(calls[0].cmd, "/opt/t3/bin/t3");
   assert.deepEqual(calls[0].args, ["thread", "settle", "thread-abc", "--json"]);
   assert.equal(localRes.ok, true);
@@ -4721,9 +5515,15 @@ test("M1 P0-3 official t3 thread settle: createT3CliBridge().settleThread (local
   assert.equal(localRes.settledAt, "2026-12-26T00:00:00.000Z");
   assert.equal(calls[0].opts.timeout, 10000, "settleThread defaults to a 10s timeout");
 
-  const remoteRes = await bridge.settleThread({ environmentId: "env-remote", threadId: "thread-rem", timeoutMs: 5000 });
+  const remoteRes = await bridge.settleThread({
+    environmentId: "env-remote",
+    threadId: "thread-rem",
+    timeoutMs: 5000,
+  });
   assert.equal(calls[1].cmd, "ssh");
-  const settleControlPath = calls[1].args.find((a) => typeof a === "string" && a.startsWith("ControlPath="));
+  const settleControlPath = calls[1].args.find(
+    (a) => typeof a === "string" && a.startsWith("ControlPath="),
+  );
   assert.ok(settleControlPath, "remote ssh settle must include ControlPath");
   assert.deepEqual(calls[1].args, [
     "-o",
@@ -4757,7 +5557,6 @@ test("M1 P0-3 official t3 thread settle: createT3CliBridge().settleThread (local
   );
   assert.equal(calls.length, 2, "rejected settle calls must never spawn a process");
 
-  // ---- Gateway: CLI settle executor + /health.autoSettleConfigured ----
   const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-m1-clisettle-"));
   const cliCalls = [];
   const cliExec = (cmd, args, opts, cb) => {
@@ -4768,7 +5567,12 @@ test("M1 P0-3 official t3 thread settle: createT3CliBridge().settleThread (local
     dataDir: testDir,
     apiKey: "",
     enableMemoryReviewer: false,
-    t3CliOptions: { t3Bin: "/fake/t3", localEnvironmentId: "env-cli", cliHosts: "{}", execFileImpl: cliExec },
+    t3CliOptions: {
+      t3Bin: "/fake/t3",
+      localEnvironmentId: "env-cli",
+      cliHosts: "{}",
+      execFileImpl: cliExec,
+    },
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -4783,7 +5587,11 @@ test("M1 P0-3 official t3 thread settle: createT3CliBridge().settleThread (local
   const compatBase = `http://127.0.0.1:${compatServer.address().port}`;
   try {
     const health = await fetch(`${base}/health`).then((r) => r.json());
-    assert.equal(health.autoSettleConfigured, true, "/health must report CLI auto-settle as configured");
+    assert.equal(
+      health.autoSettleConfigured,
+      true,
+      "/health must report CLI auto-settle as configured",
+    );
     assert.equal(health.autoSettleVia, "t3-cli");
     assert.equal(health.t3CliBridgeConfigured, true);
 
@@ -4841,13 +5649,16 @@ test("M1 FAST_TOOLS spawn_subagent schema uses brief as the primary field and th
   const spawnTool = FAST_TOOLS.find((t) => t.function.name === "spawn_subagent");
   assert.ok(spawnTool);
   assert.ok(spawnTool.function.parameters.properties.brief, "brief must be the primary field");
-  assert.equal("task" in spawnTool.function.parameters.properties, false, "legacy task alias is executor-only, not in the schema");
+  assert.equal(
+    "task" in spawnTool.function.parameters.properties,
+    false,
+    "legacy task alias is executor-only, not in the schema",
+  );
   assert.deepEqual(spawnTool.function.parameters.required, ["title", "brief"]);
   assert.equal(FAST_TOOLS.length, 9, "the 9-tool schema stays intact for action-intent turns");
 });
 
 test("M1 botCacheAndMetrics: file cache is (mtimeMs, size)-validated, write-through on save and invalidated on delete; metrics tracker rolls its window per model", async () => {
-  // ---- Bot file cache ----
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-m1-cache-"));
   try {
     const fp = path.join(dir, "bot.json");
@@ -4862,10 +5673,18 @@ test("M1 botCacheAndMetrics: file cache is (mtimeMs, size)-validated, write-thro
     assert.equal(cache.readSync(fp).botKey, "b1");
     // Callers mutate clones: the cached copy must stay pristine.
     second.messages.push({ id: "mutated" });
-    assert.equal((await cache.read(fp)).messages.length, 1, "cached value must not be mutated by callers");
+    assert.equal(
+      (await cache.read(fp)).messages.length,
+      1,
+      "cached value must not be mutated by callers",
+    );
 
     // External modification (new content + mtime/size) invalidates the entry.
-    await fs.writeFile(fp, JSON.stringify({ botKey: "b1", messages: [{ id: "m1" }, { id: "m2" }], v: 2 }), "utf8");
+    await fs.writeFile(
+      fp,
+      JSON.stringify({ botKey: "b1", messages: [{ id: "m1" }, { id: "m2" }], v: 2 }),
+      "utf8",
+    );
     const third = await cache.read(fp);
     assert.equal(third.v, 2);
     assert.equal(third.messages.length, 2);
@@ -4889,14 +5708,25 @@ test("M1 botCacheAndMetrics: file cache is (mtimeMs, size)-validated, write-thro
     await fs.rm(dir, { recursive: true, force: true });
   }
 
-  // ---- Metrics tracker ----
   let clock = 1_000_000;
   const tracker = createGatewayMetricsTracker({ windowSize: 200, now: () => clock });
   for (let i = 1; i <= 250; i += 1) {
-    tracker.recordRequest({ model: "gpt-a", ttftMs: i, totalMs: i * 2, statusCode: i === 5 ? 500 : 200 });
+    tracker.recordRequest({
+      model: "gpt-a",
+      ttftMs: i,
+      totalMs: i * 2,
+      statusCode: i === 5 ? 500 : 200,
+    });
   }
   tracker.recordRequest({ model: "gpt-b", ttftMs: 50, totalMs: 90, statusCode: 200 });
-  tracker.recordRequest({ model: "gpt-b", ttftMs: null, totalMs: 40, statusCode: null, ok: false, error: "boom" });
+  tracker.recordRequest({
+    model: "gpt-b",
+    ttftMs: null,
+    totalMs: 40,
+    statusCode: null,
+    ok: false,
+    error: "boom",
+  });
   tracker.recordUnfulfilledToolIntent();
   tracker.recordSseBatchFlush({ mergedChunks: 3 });
   tracker.recordSseBatchFlush(1);
@@ -4939,7 +5769,10 @@ test("M1 botCacheAndMetrics: file cache is (mtimeMs, size)-validated, write-thro
 
   // Tiny head-tail budgets never exceed maxChars.
   for (const max of [1, 2, 3, 4, 5, 10]) {
-    assert.ok(truncateHeadTail("abcdefghijklmnopqrstuvwxyz", max).length <= max, `budget ${max} must be respected`);
+    assert.ok(
+      truncateHeadTail("abcdefghijklmnopqrstuvwxyz", max).length <= max,
+      `budget ${max} must be respected`,
+    );
   }
 });
 
@@ -4978,7 +5811,10 @@ test("resolveT3ThreadModelConfig & t3CliBridge.configureThread align Bot T3 home
     },
     execFileImpl: async (cmd, args) => {
       calls.push({ cmd, args });
-      return { stdout: JSON.stringify({ instanceId: args.at(-4), model: args.at(-2) }), stderr: "" };
+      return {
+        stdout: JSON.stringify({ instanceId: args.at(-4), model: args.at(-2) }),
+        stderr: "",
+      };
     },
   });
 
@@ -5041,11 +5877,14 @@ test("resolveT3ThreadModelConfig & t3CliBridge.configureThread align Bot T3 home
   const { port } = server.address();
   try {
     const botKey = "env-client:thread-tibo";
-    const patchRes = await fetch(`http://127.0.0.1:${port}/api/bots/${encodeURIComponent(botKey)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "gemini-4-neon" }),
-    });
+    const patchRes = await fetch(
+      `http://127.0.0.1:${port}/api/bots/${encodeURIComponent(botKey)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gemini-4-neon" }),
+      },
+    );
     assert.equal(patchRes.status, 200);
     // Allow fire-and-forget microtask to finish.
     await new Promise((r) => setTimeout(r, 30));
@@ -5066,11 +5905,14 @@ test("resolveT3ThreadModelConfig & t3CliBridge.configureThread align Bot T3 home
     );
 
     // Explicit providerInstanceId from native composer picker is preserved (e.g. gpt-6.3-astra / codex)
-    const astraRes = await fetch(`http://127.0.0.1:${port}/api/bots/${encodeURIComponent(botKey)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "gpt-6.3-astra", providerInstanceId: "codex" }),
-    });
+    const astraRes = await fetch(
+      `http://127.0.0.1:${port}/api/bots/${encodeURIComponent(botKey)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.3-astra", providerInstanceId: "codex" }),
+      },
+    );
     assert.equal(astraRes.status, 200);
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(cfgCalls.length, 2);
@@ -5092,8 +5934,22 @@ test("resolveT3ThreadModelConfig & t3CliBridge.configureThread align Bot T3 home
 
 test("W1 P1 TTFT metrics tracker: firstReasoningMs split keeps legacy ttft fields and adds reasoningTtft percentiles", () => {
   const tracker = createGatewayMetricsTracker({ windowSize: 10 });
-  tracker.recordRequest({ model: "m1", ttftMs: 800, firstReasoningMs: 200, totalMs: 1500, statusCode: 200, ok: true });
-  tracker.recordRequest({ model: "m1", ttftMs: 1000, firstReasoningMs: 300, totalMs: 1800, statusCode: 200, ok: true });
+  tracker.recordRequest({
+    model: "m1",
+    ttftMs: 800,
+    firstReasoningMs: 200,
+    totalMs: 1500,
+    statusCode: 200,
+    ok: true,
+  });
+  tracker.recordRequest({
+    model: "m1",
+    ttftMs: 1000,
+    firstReasoningMs: 300,
+    totalMs: 1800,
+    statusCode: 200,
+    ok: true,
+  });
   tracker.recordRequest({ model: "m1", ttftMs: 500, totalMs: 900, statusCode: 200, ok: true });
   const snap = tracker.snapshot();
   // Legacy fields unchanged: ttft over [500, 800, 1000].
@@ -5117,17 +5973,24 @@ test("W1 P1 TTFT metrics tracker: firstReasoningMs split keeps legacy ttft field
 });
 
 test("W1 P1 detectUnfulfilledToolPromise no longer false-positives on tidying/concept replies or substantive answers", () => {
-  const hit = (userText, assistantText) => detectUnfulfilledToolPromise({ userText, assistantText, toolCallCount: 0 });
+  const hit = (userText, assistantText) =>
+    detectUnfulfilledToolPromise({ userText, assistantText, toolCallCount: 0 });
   // Concept / tidying asks must never trigger the guard.
   assert.equal(hit("帮我整理一下思路", "好的，我这边先整理一下：先明确目标，再拆解步骤。"), false);
   assert.equal(hit("帮我整理一下思路", "我这边先整理一下，稍等。"), false);
-  assert.equal(hit("帮我检查一下这个概念理解得对不对", "现在检查一下：这个概念说的是函数与其词法环境的组合。"), false);
+  assert.equal(
+    hit("帮我检查一下这个概念理解得对不对", "现在检查一下：这个概念说的是函数与其词法环境的组合。"),
+    false,
+  );
   assert.equal(hit("帮我处理一下这个想法", "我来处理一下：这个想法可以从三个方面来看。"), false);
   assert.equal(hit("帮我更新一下我的理解", "我先更新一下：之前的结论需要修正。"), false);
   // Substantive answer already given (code block / step list / 首先…其次…最后) → not an empty promise.
   assert.equal(hit("帮我看下日志文件报错", "我马上查：\n```sh\ntail -n 50 app.log\n```"), false);
   assert.equal(hit("帮我看下日志文件报错", "排查步骤：\n1. 打开日志\n2. 搜索 ERROR 关键字"), false);
-  assert.equal(hit("帮我看下日志文件报错", "首先确认服务是否存活，其次查看端口占用，最后重启服务即可。"), false);
+  assert.equal(
+    hit("帮我看下日志文件报错", "首先确认服务是否存活，其次查看端口占用，最后重启服务即可。"),
+    false,
+  );
   // Genuine empty promises are still caught.
   assert.equal(hit("帮我看下日志文件报错", "好的，我马上去查日志，稍等。"), true);
   assert.equal(hit("派后台查一下状态", "已经派给后台了。"), true);

@@ -1,6 +1,6 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { commands, page } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
@@ -73,7 +73,7 @@ const SAMPLE_BOTS: ReadonlyArray<EnvironmentThreadShell> = [
     environmentId: "env-macbook",
     title: "LinXiao",
     role: "Personal assistant",
-    icon: "sparkles",
+    icon: "sun",
     color: "indigo",
     createdAt: "2026-12-23T08:02:00.000Z",
   }),
@@ -119,9 +119,9 @@ function tileTitles(container: HTMLElement): string[] {
 }
 
 function tileButtonByTitle(container: HTMLElement, title: string): HTMLButtonElement {
-  const found = [...container.querySelectorAll<HTMLButtonElement>("[data-bloom-bot-tile] button")].find(
-    (el) => (el.textContent ?? "").trim() === title,
-  );
+  const found = [
+    ...container.querySelectorAll<HTMLButtonElement>("[data-bloom-bot-tile] button"),
+  ].find((el) => (el.textContent ?? "").trim() === title);
   if (!found) throw new Error(`Bot tile not found: ${title}`);
   return found;
 }
@@ -132,6 +132,7 @@ function centerOf(element: HTMLElement) {
 }
 
 async function waitFrame() {
+  // oxlint-disable-next-line t3code/no-frame-waits-in-browser-tests -- synthetic PointerEvent drag sequence requires browser animation frames between move steps
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 }
 
@@ -174,13 +175,19 @@ async function pointerDrag(
     rootDragging: document.documentElement.hasAttribute("data-bloom-bot-dragging"),
     placeholderCount: document.querySelectorAll('[data-bot-drag-placeholder="true"]').length,
     overlayKey:
-      document.querySelector("[data-bloom-bot-drag-overlay]")?.getAttribute("data-bloom-bot-drag-overlay") ??
-      null,
+      document
+        .querySelector("[data-bloom-bot-drag-overlay]")
+        ?.getAttribute("data-bloom-bot-drag-overlay") ?? null,
   };
 
   if (options.cancelWithEscape) {
     document.dispatchEvent(
-      new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }),
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        code: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
     );
     await waitFrame();
   } else {
@@ -192,11 +199,8 @@ async function pointerDrag(
 }
 
 describe("BloomBotDock drag-and-drop sorting", () => {
-  beforeEach(() => {
-    localStorage.clear();
-  });
-
   it("supports mouse drag across rows with placeholder/overlay feedback, persists order, and preserves active/presence badges", async () => {
+    localStorage.clear();
     const onOpen = vi.fn();
     const container = makeSidebarContainer();
     await using screen = await render(
@@ -270,6 +274,7 @@ describe("BloomBotDock drag-and-drop sorting", () => {
   });
 
   it("supports touch pointer dragging and keeps normal clicks opening bots", async () => {
+    localStorage.clear();
     const onOpen = vi.fn();
     const container = makeSidebarContainer();
     await using screen = await render(
@@ -307,6 +312,7 @@ describe("BloomBotDock drag-and-drop sorting", () => {
   });
 
   it("supports Alt+Arrow reordering without hijacking plain ArrowUp/ArrowDown, and cancels cleanly on Escape", async () => {
+    localStorage.clear();
     const onOpen = vi.fn();
     const container = makeSidebarContainer();
     await using screen = await render(
@@ -329,13 +335,20 @@ describe("BloomBotDock drag-and-drop sorting", () => {
     muskBtn.focus();
 
     // Plain ArrowDown must NOT reorder (preserves compatibility with vertical carousel navigation)
-    muskBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    muskBtn.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }),
+    );
     await waitFrame();
     expect(tileTitles(screen.container)).toEqual(["Musk", "Poteto", "LinXiao", "Kitty", "Tibo"]);
 
     // Alt+ArrowRight moves Musk right by one slot and persists
     muskBtn.dispatchEvent(
-      new KeyboardEvent("keydown", { key: "ArrowRight", altKey: true, bubbles: true, cancelable: true }),
+      new KeyboardEvent("keydown", {
+        key: "ArrowRight",
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
     );
     await waitFrame();
     expect(tileTitles(screen.container)).toEqual(["Poteto", "Musk", "LinXiao", "Kitty", "Tibo"]);

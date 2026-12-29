@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 import { PauseIcon, PlayIcon, SkipForwardIcon, Trash2Icon } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useRef, useState } from "react";
 
@@ -20,17 +21,11 @@ import {
   RoutineFields,
   useScheduleLabel,
 } from "./RoutineFields";
-import {
-  isLive,
-  type Routine,
-  type RoutineDraft,
-  routinesOf,
-  useRoutines,
-} from "./routines";
+import { isLive, type Routine, type RoutineDraft, routinesOf, useRoutines } from "./routines";
 import { useCaptainActions } from "./useCaptainActions";
 
 /** When a routine runs, and when next. */
-export function RoutineTiming({ routine }: { routine: Routine }) {
+function RoutineTiming({ routine }: { routine: Routine }) {
   const labelOf = useScheduleLabel();
   const { task, timeZone } = routine;
   return (
@@ -80,9 +75,11 @@ export function RoutinesDialog(props: { readonly captain: Captain; readonly onCl
     <Dialog open onOpenChange={(open) => !open && props.onClose()}>
       <DialogPopup className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2.5">
-            <PixelAvatar look={look} className="size-7" />
-            {thread.title}
+          <DialogTitle>
+            <span className="flex items-center gap-2.5">
+              <PixelAvatar look={look} className="size-7" />
+              {thread.title}
+            </span>
           </DialogTitle>
           <DialogDescription>
             定时任务会在这个 Bot 的会话中运行，因此它能记住上次做过什么。
@@ -95,7 +92,7 @@ export function RoutinesDialog(props: { readonly captain: Captain; readonly onCl
               return (
                 <li key={task.id} className="flex items-center gap-1 rounded-lg border px-3 py-2">
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm" dir="auto" title={task.prompt}>
+                    <p className="truncate text-sm" dir="auto">
                       {task.prompt}
                     </p>
                     <p className="truncate text-muted-foreground text-xs">

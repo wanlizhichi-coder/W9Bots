@@ -1,7 +1,16 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 import type { UsageProviderKind } from "@t3tools/contracts";
 import { enumerateDays, formatDayShort, makeWindow } from "@t3tools/shared/usageFormat";
 import type { DailyTotals } from "@t3tools/shared/usageMerge";
-import { memo, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import {
+  memo,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+} from "react";
 
 import { useUsage } from "../../state/usage";
 import { readUsagePagePreferences } from "../usage/usagePagePreferences";
@@ -31,31 +40,22 @@ export const ConnectedSidebarUsageBridge = memo(function ConnectedSidebarUsageBr
   readonly anchor: Date;
   readonly onSnapshot: (snapshot: SidebarUsageSnapshot) => void;
 }) {
-  const hiddenProviders = useMemo<ReadonlySet<UsageProviderKind>>(
-    () => new Set(readUsagePagePreferences().hiddenProviders ?? []),
-    [],
-  );
-  const window = useMemo(
-    () => makeWindow(SIDEBAR_USAGE_WINDOW_DAYS, anchor, "day"),
-    [anchor],
-  );
+  const hiddenProviders = new Set(
+    readUsagePagePreferences().hiddenProviders ?? [],
+  ) as ReadonlySet<UsageProviderKind>;
+  const window = makeWindow(SIDEBAR_USAGE_WINDOW_DAYS, anchor, "day");
   const usage = useUsage(window, null, hiddenProviders);
   const shownWindow = usage.shown?.window ?? window;
   const merged = usage.shown?.merged ?? usage.merged;
-  const days = useMemo(
-    () => enumerateDays(shownWindow.sinceDay, shownWindow.untilDay),
-    [shownWindow.sinceDay, shownWindow.untilDay],
-  );
+  const days = enumerateDays(shownWindow.sinceDay, shownWindow.untilDay);
 
-  const next: SidebarUsageSnapshot = useMemo(
-    () => ({
-      days,
-      daily: merged.daily,
-      pending: usage.isPending,
-    }),
-    [days, merged.daily, usage.isPending],
-  );
+  const next: SidebarUsageSnapshot = {
+    days,
+    daily: merged.daily,
+    pending: usage.isPending,
+  };
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reports computed usage snapshot summary to parent carousel header
   useEffect(() => {
     onSnapshot(next);
   }, [next, onSnapshot]);
@@ -96,10 +96,7 @@ export const SidebarUsageChartSlide = memo(function SidebarUsageChartSlide({
   const plotRef = useRef<HTMLDivElement | null>(null);
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
 
-  const model = useMemo(
-    () => buildCompactUsageChartModel(snapshot.days, snapshot.daily, metric),
-    [snapshot.days, snapshot.daily, metric],
-  );
+  const model = buildCompactUsageChartModel(snapshot.days, snapshot.daily, metric);
 
   const showPointTooltip = (point: CompactUsageDayPoint) => {
     const plot = plotRef.current;
@@ -146,7 +143,7 @@ export const SidebarUsageChartSlide = memo(function SidebarUsageChartSlide({
     if (point !== undefined) showPointTooltip(point);
   };
 
-  const activePoint = hoveredIndex !== null ? model.points[hoveredIndex] ?? null : null;
+  const activePoint = hoveredIndex !== null ? (model.points[hoveredIndex] ?? null) : null;
   const firstDay = snapshot.days[0];
   const lastDay = snapshot.days[snapshot.days.length - 1];
   const rangeLabel =

@@ -68,6 +68,11 @@ const partition = (
   options: Partial<Parameters<typeof partitionSidebar>[1]> = {},
 ) => partitionSidebar(threads, { now: NOW, showsInWorking: () => false, ...options });
 
+const decodeThreadGroup = Schema.decodeSync(ThreadGroup);
+const BotOrderJsonSchema = Schema.fromJsonString(BotOrderSchema);
+const decodeBotOrderJson = Schema.decodeSync(BotOrderJsonSchema);
+const encodeBotOrderJson = Schema.encodeSync(BotOrderJsonSchema);
+
 describe("captains", () => {
   it("reads a captain back from its group", () => {
     expect(partition([captain("cap", "Growth")]).captains[0]).toMatchObject({
@@ -100,7 +105,7 @@ describe("captains", () => {
       role: long,
       section: long,
     });
-    expect(() => Schema.decodeUnknownSync(ThreadGroup)(group)).not.toThrow();
+    expect(() => decodeThreadGroup(group)).not.toThrow();
     expect(group.id).toBe("captain-mcp-1");
     expect(parseCaptainGroupName(group.name).role).not.toBe("");
   });
@@ -347,14 +352,15 @@ describe("bloom bot order", () => {
     const next = reorderBloomBotKeys(visible, saved, "client:tibo", "client:poteto");
     expect(next).toEqual(["server:musk", "macbook:linxiao", "client:tibo", "client:poteto"]);
     expect(
-      orderBloomBots(bots, next!, (b) => b.key, (b) => b.createdAt).map((b) => b.key),
+      orderBloomBots(
+        bots,
+        next!,
+        (b) => b.key,
+        (b) => b.createdAt,
+      ).map((b) => b.key),
     ).toEqual(["server:musk", "macbook:linxiao", "client:tibo", "client:poteto"]);
     expect(moveBloomBotByStep(visible, saved, "server:musk", -1)).toBeNull();
     expect(BLOOM_BOT_ORDER_STORAGE_KEY).toBe("t3code:captains:captain-order:v1");
-    expect(
-      Schema.decodeSync(Schema.fromJsonString(BotOrderSchema))(
-        Schema.encodeSync(Schema.fromJsonString(BotOrderSchema))(next!),
-      ),
-    ).toEqual(next);
+    expect(decodeBotOrderJson(encodeBotOrderJson(next!))).toEqual(next);
   });
 });

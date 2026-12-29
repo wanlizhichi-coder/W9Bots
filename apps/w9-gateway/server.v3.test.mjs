@@ -1,82 +1,45 @@
+/* oxlint-disable t3code/no-polling-loop-in-tests, t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
 /**
  * Gateway server tests — v3 shard: v3 runtime wiring + legacy security: room wakeup/memory bridge/dream, CORS/defense depth, media, SSE caps and unread summary.
  *
  * Split from the former single server.test.mjs so node --test runs the shards in parallel;
  * shared imports and helpers live in _helpers/serverTestHarness.mjs.
  */
-import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import http from "node:http";
-import os from "node:os";
-import path from "node:path";
-import test from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeTest from "node:test";
 
 import {
   createGatewayServer,
-  FAST_TOOLS,
   isAllowedLegacyOrigin,
   isDisallowedModel,
-  buildSystemPrompt,
   buildProactiveFallbackText,
-  normalizeReasoningEffort,
-  modelSupportsTools,
   reconcileOrphanedSubagents,
-  classifyWorkerReadError,
-  insertAssistantMessageForTurn,
   detectImageMimeFromMagic,
-  summarizeOpenWorkerWaitsForPrompt,
-  broadcastGatewayEventTo,
-  sseWrite,
   shouldAttachFastTools,
   truncateHeadTail,
   extractWakeupMessageText,
   normalizeRoomWakeupUsage,
-  MAX_EVENT_SUBSCRIBERS,
-  MAX_EXPIRED_DISPATCHED_RECONCILE_PER_TICK,
   createTimestampedLogger,
   redactBotForOutput,
-  classifyUpstream400,
-  formatUpstreamErrorDetail,
-  createBotFileCache,
-  createGatewayMetricsTracker,
   collectAbnormalBotsSummary,
   syncLegacyMemoryToV3Facts,
   addUnifiedMemoryFact,
   removeUnifiedMemoryFact,
   getUnifiedMemoryForPrompt,
-  detectUnfulfilledToolPromise,
-  AUTO_SETTLE_MAX_RETRIES,
-  AUTO_SETTLE_RETRY_BACKOFF_MS,
-  planAutoSettleRetry,
-  nextAutoSettleRetryState,
-  createT3McpClient,
-  createT3CliBridge,
-  ensureBotAutoSettleState,
-  evaluateAutoSettleEligibility,
-  inspectThreadReadForProactiveReport,
-  normalizeProactiveEventKind,
-  normalizeT3CliThreadShowPayload,
-  parseBotKey,
-  pickLatestRunDeterministic,
-  resolveT3ThreadModelConfig,
-  upsertDispatchedWorker,
-  buildRemoteShellCommand,
-  buildSubagentCommandSpec,
-  createSubagentManager,
-  extractSubagentOutput,
-  buildSubagentLocalPath,
-  truncateUtf8Tail,
-  reapOrphanedSubagentProcess,
-  waitForCondition,
   TINY_PNG_DATA_URL,
-  tmpDir,
   registerDispatchedWorker,
-  ctxHasDisablePair,
-  findBotJsonPath,
-  patchBotJson,
-  getTrackedWorker,
-  notifyFailedWorker,
 } from "./_helpers/serverTestHarness.mjs";
+
+const assert = NodeAssert.default;
+const fs = NodeFSP;
+const http = NodeHttp;
+const os = NodeOS;
+const path = NodePath;
+const test = NodeTest.default;
 
 test("H1-7 legacy CORS whitelist blocks external origins on writes and withholds ACAO on reads", async () => {
   // Unit: allowed origins
@@ -108,7 +71,10 @@ test("H1-7 legacy CORS whitelist blocks external origins on writes and withholds
   }
   assert.equal(isAllowedLegacyOrigin(""), true, "no Origin (Electron stripped / curl) is allowed");
   assert.equal(isAllowedLegacyOrigin("https://trusted.example", ["https://trusted.example"]), true);
-  assert.equal(isAllowedLegacyOrigin("https://other.example", "https://a.example, https://other.example"), true);
+  assert.equal(
+    isAllowedLegacyOrigin("https://other.example", "https://a.example, https://other.example"),
+    true,
+  );
   assert.equal(isAllowedLegacyOrigin("https://evil.example", ["https://trusted.example"]), false);
 
   const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-cors-whitelist-"));
@@ -130,7 +96,10 @@ test("H1-7 legacy CORS whitelist blocks external origins on writes and withholds
     });
     assert.equal(evilPost.status, 403);
     assert.equal(evilPost.headers.get("access-control-allow-origin"), null);
-    assert.deepEqual(await evilPost.json(), { error: "Origin forbidden", code: "ORIGIN_FORBIDDEN" });
+    assert.deepEqual(await evilPost.json(), {
+      error: "Origin forbidden",
+      code: "ORIGIN_FORBIDDEN",
+    });
 
     const evilPatch = await fetch(`${base}/api/bots/${encoded}`, {
       method: "PATCH",
@@ -177,7 +146,6 @@ test("H1-7 legacy CORS whitelist blocks external origins on writes and withholds
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(testDir, { recursive: true, force: true });
   }
-
 });
 
 test("I1 P2-4/P2-5 tightened CGNAT origins, W9_ALLOWED_ORIGINS forwarded to v3, and WAL checkpoint requires busy===0", async () => {
@@ -209,7 +177,11 @@ test("I1 P2-4/P2-5 tightened CGNAT origins, W9_ALLOWED_ORIGINS forwarded to v3, 
   const originDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-i1-v3-origin-"));
   let originServer = null;
   try {
-    originServer = createGatewayServer({ dataDir: originDir, apiKey: "", enableMemoryReviewer: false });
+    originServer = createGatewayServer({
+      dataDir: originDir,
+      apiKey: "",
+      enableMemoryReviewer: false,
+    });
     assert.ok(originServer.v3Runtime, "v3 runtime must be mounted");
     const trusted = originServer.v3Runtime.security.checkOrigin({
       method: "POST",
@@ -250,7 +222,12 @@ test("I1 P2-4/P2-5 tightened CGNAT origins, W9_ALLOWED_ORIGINS forwarded to v3, 
       if (text.includes("wal_checkpoint")) {
         checkpointCalls += 1;
         if (mode === "throw") throw new Error("database is locked");
-        return { get: () => (mode === "ok" ? { busy: 0, log: 0, checkpointed: 0 } : { busy: 1, log: 12, checkpointed: 0 }) };
+        return {
+          get: () =>
+            mode === "ok"
+              ? { busy: 0, log: 0, checkpointed: 0 }
+              : { busy: 1, log: 12, checkpointed: 0 },
+        };
       }
       return origPrepare(sql);
     };
@@ -281,7 +258,10 @@ test("I1 P2-4/P2-5 tightened CGNAT origins, W9_ALLOWED_ORIGINS forwarded to v3, 
     await server.pollActiveDispatchedWorkersOnce();
     assert.equal(checkpointCalls, 3);
     const doneAt = server.pollerShared.lastWalCheckpointMs;
-    assert.ok(doneAt >= t3 - 1000 && doneAt <= Date.now(), "successful checkpoint must stamp lastWalCheckpointMs=now");
+    assert.ok(
+      doneAt >= t3 - 1000 && doneAt <= Date.now(),
+      "successful checkpoint must stamp lastWalCheckpointMs=now",
+    );
     await server.pollActiveDispatchedWorkersOnce();
     assert.equal(checkpointCalls, 3, "a fresh checkpoint must not run again within 24h");
 
@@ -303,11 +283,16 @@ test("I1 P2-4/P2-5 tightened CGNAT origins, W9_ALLOWED_ORIGINS forwarded to v3, 
 });
 
 test("K1 W1-F P2-1 media rejects spoofed data URLs, validates magic bytes, and sends nosniff + inline Content-Disposition", async () => {
-  assert.equal(detectImageMimeFromMagic(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a])), "image/png");
+  assert.equal(
+    detectImageMimeFromMagic(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a])),
+    "image/png",
+  );
   assert.equal(detectImageMimeFromMagic(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), "image/jpeg");
   assert.equal(detectImageMimeFromMagic(Buffer.from("GIF89a")), "image/gif");
   assert.equal(
-    detectImageMimeFromMagic(Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WEBP")])),
+    detectImageMimeFromMagic(
+      Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WEBP")]),
+    ),
     "image/webp",
   );
   assert.equal(detectImageMimeFromMagic(Buffer.from("<html><script>alert(1)</script>")), null);
@@ -354,10 +339,17 @@ test("K1 W1-F P2-1 media rejects spoofed data URLs, validates magic bytes, and s
     assert.equal(mediaRes.status, 200);
     assert.equal(mediaRes.headers.get("content-type"), "image/png");
     assert.equal(mediaRes.headers.get("x-content-type-options"), "nosniff");
-    assert.match(mediaRes.headers.get("content-disposition") || "", /^inline; filename="img_[A-Za-z0-9_]+\.png"$/);
+    assert.match(
+      mediaRes.headers.get("content-disposition") || "",
+      /^inline; filename="img_[A-Za-z0-9_]+\.png"$/,
+    );
 
     const healthRes = await fetch(`${base}/health`);
-    assert.equal(healthRes.headers.get("x-content-type-options"), "nosniff", "global setCors must send nosniff");
+    assert.equal(
+      healthRes.headers.get("x-content-type-options"),
+      "nosniff",
+      "global setCors must send nosniff",
+    );
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(testDir, { recursive: true, force: true });
@@ -376,7 +368,9 @@ test("K1 K4 unread-summary, stream-status broadcast, and GET/PUT /api/preference
     req.on("end", async () => {
       await upstreamGate;
       res.writeHead(200, { "Content-Type": "text/event-stream" });
-      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "流式回复完成" } }] })}\n\ndata: [DONE]\n\n`);
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "流式回复完成" } }] })}\n\ndata: [DONE]\n\n`,
+      );
     });
   });
   await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
@@ -458,9 +452,12 @@ test("K1 K4 unread-summary, stream-status broadcast, and GET/PUT /api/preference
       }),
     });
     summary = await fetch(`${base}/api/bots/unread-summary`).then((r) => r.json());
-    assert.equal(summary.bots[0].latestMessageId, "e-1", "silent messages must not count as latest");
+    assert.equal(
+      summary.bots[0].latestMessageId,
+      "e-1",
+      "silent messages must not count as latest",
+    );
 
-    // --- stream-status SSE broadcast + isStreaming while chat is in flight ---
     const chatPromise = fetch(`${base}/api/bots/${botKey}/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -476,8 +473,14 @@ test("K1 K4 unread-summary, stream-status broadcast, and GET/PUT /api/preference
       }
       await new Promise((r) => setTimeout(r, 15));
     }
-    assert.equal(streamingSeen, true, "unread-summary must report isStreaming while chat is in flight");
-    const startedBroadcast = broadcasts.find((p) => p.kind === "stream-status" && p.streaming === true);
+    assert.equal(
+      streamingSeen,
+      true,
+      "unread-summary must report isStreaming while chat is in flight",
+    );
+    const startedBroadcast = broadcasts.find(
+      (p) => p.kind === "stream-status" && p.streaming === true,
+    );
     assert.ok(startedBroadcast, "stream-status streaming=true must be broadcast at chat start");
     assert.equal(startedBroadcast.botKey, botKeyRaw);
     assert.equal(startedBroadcast.quiet, true);
@@ -487,22 +490,29 @@ test("K1 K4 unread-summary, stream-status broadcast, and GET/PUT /api/preference
     const chat = await chatPromise;
     assert.equal(chat.status, 200);
     await new Promise((r) => setTimeout(r, 30));
-    const endBroadcast = broadcasts.filter((p) => p.kind === "stream-status" && p.streaming === false).at(-1);
+    const endBroadcast = broadcasts
+      .filter((p) => p.kind === "stream-status" && p.streaming === false)
+      .at(-1);
     assert.ok(endBroadcast, "stream-status streaming=false must be broadcast in finally");
     assert.equal(endBroadcast.botKey, botKeyRaw);
     assert.equal(endBroadcast.quiet, true);
     const afterSummary = await fetch(`${base}/api/bots/unread-summary`).then((r) => r.json());
     assert.equal(afterSummary.bots[0].isStreaming, false);
-    assert.equal(afterSummary.bots[0].latestMessageRole, "assistant", "assistant reply becomes the latest message");
+    assert.equal(
+      afterSummary.bots[0].latestMessageRole,
+      "assistant",
+      "assistant reply becomes the latest message",
+    );
 
-    // --- preferences ---
     let prefs = await fetch(`${base}/api/preferences`).then((r) => r.json());
     assert.deepEqual(prefs, { ok: true, preferences: {} });
 
     const putRes = await fetch(`${base}/api/preferences`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ botOrder: ["env-k4:home-k4", "env-b:home-b", "env-k4:home-k4", "  "] }),
+      body: JSON.stringify({
+        botOrder: ["env-k4:home-k4", "env-b:home-b", "env-k4:home-k4", "  "],
+      }),
     });
     assert.equal(putRes.status, 200);
     assert.deepEqual(await putRes.json(), {
@@ -525,10 +535,18 @@ test("K1 K4 unread-summary, stream-status broadcast, and GET/PUT /api/preference
     assert.equal((await putJson({ botOrder: "nope" })).status, 400);
     assert.equal((await putJson({ botOrder: [1, 2] })).status, 400);
     // Oversized payload rejected (64KB limit).
-    const huge = await putJson({ botOrder: Array.from({ length: 5000 }, (_, i) => `bot-${i}-${"x".repeat(20)}`) });
-    assert.ok([400, 413].includes(huge.status), `expected 400/413 for oversized preferences, got ${huge.status}`);
+    const huge = await putJson({
+      botOrder: Array.from({ length: 5000 }, (_, i) => `bot-${i}-${"x".repeat(20)}`),
+    });
+    assert.ok(
+      [400, 413].includes(huge.status),
+      `expected 400/413 for oversized preferences, got ${huge.status}`,
+    );
     // External origin writes are blocked.
-    assert.equal((await putJson({ botOrder: ["x"] }, { Origin: "https://evil.example" })).status, 403);
+    assert.equal(
+      (await putJson({ botOrder: ["x"] }, { Origin: "https://evil.example" })).status,
+      403,
+    );
     // Persisted value unchanged after rejected writes.
     prefs = await fetch(`${base}/api/preferences`).then((r) => r.json());
     assert.deepEqual(prefs.preferences, { botOrder: ["env-k4:home-k4", "env-b:home-b"] });
@@ -566,7 +584,12 @@ test("K1 K3 v3 signing secret persists with 0600, env overrides file, and execut
   delete process.env.W9_SIGNING_SECRET;
   let server;
   try {
-    server = createGatewayServer({ dataDir: testDir, cliproxyBase, apiKey: "test-key", enableMemoryReviewer: false });
+    server = createGatewayServer({
+      dataDir: testDir,
+      cliproxyBase,
+      apiKey: "test-key",
+      enableMemoryReviewer: false,
+    });
     const secretPath = path.join(testDir, ".v3-signing-secret");
     const stat = await fs.stat(secretPath);
     assert.equal(stat.mode & 0o777, 0o600, "signing secret file must be 0600");
@@ -574,15 +597,27 @@ test("K1 K3 v3 signing secret persists with 0600, env overrides file, and execut
     assert.match(secret, /^[0-9a-f]{64}$/, "signing secret must be 32 random bytes (64 hex chars)");
 
     // A second server on the same dataDir reuses the persisted secret.
-    const server2 = createGatewayServer({ dataDir: testDir, cliproxyBase, apiKey: "test-key", enableMemoryReviewer: false });
+    const server2 = createGatewayServer({
+      dataDir: testDir,
+      cliproxyBase,
+      apiKey: "test-key",
+      enableMemoryReviewer: false,
+    });
     assert.equal((await fs.readFile(secretPath, "utf8")).trim(), secret);
     server2.releaseResources();
 
     // W9_SIGNING_SECRET env takes precedence over generating a file.
     process.env.W9_SIGNING_SECRET = "env-signing-secret";
     const envDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-k1-v3secret-env-"));
-    const envServer = createGatewayServer({ dataDir: envDir, apiKey: "", enableMemoryReviewer: false });
-    const envFileExists = await fs.access(path.join(envDir, ".v3-signing-secret")).then(() => true, () => false);
+    const envServer = createGatewayServer({
+      dataDir: envDir,
+      apiKey: "",
+      enableMemoryReviewer: false,
+    });
+    const envFileExists = await fs.access(path.join(envDir, ".v3-signing-secret")).then(
+      () => true,
+      () => false,
+    );
     assert.equal(envFileExists, false, "env secret must not create a persisted secret file");
     envServer.releaseResources();
     await fs.rm(envDir, { recursive: true, force: true });
@@ -594,7 +629,12 @@ test("K1 K3 v3 signing secret persists with 0600, env overrides file, and execut
     await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "Stationer", role: "幕僚长", model: "gpt-6.1-sol", memory: ["用户偏好简明中文"] }),
+      body: JSON.stringify({
+        name: "Stationer",
+        role: "幕僚长",
+        model: "gpt-6.1-sol",
+        memory: ["用户偏好简明中文"],
+      }),
     });
 
     // executeRoomWakeup -> { replyText, model, usage }
@@ -624,7 +664,11 @@ test("K1 K3 v3 signing secret persists with 0600, env overrides file, and execut
     assert.match(wakeReq.messages[1].content, /今天进度如何/);
 
     // Unknown bot / disallowed bot model never yields fable 5.2 upstream.
-    const fallbackWake = await server.executeRoomWakeup({ roomId: "room-k3", botId: "env-unknown:none", message: "hi" });
+    const fallbackWake = await server.executeRoomWakeup({
+      roomId: "room-k3",
+      botId: "env-unknown:none",
+      message: "hi",
+    });
     assert.equal(isDisallowedModel(requests.at(-1).model), false);
     assert.equal(isDisallowedModel(fallbackWake.model), false);
     assert.equal(fallbackWake.replyText, "群聊回复：收到，马上处理。");
@@ -634,7 +678,11 @@ test("K1 K3 v3 signing secret persists with 0600, env overrides file, and execut
       "```json\n" +
       JSON.stringify({
         add: ["用户偏好：所有回复先给结论", "临时密钥 sk-secret-1234567890abcdef 不要记"],
-        supersede: [{ old: "旧偏好：回复用英文", new: "新偏好：回复用中文" }, { old: "", new: "skip-me" }, "not-an-object"],
+        supersede: [
+          { old: "旧偏好：回复用英文", new: "新偏好：回复用中文" },
+          { old: "", new: "skip-me" },
+          "not-an-object",
+        ],
         retract: ["过期约定：每周五发周报"],
       }) +
       "\n```";
@@ -649,7 +697,11 @@ test("K1 K3 v3 signing secret persists with 0600, env overrides file, and execut
     assert.equal(dream.add.length, 2);
     assert.equal(dream.add[0], "用户偏好：所有回复先给结论");
     assert.match(dream.add[1], /\[REDACTED\]/);
-    assert.equal(dream.add[1].includes("1234567890abcdef"), false, "secrets must be redacted from dream facts");
+    assert.equal(
+      dream.add[1].includes("1234567890abcdef"),
+      false,
+      "secrets must be redacted from dream facts",
+    );
     assert.deepEqual(dream.supersede, [{ old: "旧偏好：回复用英文", new: "新偏好：回复用中文" }]);
     assert.deepEqual(dream.retract, ["过期约定：每周五发周报"]);
     // K3 Dream plan shape (fed into memory.runDreamConsolidation): resolvable old_id + structured fact.
@@ -659,7 +711,11 @@ test("K1 K3 v3 signing secret persists with 0600, env overrides file, and execut
     assert.equal(dream.plan.supersedes.length, 1);
     assert.equal(dream.plan.supersedes[0].old_id, "f-1");
     assert.equal(dream.plan.supersedes[0].new.factText, "新偏好：回复用中文");
-    assert.ok(dream.plan.supersedes[0].new.subject && dream.plan.supersedes[0].new.predicate && dream.plan.supersedes[0].new.value);
+    assert.ok(
+      dream.plan.supersedes[0].new.subject &&
+        dream.plan.supersedes[0].new.predicate &&
+        dream.plan.supersedes[0].new.value,
+    );
     const dreamReq = requests.at(-1);
     assert.equal(isDisallowedModel(dreamReq.model), false);
     assert.match(dreamReq.messages[0].content, /JSON/);
@@ -668,13 +724,22 @@ test("K1 K3 v3 signing secret persists with 0600, env overrides file, and execut
 
     // Malformed LLM output degrades to empty arrays (never throws).
     replyText = "抱歉，我无法输出 JSON";
-    const badDream = await server.executeMemoryDream({ botKey, messages: [{ role: "user", content: "hi" }], existingFacts: [] });
+    const badDream = await server.executeMemoryDream({
+      botKey,
+      messages: [{ role: "user", content: "hi" }],
+      existingFacts: [],
+    });
     assert.deepEqual(badDream.add, []);
     assert.deepEqual(badDream.supersede, []);
     assert.deepEqual(badDream.retract, []);
     assert.deepEqual(badDream.proposalDecisions, []);
     assert.deepEqual(badDream.retracts, []);
-    assert.deepEqual(badDream.plan, { adds: [], supersedes: [], proposalDecisions: [], retracts: [] });
+    assert.deepEqual(badDream.plan, {
+      adds: [],
+      supersedes: [],
+      proposalDecisions: [],
+      retracts: [],
+    });
   } finally {
     if (prevSigningEnv === undefined) delete process.env.W9_SIGNING_SECRET;
     else process.env.W9_SIGNING_SECRET = prevSigningEnv;
@@ -696,7 +761,6 @@ test("K1 K2/K3 wiring: ensureBotRegistered sync, v3 task board sync for workers/
     const taskIdFor = (botKey, workerId) =>
       `w9task_${createHash("sha256").update(`${botKey}:${workerId}`).digest("hex").slice(0, 16)}`;
 
-    // --- ensureBotRegistered (K3 optional method) called on bot save + read ---
     const registered = [];
     server.v3Runtime.ensureBotRegistered = (payload) => {
       registered.push(payload);
@@ -711,7 +775,13 @@ test("K1 K2/K3 wiring: ensureBotRegistered sync, v3 task board sync for workers/
     });
     assert.equal(patched.status, 200);
     assert.ok(
-      registered.some((p) => p.botId === botKey && p.name === "Stationer" && p.role === "幕僚长" && p.model === "gpt-6.1-sol"),
+      registered.some(
+        (p) =>
+          p.botId === botKey &&
+          p.name === "Stationer" &&
+          p.role === "幕僚长" &&
+          p.model === "gpt-6.1-sol",
+      ),
       "persistBot must sync the Captain into v3_bots",
     );
     const beforeGet = registered.length;
@@ -719,7 +789,6 @@ test("K1 K2/K3 wiring: ensureBotRegistered sync, v3 task board sync for workers/
     assert.ok(registered.length > beforeGet, "GET bot must also ensure v3 registration");
     delete server.v3Runtime.ensureBotRegistered;
 
-    // --- v3 task board sync: dispatch_task -> in_progress -> completed ---
     await registerDispatchedWorker(base, botKey, {
       messageId: "m-k1-1",
       actionId: "a-k1-1",
@@ -755,7 +824,6 @@ test("K1 K2/K3 wiring: ensureBotRegistered sync, v3 task board sync for workers/
     task = server.v3Runtime.taskGraph.getTask(taskId);
     assert.equal(task.status, "completed", "completed report must drive the v3 task to done");
 
-    // --- spawn_subagent completion syncs its own v3 task ---
     const subResult = await server.handleSubagentCompletion({
       botKey,
       subagentId: "sub-k1-1",
@@ -771,19 +839,22 @@ test("K1 K2/K3 wiring: ensureBotRegistered sync, v3 task board sync for workers/
     assert.equal(subTask.assignee, botKey);
     assert.equal(subTask.status, "completed");
 
-    // --- DELETE /messages clears the v3 incremental message store (K3 optional method) ---
     await fetch(`${base}/api/bots/${encoded}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: "msg-k1-1", role: "user", content: "会被同步到 v3 的消息" }),
     });
     const messageStore = server.v3SyncAndPerf.messageStore;
-    assert.ok(messageStore.getDelta({ botKey, afterSeq: 0, updatedSinceMs: 0, limit: 50 }).messages.length >= 1);
+    assert.ok(
+      messageStore.getDelta({ botKey, afterSeq: 0, updatedSinceMs: 0, limit: 50 }).messages
+        .length >= 1,
+    );
     const delRes = await fetch(`${base}/api/bots/${encoded}/messages`, { method: "DELETE" });
     assert.equal(delRes.status, 200);
     if (typeof messageStore.clearBotMessages === "function") {
       assert.equal(
-        messageStore.getDelta({ botKey, afterSeq: 0, updatedSinceMs: 0, limit: 50 }).messages.length,
+        messageStore.getDelta({ botKey, afterSeq: 0, updatedSinceMs: 0, limit: 50 }).messages
+          .length,
         0,
         "legacy DELETE /messages must clear v3_bot_messages via clearBotMessages",
       );
@@ -794,10 +865,13 @@ test("K1 K2/K3 wiring: ensureBotRegistered sync, v3 task board sync for workers/
         calledWith = key;
       };
       await fetch(`${base}/api/bots/${encoded}/messages`, { method: "DELETE" });
-      assert.equal(calledWith, botKey, "DELETE /messages must invoke v3 messageStore.clearBotMessages when present");
+      assert.equal(
+        calledWith,
+        botKey,
+        "DELETE /messages must invoke v3 messageStore.clearBotMessages when present",
+      );
     }
 
-    // --- K2: reconcileOrphanedSubagents invokes reapOrphanedSubagentProcess before failing ---
     const orphanDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-k1-reap-"));
     try {
       const orphanKey = "env-k1:home-orphan";
@@ -814,11 +888,22 @@ test("K1 K2/K3 wiring: ensureBotRegistered sync, v3 task board sync for workers/
         JSON.stringify({
           botKey: orphanKey,
           messages: [],
-          subagents: [{ subagentId: "sub-orphan-k1", status: "running", title: "孤儿", pid: process.pid, cwd: "/tmp" }],
+          subagents: [
+            {
+              subagentId: "sub-orphan-k1",
+              status: "running",
+              title: "孤儿",
+              pid: process.pid,
+              cwd: "/tmp",
+            },
+          ],
         }),
         "utf8",
       );
-      const reconciled = await reconcileOrphanedSubagents(orphanDir, orphanDir, { info: () => {}, warn: () => {} });
+      const reconciled = await reconcileOrphanedSubagents(orphanDir, orphanDir, {
+        info: () => {},
+        warn: () => {},
+      });
       assert.equal(reconciled.changed, 1);
       const saved = JSON.parse(await fs.readFile(file, "utf8"));
       assert.equal(saved.subagents[0].status, "failed");
@@ -867,7 +952,12 @@ test("K1 K3 end-to-end on the real gateway: ensureBotRegistered lands v3_bots, r
     const patched = await fetch(`${base}/api/bots/${encoded}`, {
       method: "PATCH",
       headers: jsonHeaders,
-      body: JSON.stringify({ name: "Stationer", role: "幕僚长", model: "gpt-6.1-sol", memory: ["用户偏好简明中文"] }),
+      body: JSON.stringify({
+        name: "Stationer",
+        role: "幕僚长",
+        model: "gpt-6.1-sol",
+        memory: ["用户偏好简明中文"],
+      }),
     });
     assert.equal(patched.status, 200);
     const botsList = await fetch(`${base}/api/v3/bots`).then((r) => r.json());
@@ -886,17 +976,31 @@ test("K1 K3 end-to-end on the real gateway: ensureBotRegistered lands v3_bots, r
     const memberAdd = await fetch(`${base}/api/v3/rooms/${roomId}/members`, {
       method: "POST",
       headers: jsonHeaders,
-      body: JSON.stringify({ memberId: "m-e2e", threadId: "t-e2e", botId: botKey, displayName: "Stationer", handle: "stationer" }),
+      body: JSON.stringify({
+        memberId: "m-e2e",
+        threadId: "t-e2e",
+        botId: botKey,
+        displayName: "Stationer",
+        handle: "stationer",
+      }),
     });
     assert.equal(memberAdd.status, 201, await memberAdd.clone().text());
     const posted = await fetch(`${base}/api/v3/rooms/${roomId}/messages`, {
       method: "POST",
       headers: jsonHeaders,
-      body: JSON.stringify({ senderType: "human", senderName: "Alice", content: "@Stationer 今天进度如何？" }),
+      body: JSON.stringify({
+        senderType: "human",
+        senderName: "Alice",
+        content: "@Stationer 今天进度如何？",
+      }),
     });
     assert.equal(posted.status, 201);
     const postedBody = await posted.json();
-    assert.equal(postedBody.executorActive, true, "real gateway must wire executeRoomWakeup into the v3 router");
+    assert.equal(
+      postedBody.executorActive,
+      true,
+      "real gateway must wire executeRoomWakeup into the v3 router",
+    );
     await server.v3Runtime.whenIdle();
     const roomMsgs = await fetch(`${base}/api/v3/rooms/${roomId}/messages`).then((r) => r.json());
     const agentReply = (roomMsgs.messages || []).find((m) => m.senderType === "agent");
@@ -907,7 +1011,11 @@ test("K1 K3 end-to-end on the real gateway: ensureBotRegistered lands v3_bots, r
     await fetch(`${base}/api/bots/${encoded}/messages`, {
       method: "POST",
       headers: jsonHeaders,
-      body: JSON.stringify({ id: "m-dream-1", role: "user", content: "我们计划本周上线 K1 网关切片" }),
+      body: JSON.stringify({
+        id: "m-dream-1",
+        role: "user",
+        content: "我们计划本周上线 K1 网关切片",
+      }),
     });
     replyText = JSON.stringify({
       add: [
@@ -928,15 +1036,31 @@ test("K1 K3 end-to-end on the real gateway: ensureBotRegistered lands v3_bots, r
     });
     assert.equal(dreamRes.status, 200, await dreamRes.clone().text());
     const dreamBody = await dreamRes.json();
-    assert.equal(dreamBody.dreamLlm, "active", "real gateway must wire executeMemoryDream into the v3 router");
-    assert.equal(dreamBody.factsAdded, 1, `dream must persist the LLM plan (got ${JSON.stringify(dreamBody.summary || dreamBody)})`);
-    const active = await fetch(`${base}/api/v3/memory/active?namespace=${encodeURIComponent(`private:${botKey}`)}`).then((r) => r.json());
+    assert.equal(
+      dreamBody.dreamLlm,
+      "active",
+      "real gateway must wire executeMemoryDream into the v3 router",
+    );
+    assert.equal(
+      dreamBody.factsAdded,
+      1,
+      `dream must persist the LLM plan (got ${JSON.stringify(dreamBody.summary || dreamBody)})`,
+    );
+    const active = await fetch(
+      `${base}/api/v3/memory/active?namespace=${encodeURIComponent(`private:${botKey}`)}`,
+    ).then((r) => r.json());
     // M1 unified memory bridge: the legacy JSON memory PATCHed earlier was migrated into
     // memory_facts, and the dream plan added one more active fact.
     assert.equal(active.facts.length, 2, JSON.stringify(active.facts.map((f) => f.factText)));
     const activeTexts = active.facts.map((f) => f.factText);
-    assert.ok(activeTexts.includes("用户偏好简明中文"), "legacy bot.memory[] must be migrated into memory_facts");
-    assert.ok(activeTexts.includes("用户计划本周上线 K1 网关切片"), "dream add must land in memory_facts");
+    assert.ok(
+      activeTexts.includes("用户偏好简明中文"),
+      "legacy bot.memory[] must be migrated into memory_facts",
+    );
+    assert.ok(
+      activeTexts.includes("用户计划本周上线 K1 网关切片"),
+      "dream add must land in memory_facts",
+    );
 
     const status = await fetch(`${base}/api/v3/status`).then((r) => r.json());
     assert.equal(status.wiringStatus.groupRoomExecutor, "active");
@@ -982,7 +1106,12 @@ test("M1 P0-1 executeRoomWakeup: object message never becomes [object Object], r
     await fetch(`${base}/api/bots/${encoded}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "Stationer", role: "幕僚长", model: "gpt-6.1-sol", memory: ["群聊记忆：偏好先给结论"] }),
+      body: JSON.stringify({
+        name: "Stationer",
+        role: "幕僚长",
+        model: "gpt-6.1-sol",
+        memory: ["群聊记忆：偏好先给结论"],
+      }),
     });
 
     // Pure helpers: object / string trigger messages + usage normalization.
@@ -992,25 +1121,43 @@ test("M1 P0-1 executeRoomWakeup: object message never becomes [object Object], r
       extractWakeupMessageText({ senderName: "Alice", content: "@Stationer 进度如何？" }),
       "Alice: @Stationer 进度如何？",
     );
-    assert.deepEqual(normalizeRoomWakeupUsage({ prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 }), {
-      inputTokens: 5,
-      outputTokens: 3,
-      totalTokens: 8,
-    });
+    assert.deepEqual(
+      normalizeRoomWakeupUsage({ prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 }),
+      {
+        inputTokens: 5,
+        outputTokens: 3,
+        totalTokens: 8,
+      },
+    );
     assert.deepEqual(normalizeRoomWakeupUsage({ input_tokens: 4, output_tokens: 6 }), {
       inputTokens: 4,
       outputTokens: 6,
       totalTokens: 10,
     });
-    assert.deepEqual(normalizeRoomWakeupUsage(null), { inputTokens: 0, outputTokens: 0, totalTokens: 0 });
+    assert.deepEqual(normalizeRoomWakeupUsage(null), {
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+    });
 
     const wake = await server.executeRoomWakeup({
       roomId: "room-m1",
-      member: { displayName: "幕僚长小龙", handle: "long", roleSnapshot: "幕僚长", name: "WRONG_NAME", role: "WRONG_ROLE" },
+      member: {
+        displayName: "幕僚长小龙",
+        handle: "long",
+        roleSnapshot: "幕僚长",
+        name: "WRONG_NAME",
+        role: "WRONG_ROLE",
+      },
       botId: botKey,
       wakeId: "wake-m1",
       runId: "run-m1",
-      message: { senderName: "Alice", content: "@小龙 帮我看下构建状态", seq: 7, messageId: "msg-m1" },
+      message: {
+        senderName: "Alice",
+        content: "@小龙 帮我看下构建状态",
+        seq: 7,
+        messageId: "msg-m1",
+      },
       contextText: "群聊上下文：项目 A 正在构建",
       roster: [
         { displayName: "幕僚长小龙", handle: "long", roleSnapshot: "幕僚长" },
@@ -1024,20 +1171,41 @@ test("M1 P0-1 executeRoomWakeup: object message never becomes [object Object], r
     const req = requests.at(-1);
     const systemPrompt = req.messages[0].content;
     const userPrompt = req.messages[1].content;
-    assert.equal(systemPrompt.includes("[object Object]"), false, "system prompt must never contain [object Object]");
-    assert.equal(userPrompt.includes("[object Object]"), false, "user prompt must never contain [object Object]");
+    assert.equal(
+      systemPrompt.includes("[object Object]"),
+      false,
+      "system prompt must never contain [object Object]",
+    );
+    assert.equal(
+      userPrompt.includes("[object Object]"),
+      false,
+      "user prompt must never contain [object Object]",
+    );
     assert.match(systemPrompt, /你是 幕僚长小龙（角色：幕僚长）/);
-    assert.equal(systemPrompt.includes("WRONG_NAME"), false, "displayName/roleSnapshot must win over legacy name/role");
+    assert.equal(
+      systemPrompt.includes("WRONG_NAME"),
+      false,
+      "displayName/roleSnapshot must win over legacy name/role",
+    );
     assert.match(systemPrompt, /房间同事名单/);
     assert.match(systemPrompt, /工程师小周 \(@zhou\) · 工程师/);
     assert.match(systemPrompt, /只 @ 1 位同事/);
     assert.match(systemPrompt, /\[\[NO_REPLY\]\]/);
-    assert.match(systemPrompt, /群聊记忆：偏好先给结论/, "unified memory (migrated into memory_facts) must be injected");
+    assert.match(
+      systemPrompt,
+      /群聊记忆：偏好先给结论/,
+      "unified memory (migrated into memory_facts) must be injected",
+    );
     assert.match(userPrompt, /Alice: @小龙 帮我看下构建状态/);
     assert.match(userPrompt, /群聊上下文：项目 A 正在构建/);
 
     // No roster supplied → still emits the wrap-up rule but no roster block.
-    await server.executeRoomWakeup({ roomId: "room-m1", member: { displayName: "小龙" }, botId: botKey, message: "在吗" });
+    await server.executeRoomWakeup({
+      roomId: "room-m1",
+      member: { displayName: "小龙" },
+      botId: botKey,
+      message: "在吗",
+    });
     const noRosterSystem = requests.at(-1).messages[0].content;
     assert.equal(noRosterSystem.includes("房间同事名单"), false);
     assert.match(noRosterSystem, /\[\[NO_REPLY\]\]/);
@@ -1050,7 +1218,6 @@ test("M1 P0-1 executeRoomWakeup: object message never becomes [object Object], r
 });
 
 test("M1 unified memory bridge: JSON bot.memory[] <-> memory_facts two-way sync, prompt reads, and real-gateway chat/remember/PATCH wiring", async () => {
-  // ---- Unit: adapter-backed v3Memory ----
   const makeAdapter = () => {
     const rows = [];
     return {
@@ -1084,7 +1251,11 @@ test("M1 unified memory bridge: JSON bot.memory[] <-> memory_facts two-way sync,
   assert.equal(second.deduped, 2);
   assert.equal(v3.rows.length, 2);
 
-  const added = addUnifiedMemoryFact("b1", "部署窗口：周五晚 8 点", { sourceRef: "chat:m1", v3Memory: v3, bot });
+  const added = addUnifiedMemoryFact("b1", "部署窗口：周五晚 8 点", {
+    sourceRef: "chat:m1",
+    v3Memory: v3,
+    bot,
+  });
   assert.equal(added.ok, true);
   assert.equal(added.mirrored, true);
   assert.equal(added.id, "mf_3");
@@ -1098,30 +1269,49 @@ test("M1 unified memory bridge: JSON bot.memory[] <-> memory_facts two-way sync,
   ]);
   // v3 takes precedence over the legacy mirror.
   bot.memory.push("只在 JSON 里的旧条目");
-  assert.equal(getUnifiedMemoryForPrompt("b1", { v3Memory: v3, bot }).includes("只在 JSON 里的旧条目"), false);
+  assert.equal(
+    getUnifiedMemoryForPrompt("b1", { v3Memory: v3, bot }).includes("只在 JSON 里的旧条目"),
+    false,
+  );
   // Fallback when v3 memory is unavailable.
-  assert.deepEqual(getUnifiedMemoryForPrompt("b1", { v3Memory: null, bot: { memory: ["只有旧记忆"] } }), ["只有旧记忆"]);
+  assert.deepEqual(
+    getUnifiedMemoryForPrompt("b1", { v3Memory: null, bot: { memory: ["只有旧记忆"] } }),
+    ["只有旧记忆"],
+  );
 
   // Remove by text → both sides drop it.
-  const rmText = removeUnifiedMemoryFact("b1", { factText: "项目约定：每周五发周报", v3Memory: v3, bot });
+  const rmText = removeUnifiedMemoryFact("b1", {
+    factText: "项目约定：每周五发周报",
+    v3Memory: v3,
+    bot,
+  });
   assert.equal(rmText.ok, true);
   assert.equal(rmText.removedFromV3, 1);
   assert.equal(rmText.removedFromLegacy, 1);
-  assert.equal(v3.rows.some((r) => r.factText === "项目约定：每周五发周报"), false);
+  assert.equal(
+    v3.rows.some((r) => r.factText === "项目约定：每周五发周报"),
+    false,
+  );
   assert.equal(bot.memory.includes("项目约定：每周五发周报"), false);
 
   // Remove by index → resolves the text and removes from both sides.
   const rmIdx = removeUnifiedMemoryFact("b1", { index: 0, v3Memory: v3, bot });
   assert.equal(rmIdx.ok, true);
   assert.equal(rmIdx.factText, "用户偏好：先给结论");
-  assert.equal(v3.rows.some((r) => r.factText === "用户偏好：先给结论"), false);
+  assert.equal(
+    v3.rows.some((r) => r.factText === "用户偏好：先给结论"),
+    false,
+  );
   assert.equal(bot.memory.includes("用户偏好：先给结论"), false);
 
   // Remove by factId (text resolved from v3) → removes from both sides.
   const rmId = removeUnifiedMemoryFact("b1", { factId: "mf_3", v3Memory: v3, bot });
   assert.equal(rmId.ok, true);
   assert.equal(rmId.removedFromV3, 1);
-  assert.equal(v3.rows.some((r) => r.id === "mf_3"), false);
+  assert.equal(
+    v3.rows.some((r) => r.id === "mf_3"),
+    false,
+  );
   assert.equal(bot.memory.includes("部署窗口：周五晚 8 点"), false);
 
   // Defensive: null v3Memory never throws; legacy mirror still works.
@@ -1129,11 +1319,13 @@ test("M1 unified memory bridge: JSON bot.memory[] <-> memory_facts two-way sync,
   assert.equal(defensive.ok, false);
   assert.equal(defensive.skipped, "v3_memory_unavailable");
   const legacyOnlyBot = { memory: [] };
-  const legacyOnly = addUnifiedMemoryFact("b1", "离线也能记住", { v3Memory: null, bot: legacyOnlyBot });
+  const legacyOnly = addUnifiedMemoryFact("b1", "离线也能记住", {
+    v3Memory: null,
+    bot: legacyOnlyBot,
+  });
   assert.equal(legacyOnly.ok, true);
   assert.deepEqual(legacyOnlyBot.memory, ["离线也能记住"]);
 
-  // ---- Real gateway: PATCH memory + chat `remember` tool write memory_facts and bot.memory[] ----
   const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-m1-membridge-"));
   const upstream = http.createServer((req, res) => {
     let raw = "";
@@ -1148,7 +1340,10 @@ test("M1 unified memory bridge: JSON bot.memory[] <-> memory_facts two-way sync,
                 {
                   index: 0,
                   id: "tc-rem-1",
-                  function: { name: "remember", arguments: JSON.stringify({ fact: "新记忆：周五晚发版" }) },
+                  function: {
+                    name: "remember",
+                    arguments: JSON.stringify({ fact: "新记忆：周五晚发版" }),
+                  },
                 },
               ],
             },
@@ -1171,16 +1366,22 @@ test("M1 unified memory bridge: JSON bot.memory[] <-> memory_facts two-way sync,
   const encoded = encodeURIComponent(botKey);
   const ns = `private:${botKey}`;
   const activeTexts = async () =>
-    (await fetch(`${base}/api/v3/memory/active?namespace=${encodeURIComponent(ns)}`).then((r) => r.json())).facts.map(
-      (f) => f.factText,
-    );
+    (
+      await fetch(`${base}/api/v3/memory/active?namespace=${encodeURIComponent(ns)}`).then((r) =>
+        r.json(),
+      )
+    ).facts.map((f) => f.factText);
   try {
     await fetch(`${base}/api/bots/${encoded}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: "MemBot", memory: ["旧记忆：偏好中文"] }),
     });
-    assert.deepEqual(await activeTexts(), ["旧记忆：偏好中文"], "PATCH memory must migrate legacy JSON memory into memory_facts");
+    assert.deepEqual(
+      await activeTexts(),
+      ["旧记忆：偏好中文"],
+      "PATCH memory must migrate legacy JSON memory into memory_facts",
+    );
 
     const chatRes = await fetch(`${base}/api/bots/${encoded}/chat`, {
       method: "POST",
@@ -1197,7 +1398,10 @@ test("M1 unified memory bridge: JSON bot.memory[] <-> memory_facts two-way sync,
     assert.ok(afterChat.includes("新记忆：周五晚发版"), "remember tool must write memory_facts");
     assert.ok(afterChat.includes("旧记忆：偏好中文"));
     const savedBot = (await fetch(`${base}/api/bots/${encoded}`).then((r) => r.json())).bot;
-    assert.ok(savedBot.memory.includes("新记忆：周五晚发版"), "remember tool must mirror into bot.memory[]");
+    assert.ok(
+      savedBot.memory.includes("新记忆：周五晚发版"),
+      "remember tool must mirror into bot.memory[]",
+    );
 
     // PATCH removing one memory entry removes the matching memory_facts row too.
     await fetch(`${base}/api/bots/${encoded}`, {
@@ -1298,12 +1502,14 @@ test("M1 memory dream: pending proposals are adjudicated one-by-one (proposalDec
 });
 
 test("M1 perf helpers: head-tail truncation keeps conclusions, dynamic tool trimming is conservative, abnormal-bot summary is concise and redacted", () => {
-  // ---- Head-Tail truncation (35% head + 65% tail) ----
   const longText = `HEAD_ONLY 开头摘要 ${"甲".repeat(1500)} MIDDLE_ONLY_MARKER ${"乙".repeat(1500)} 最终结论：72 passed, 0 failed, exit=0`;
   const cut = truncateHeadTail(longText, 1400);
   assert.ok(cut.length <= 1400, `head-tail output must stay within budget, got ${cut.length}`);
   assert.ok(cut.startsWith("HEAD_ONLY 开头摘要"), "head must be preserved");
-  assert.ok(cut.includes("最终结论：72 passed, 0 failed, exit=0"), "tail conclusions/numbers must be preserved");
+  assert.ok(
+    cut.includes("最终结论：72 passed, 0 failed, exit=0"),
+    "tail conclusions/numbers must be preserved",
+  );
   assert.equal(cut.includes("MIDDLE_ONLY_MARKER"), false, "the middle section must be dropped");
   assert.equal(truncateHeadTail("short", 100), "short");
   // Head/tail split is ~35% / 65% of the content budget.
@@ -1319,9 +1525,11 @@ test("M1 perf helpers: head-tail truncation keeps conclusions, dynamic tool trim
     latestAssistantReply: `开头摘要 HEAD-ONLY ${"x".repeat(3000)} 最终：全部 72 项测试通过，0 失败`,
   });
   assert.ok(fallback.includes("开头摘要 HEAD-ONLY"));
-  assert.ok(fallback.includes("最终：全部 72 项测试通过，0 失败"), "fallback must keep trailing test-pass numbers");
+  assert.ok(
+    fallback.includes("最终：全部 72 项测试通过，0 失败"),
+    "fallback must keep trailing test-pass numbers",
+  );
 
-  // ---- Conservative dynamic tool-schema trimming ----
   const omit = [
     "你好",
     "你好呀",
@@ -1356,20 +1564,29 @@ test("M1 perf helpers: head-tail truncation keeps conclusions, dynamic tool trim
     "第一行\n第二行",
   ];
   for (const text of attach) {
-    assert.equal(shouldAttachFastTools(text), true, `expected tools attached for: ${text.slice(0, 30)}`);
+    assert.equal(
+      shouldAttachFastTools(text),
+      true,
+      `expected tools attached for: ${text.slice(0, 30)}`,
+    );
   }
   assert.equal(shouldAttachFastTools("你好", { hasImages: true }), true);
   assert.equal(shouldAttachFastTools("你好", { hasOpenBrowser: true }), true);
   assert.equal(shouldAttachFastTools("你好", { hasActiveWorkers: true }), true);
 
-  // ---- Abnormal bots summary ----
   const now = Date.now();
   const oldUserAt = new Date(now - 11 * 60 * 1000).toISOString();
   const bots = [
     {
       botKey: "b-worker",
       dispatchedWorkers: [
-        { status: "failed", threadId: "t1", environmentId: "e1", title: "失败任务", updatedAt: new Date(now - 60_000).toISOString() },
+        {
+          status: "failed",
+          threadId: "t1",
+          environmentId: "e1",
+          title: "失败任务",
+          updatedAt: new Date(now - 60_000).toISOString(),
+        },
         { status: "rolled_back", threadId: "t2", environmentId: "e1", title: "回滚任务" },
         { status: "interrupted", threadId: "t3", environmentId: "e1", title: "中断任务" },
         { status: "attention", threadId: "t4", environmentId: "e1", title: "待确认任务" },
@@ -1386,17 +1603,37 @@ test("M1 perf helpers: head-tail truncation keeps conclusions, dynamic tool trim
     {
       botKey: "b-replied",
       messages: [
-        { id: "u2", role: "user", content: "hi", createdAt: new Date(now - 20 * 60 * 1000).toISOString() },
-        { id: "a2", role: "assistant", content: "ok", createdAt: new Date(now - 19 * 60 * 1000).toISOString() },
+        {
+          id: "u2",
+          role: "user",
+          content: "hi",
+          createdAt: new Date(now - 20 * 60 * 1000).toISOString(),
+        },
+        {
+          id: "a2",
+          role: "assistant",
+          content: "ok",
+          createdAt: new Date(now - 19 * 60 * 1000).toISOString(),
+        },
       ],
     },
     {
       botKey: "b-recent",
-      messages: [{ id: "u3", role: "user", content: "刚发的", createdAt: new Date(now - 60 * 1000).toISOString() }],
+      messages: [
+        {
+          id: "u3",
+          role: "user",
+          content: "刚发的",
+          createdAt: new Date(now - 60 * 1000).toISOString(),
+        },
+      ],
     },
   ];
   const summary = collectAbnormalBotsSummary(bots, { nowMs: now });
-  const workerStatuses = summary.filter((s) => s.kind === "worker").map((s) => s.status).sort();
+  const workerStatuses = summary
+    .filter((s) => s.kind === "worker")
+    .map((s) => s.status)
+    .sort();
   assert.deepEqual(workerStatuses, ["attention", "failed", "interrupted", "rolled_back"]);
   const failedItem = summary.find((s) => s.kind === "worker" && s.status === "failed");
   assert.equal(failedItem.botKey, "b-worker");
@@ -1408,18 +1645,28 @@ test("M1 perf helpers: head-tail truncation keeps conclusions, dynamic tool trim
   assert.equal(stalled[0].botKey, "b-stalled");
   assert.equal(stalled[0].status, "no_reply");
   assert.equal(stalled[0].userMessageId, "u1");
-  assert.equal(JSON.stringify(summary).includes("很私密的正文不应出现"), false, "summary must never leak message bodies");
+  assert.equal(
+    JSON.stringify(summary).includes("很私密的正文不应出现"),
+    false,
+    "summary must never leak message bodies",
+  );
   // An in-flight stream suppresses the stalled signal.
-  const streamed = collectAbnormalBotsSummary(bots, { nowMs: now, activeStreams: new Set(["b-stalled"]) });
-  assert.equal(streamed.some((s) => s.kind === "stalled"), false);
+  const streamed = collectAbnormalBotsSummary(bots, {
+    nowMs: now,
+    activeStreams: new Set(["b-stalled"]),
+  });
+  assert.equal(
+    streamed.some((s) => s.kind === "stalled"),
+    false,
+  );
 });
 
 test("W1 P1 legacy defense depth: CORP/nosniff, Sec-Fetch-Site cross-site 403, 413 body limit, 0600 files, GET redaction, timestamped logger", async () => {
   const { createHash } = await import("node:crypto");
-  // --- timestamped logger ---
   const captured = [];
   const fakeBase = {};
-  for (const m of ["log", "info", "warn", "error", "debug"]) fakeBase[m] = (...args) => captured.push({ m, args });
+  for (const m of ["log", "info", "warn", "error", "debug"])
+    fakeBase[m] = (...args) => captured.push({ m, args });
   const tsLogger = createTimestampedLogger(fakeBase);
   tsLogger.info("hello %s", 1);
   tsLogger.warn({ code: "X" });
@@ -1430,23 +1677,42 @@ test("W1 P1 legacy defense depth: CORP/nosniff, Sec-Fetch-Site cross-site 403, 4
   assert.match(captured[1].args[0], /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\]$/);
   assert.deepEqual(captured[1].args[1], { code: "X" });
   // Missing methods never throw.
-  const partialLogger = createTimestampedLogger({ info: captured[0] ? (...a) => captured.push({ m: "pinfo", a }) : null });
+  const partialLogger = createTimestampedLogger({
+    info: captured[0] ? (...a) => captured.push({ m: "pinfo", a }) : null,
+  });
   assert.doesNotThrow(() => {
     partialLogger.info("x");
     partialLogger.error("missing method tolerated");
   });
 
-  // --- redactBotForOutput unit (pure, non-mutating) ---
   const rawBot = {
     botKey: "k",
-    messages: [{ id: "m1", role: "assistant", content: "token sk-proj-abcdefghijklmnopqrstuvwxyz", actions: [{ id: "a1", note: "Bearer abcdefghijklmnopqrstuvwxyz012345" }] }],
-    subagents: [{ subagentId: "s1", summary: "sk-proj-abcdefghijklmnopqrstuvwxyz", outputPreview: "ok", error: "xoxb-1234567890abcdef" }],
+    messages: [
+      {
+        id: "m1",
+        role: "assistant",
+        content: "token sk-proj-abcdefghijklmnopqrstuvwxyz",
+        actions: [{ id: "a1", note: "Bearer abcdefghijklmnopqrstuvwxyz012345" }],
+      },
+    ],
+    subagents: [
+      {
+        subagentId: "s1",
+        summary: "sk-proj-abcdefghijklmnopqrstuvwxyz",
+        outputPreview: "ok",
+        error: "xoxb-1234567890abcdef",
+      },
+    ],
   };
   const safeBot = redactBotForOutput(rawBot);
   assert.equal(JSON.stringify(safeBot).includes("sk-proj-"), false);
   assert.equal(JSON.stringify(safeBot).includes("xoxb-1234567890"), false);
   assert.equal(JSON.stringify(safeBot).includes("abcdefghijklmnopqrstuvwxyz012345"), false);
-  assert.match(rawBot.messages[0].content, /sk-proj-/, "redaction must not mutate the source record");
+  assert.match(
+    rawBot.messages[0].content,
+    /sk-proj-/,
+    "redaction must not mutate the source record",
+  );
 
   const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-w1-security-"));
   const server = createGatewayServer({ dataDir: testDir, apiKey: "", enableMemoryReviewer: false });
@@ -1469,7 +1735,10 @@ test("W1 P1 legacy defense depth: CORP/nosniff, Sec-Fetch-Site cross-site 403, 4
     assert.equal(crossSite.status, 403);
     assert.equal(crossSite.headers.get("cross-origin-resource-policy"), "same-origin");
     assert.equal(crossSite.headers.get("x-content-type-options"), "nosniff");
-    assert.deepEqual(await crossSite.json(), { error: "Origin forbidden", code: "ORIGIN_FORBIDDEN" });
+    assert.deepEqual(await crossSite.json(), {
+      error: "Origin forbidden",
+      code: "ORIGIN_FORBIDDEN",
+    });
     const sameSite = await fetch(`${base}/api/bots/${encoded}/read`, {
       method: "POST",
       headers: { "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json" },
@@ -1492,34 +1761,79 @@ test("W1 P1 legacy defense depth: CORP/nosniff, Sec-Fetch-Site cross-site 403, 4
         id: "m-secret",
         role: "assistant",
         content: "密钥是 sk-proj-abcdefghijklmnopqrstuvwxyz",
-        actions: [{ id: "a-secret", name: "delegate_to_home_thread", status: "error", note: "Bearer abcdefghijklmnopqrstuvwxyz012345" }],
+        actions: [
+          {
+            id: "a-secret",
+            name: "delegate_to_home_thread",
+            status: "error",
+            note: "Bearer abcdefghijklmnopqrstuvwxyz012345",
+          },
+        ],
       }),
     });
     assert.equal(postSecret.status, 200);
     // Raw subagent record with secrets written straight to disk (predates redaction).
     const cleaned = secretBotKey.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96);
-    const secretFile = path.join(testDir, "bots", `${cleaned}__${createHash("sha256").update(secretBotKey).digest("hex").slice(0, 10)}.json`);
+    const secretFile = path.join(
+      testDir,
+      "bots",
+      `${cleaned}__${createHash("sha256").update(secretBotKey).digest("hex").slice(0, 10)}.json`,
+    );
     const disk = JSON.parse(await fs.readFile(secretFile, "utf8"));
-    disk.subagents = [{ subagentId: "sub-secret", status: "completed", title: "子代理", summary: "摘要 sk-proj-abcdefghijklmnopqrstuvwxyz", outputPreview: "ghp_abcdefghijklmnopqrst", error: "err sk-proj-abcdefghijklmnopqrstuvwxyz" }];
+    disk.subagents = [
+      {
+        subagentId: "sub-secret",
+        status: "completed",
+        title: "子代理",
+        summary: "摘要 sk-proj-abcdefghijklmnopqrstuvwxyz",
+        outputPreview: "ghp_abcdefghijklmnopqrst",
+        error: "err sk-proj-abcdefghijklmnopqrstuvwxyz",
+      },
+    ];
     await fs.writeFile(secretFile, JSON.stringify(disk, null, 2), "utf8");
     // Bust the file cache by touching mtime/size via a save.
-    await fetch(`${base}/api/bots/${secretEncoded}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "Sec" }) });
+    await fetch(`${base}/api/bots/${secretEncoded}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Sec" }),
+    });
     const secretGet = await fetch(`${base}/api/bots/${secretEncoded}`);
     const secretGetBody = await secretGet.text();
-    assert.equal(secretGetBody.includes("sk-proj-"), false, "GET /api/bots/:botKey must redact message secrets");
-    assert.equal(secretGetBody.includes("abcdefghijklmnopqrstuvwxyz012345"), false, "GET /api/bots/:botKey must redact action notes");
+    assert.equal(
+      secretGetBody.includes("sk-proj-"),
+      false,
+      "GET /api/bots/:botKey must redact message secrets",
+    );
+    assert.equal(
+      secretGetBody.includes("abcdefghijklmnopqrstuvwxyz012345"),
+      false,
+      "GET /api/bots/:botKey must redact action notes",
+    );
     const secretSubs = await fetch(`${base}/api/bots/${secretEncoded}/subagents`);
     const secretSubsBody = await secretSubs.text();
-    assert.equal(secretSubsBody.includes("sk-proj-"), false, "GET /subagents must redact subagent output");
-    assert.equal(secretSubsBody.includes("ghp_"), false, "GET /subagents must redact outputPreview");
+    assert.equal(
+      secretSubsBody.includes("sk-proj-"),
+      false,
+      "GET /subagents must redact subagent output",
+    );
+    assert.equal(
+      secretSubsBody.includes("ghp_"),
+      false,
+      "GET /subagents must redact outputPreview",
+    );
 
     // Media + /api/events carry CORP + nosniff.
     const mediaPost = await fetch(`${base}/api/bots/${encoded}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ role: "user", content: "图", images: [{ dataUrl: TINY_PNG_DATA_URL, name: "s.png" }] }),
+      body: JSON.stringify({
+        role: "user",
+        content: "图",
+        images: [{ dataUrl: TINY_PNG_DATA_URL, name: "s.png" }],
+      }),
     }).then((r) => r.json());
-    const imgUrl = mediaPost.bot.messages.find((m) => m.role === "user" && m.images?.length)?.images?.[0]?.url;
+    const imgUrl = mediaPost.bot.messages.find((m) => m.role === "user" && m.images?.length)
+      ?.images?.[0]?.url;
     assert.ok(imgUrl, "media upload must yield a URL");
     const mediaRes = await fetch(`${base}${imgUrl}`);
     assert.equal(mediaRes.status, 200);
@@ -1533,8 +1847,14 @@ test("W1 P1 legacy defense depth: CORP/nosniff, Sec-Fetch-Site cross-site 403, 4
     evAbort.abort();
 
     // 413 (not 500/400) for oversized bodies.
-    const huge = JSON.stringify({ botOrder: Array.from({ length: 5000 }, (_, i) => `bot-${i}-${"x".repeat(20)}`) });
-    const tooLarge = await fetch(`${base}/api/preferences`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: huge });
+    const huge = JSON.stringify({
+      botOrder: Array.from({ length: 5000 }, (_, i) => `bot-${i}-${"x".repeat(20)}`),
+    });
+    const tooLarge = await fetch(`${base}/api/preferences`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: huge,
+    });
     assert.equal(tooLarge.status, 413);
     assert.deepEqual(await tooLarge.json(), { error: "Preferences payload too large" });
 
@@ -1544,9 +1864,17 @@ test("W1 P1 legacy defense depth: CORP/nosniff, Sec-Fetch-Site cross-site 403, 4
       return st.mode & 0o777;
     };
     assert.equal(await statFile(secretFile), 0o600, "saveBot must write bot JSON with mode 0600");
-    const prefsPut = await fetch(`${base}/api/preferences`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ botOrder: ["env-a:a"] }) });
+    const prefsPut = await fetch(`${base}/api/preferences`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ botOrder: ["env-a:a"] }),
+    });
     assert.equal(prefsPut.status, 200);
-    assert.equal(await statFile(path.join(testDir, "preferences.json")), 0o600, "preferences.json must be written with mode 0600");
+    assert.equal(
+      await statFile(path.join(testDir, "preferences.json")),
+      0o600,
+      "preferences.json must be written with mode 0600",
+    );
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(testDir, { recursive: true, force: true });

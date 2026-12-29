@@ -1,21 +1,10 @@
-/**
- * W9Bots Gateway — bot file cache, rolling gateway metrics, and abnormal-bot summary.
- *
- * Wave 2 / Slice M1 module split (keeps `server.mjs` slim):
- *  - createBotFileCache(): (filePath, mtimeMs, size) memoised read-only/write-through cache so the
- *    worker poller no longer re-reads + re-parses the whole bots directory twice every 15s and
- *    chat turns do not re-read JSON from disk on every lock acquisition.
- *  - createGatewayMetricsTracker(): rolling per-model window (last N requests) with TTFT / total
- *    latency p50/p95, upstream status-code + error counters, unfulfilled tool-intent count,
- *    SSE batcher flush stats, and dynamic tool-schema skip count. Exposed via /health and
- *    /api/v3/metrics (through the v3 `syncAndPerf` hooks).
- *  - collectAbnormalBotsSummary(): concise, redacted (no message bodies) summary of abnormal
- *    workers (`rolled_back` / `interrupted` / `attention` / `failed`) plus bots whose latest user
- *    message has had no reply for > 10 minutes while no stream is in flight.
- */
-import fs from "node:fs";
-import fsp from "node:fs/promises";
+/** W9Bots Gateway — bot file cache, rolling gateway metrics, and abnormal-bot summary. */
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import { redactSecretsText } from "./backgroundRuntime.mjs";
+
+const fs = NodeFS;
+const fsp = NodeFSP;
 
 const DEFAULT_MAX_ENTRIES = 400;
 const DEFAULT_MAX_SUMMARIES = 5000;
@@ -29,7 +18,8 @@ const ABNORMAL_WORKER_STATUSES = new Set(["rolled_back", "interrupted", "attenti
  * `/api/v3/status` can build `abnormalBots` without `fs.readdirSync` or cloning full histories.
  */
 function summarizeBotForIndex(value) {
-  if (!value || typeof value !== "object" || typeof value.botKey !== "string" || !value.botKey) return null;
+  if (!value || typeof value !== "object" || typeof value.botKey !== "string" || !value.botKey)
+    return null;
   const abnormalWorkers = [];
   for (const w of Array.isArray(value.dispatchedWorkers) ? value.dispatchedWorkers : []) {
     if (!w || typeof w !== "object") continue;
@@ -89,12 +79,18 @@ function cloneValue(value) {
  * In-memory cache keyed by absolute file path and validated against `(mtimeMs, size)`.
  * Every read returns a defensive clone so callers can mutate freely without corrupting the cache.
  */
-export function createBotFileCache({ maxEntries = DEFAULT_MAX_ENTRIES, maxSummaries = DEFAULT_MAX_SUMMARIES } = {}) {
+export function createBotFileCache({
+  maxEntries = DEFAULT_MAX_ENTRIES,
+  maxSummaries = DEFAULT_MAX_SUMMARIES,
+} = {}) {
   const rawLimit = Number(maxEntries);
-  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : DEFAULT_MAX_ENTRIES;
+  const limit =
+    Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : DEFAULT_MAX_ENTRIES;
   const rawSummaryLimit = Number(maxSummaries);
   const summaryLimit =
-    Number.isFinite(rawSummaryLimit) && rawSummaryLimit > 0 ? Math.floor(rawSummaryLimit) : DEFAULT_MAX_SUMMARIES;
+    Number.isFinite(rawSummaryLimit) && rawSummaryLimit > 0
+      ? Math.floor(rawSummaryLimit)
+      : DEFAULT_MAX_SUMMARIES;
   const entries = new Map(); // filePath -> { mtimeMs, size, value, summary }
   // CW-07: lightweight bot index kept independently of the LRU value cache so abnormal-bot
   // snapshots never re-read disk or clone full message histories.
@@ -161,7 +157,12 @@ export function createBotFileCache({ maxEntries = DEFAULT_MAX_ENTRIES, maxSummar
       forget(filePath);
       return null;
     }
-    touch(filePath, { mtimeMs: st.mtimeMs, size: st.size, value: parsed, summary: summarizeBotForIndex(parsed) });
+    touch(filePath, {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      value: parsed,
+      summary: summarizeBotForIndex(parsed),
+    });
     return cloneValue(parsed);
   }
 
@@ -193,7 +194,12 @@ export function createBotFileCache({ maxEntries = DEFAULT_MAX_ENTRIES, maxSummar
       forget(filePath);
       return null;
     }
-    touch(filePath, { mtimeMs: st.mtimeMs, size: st.size, value: parsed, summary: summarizeBotForIndex(parsed) });
+    touch(filePath, {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      value: parsed,
+      summary: summarizeBotForIndex(parsed),
+    });
     return cloneValue(parsed);
   }
 
@@ -306,10 +312,6 @@ export function createBotFileCache({ maxEntries = DEFAULT_MAX_ENTRIES, maxSummar
   };
 }
 
-// ---------------------------------------------------------------------------
-// Rolling gateway metrics
-// ---------------------------------------------------------------------------
-
 function toFiniteNumber(value) {
   if (value === null || value === undefined || value === "") return null;
   const n = Number(value);
@@ -331,7 +333,8 @@ function summarizeLatency(samples) {
   let errors = 0;
   for (const s of samples) {
     if (!s.ok) errors += 1;
-    if (typeof s.ttftMs === "number" && Number.isFinite(s.ttftMs) && s.ttftMs >= 0) ttft.push(s.ttftMs);
+    if (typeof s.ttftMs === "number" && Number.isFinite(s.ttftMs) && s.ttftMs >= 0)
+      ttft.push(s.ttftMs);
     if (
       typeof s.firstReasoningMs === "number" &&
       Number.isFinite(s.firstReasoningMs) &&
@@ -339,7 +342,8 @@ function summarizeLatency(samples) {
     ) {
       reasoningTtft.push(s.firstReasoningMs);
     }
-    if (typeof s.totalMs === "number" && Number.isFinite(s.totalMs) && s.totalMs >= 0) total.push(s.totalMs);
+    if (typeof s.totalMs === "number" && Number.isFinite(s.totalMs) && s.totalMs >= 0)
+      total.push(s.totalMs);
   }
   ttft.sort((a, b) => a - b);
   reasoningTtft.sort((a, b) => a - b);
@@ -355,7 +359,11 @@ function summarizeLatency(samples) {
     totalP50Ms: percentile(total, 50),
     totalP95Ms: percentile(total, 95),
     ttft: { p50: percentile(ttft, 50), p95: percentile(ttft, 95) },
-    reasoningTtft: { p50: percentile(reasoningTtft, 50), p95: percentile(reasoningTtft, 95), samples: reasoningTtft.length },
+    reasoningTtft: {
+      p50: percentile(reasoningTtft, 50),
+      p95: percentile(reasoningTtft, 95),
+      samples: reasoningTtft.length,
+    },
     total: { p50: percentile(total, 50), p95: percentile(total, 95) },
   };
 }
@@ -364,10 +372,14 @@ function summarizeLatency(samples) {
  * Rolling metrics tracker: per-model ring window of the last `windowSize` requests with TTFT and
  * total-latency percentiles, upstream status/error counters, and gateway-specific counters.
  */
-export function createGatewayMetricsTracker({ windowSize = DEFAULT_METRICS_WINDOW, now = () => Date.now() } = {}) {
+export function createGatewayMetricsTracker({
+  windowSize = DEFAULT_METRICS_WINDOW,
+  now = () => Date.now(),
+} = {}) {
   const nowFn = typeof now === "function" ? now : () => Date.now();
   const rawSize = Number(windowSize);
-  const size = Number.isFinite(rawSize) && rawSize > 0 ? Math.floor(rawSize) : DEFAULT_METRICS_WINDOW;
+  const size =
+    Number.isFinite(rawSize) && rawSize > 0 ? Math.floor(rawSize) : DEFAULT_METRICS_WINDOW;
   const startedAtMs = Number(nowFn()) || Date.now();
   const perModel = new Map();
   const globalWindow = [];
@@ -510,10 +522,6 @@ export function createGatewayMetricsTracker({ windowSize = DEFAULT_METRICS_WINDO
   };
 }
 
-// ---------------------------------------------------------------------------
-// Abnormal bots summary
-// ---------------------------------------------------------------------------
-
 function toStreamingChecker(options) {
   const fn = typeof options?.isStreaming === "function" ? options.isStreaming : null;
   const activeStreams = options?.activeStreams;
@@ -538,14 +546,7 @@ function toStreamingChecker(options) {
   };
 }
 
-/**
- * Returns concise, redacted (no message bodies) abnormal-bot items:
- *  - `{ botKey, kind: "worker", status, threadId, environmentId, workerId, title, sinceMs, ageMs }`
- *    for tracked workers in `rolled_back` / `interrupted` / `attention` / `failed`;
- *  - `{ botKey, kind: "stalled", status: "no_reply", userMessageId, userMessageAt, sinceMs, ageMs }`
- *    when the bot's latest user message has had no assistant/event reply for longer than
- *    `stalledMs` (default 10 minutes) and no stream is in flight for that bot.
- */
+/** Returns concise, redacted (no message bodies) abnormal-bot items: */
 export function collectAbnormalBotsSummary(bots, options = {}) {
   const opts = options && typeof options === "object" ? options : {};
   const nowNum = Number(opts.nowMs);
@@ -632,7 +633,11 @@ export function collectAbnormalBotsFromCache(cache, options = {}) {
     if (!summary || typeof summary.botKey !== "string" || !summary.botKey) continue;
     const messages = [];
     if (summary.lastUser) {
-      messages.push({ role: "user", id: summary.lastUser.id, createdAt: summary.lastUser.createdAt });
+      messages.push({
+        role: "user",
+        id: summary.lastUser.id,
+        createdAt: summary.lastUser.createdAt,
+      });
       if (summary.replied) messages.push({ role: "assistant" });
     }
     bots.push({

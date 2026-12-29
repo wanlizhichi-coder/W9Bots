@@ -1,18 +1,12 @@
-/**
- * W9Bots v3 — Cross-stack end-to-end tests: real `server.mjs` gateway + real
- * frontend `v3Client.ts` (Node v26 native TS stripping).
- *
- * Boots `createGatewayServer({ dataDir, v3DbPath: ":memory:" })` on an
- * ephemeral loopback port and drives every v3 flow through the same functions
- * the web UI calls, over real HTTP + SSE, then verifies clean shutdown.
- */
+/* oxlint-disable t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
+/** W9Bots v3 — Cross-stack end-to-end tests: real `server.mjs` gateway + real */
 
-import test from "node:test";
-import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import http from "node:http";
-import os from "node:os";
-import path from "node:path";
+import * as NodeTest from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 
 import { createGatewayServer } from "./server.mjs";
 import {
@@ -40,9 +34,12 @@ import {
   updateV3RoomMemory,
 } from "../web/src/components/captains/v3Client.ts";
 
-// ---------------------------------------------------------------------------
-// Harness helpers
-// ---------------------------------------------------------------------------
+const test = NodeTest.default;
+const assert = NodeAssert.default;
+const fs = NodeFSP;
+const http = NodeHttp;
+const os = NodeOS;
+const path = NodePath;
 
 async function startGateway(options = {}) {
   const dataDir = options.dataDir ?? (await fs.mkdtemp(path.join(os.tmpdir(), "w9-v3-e2e-")));
@@ -118,10 +115,6 @@ function resetClientAuth() {
   resetV3GatewayCache();
 }
 
-// ---------------------------------------------------------------------------
-// 1. /health + legacy bot routes regression
-// ---------------------------------------------------------------------------
-
 test("e2e: /health exposes legacy fields plus v3 status, and legacy bot routes keep working", async (t) => {
   resetClientAuth();
   const gw = await startGateway();
@@ -179,17 +172,15 @@ test("e2e: enableV3=false explicitly disables the v3 mount while legacy stays up
   assert.equal((await rawApi(gw.baseUrl, "GET", "/health")).status, 200);
 });
 
-// ---------------------------------------------------------------------------
-// 2. Incremental bot messages delta sync (v3Client.fetchIncrementalBotMessages)
-// ---------------------------------------------------------------------------
-
 test("e2e: incremental bot messages delta via v3Client (etag → 304 → afterSeq increment; chat mirroring)", async (t) => {
   resetClientAuth();
   const mock = http.createServer((req, res) => {
     req.resume();
     req.on("end", () => {
       res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
-      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "你好，来自 mock" } }] })}\n\n`);
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "你好，来自 mock" } }] })}\n\n`,
+      );
       res.write("data: [DONE]\n\n");
       res.end();
     });
@@ -230,7 +221,10 @@ test("e2e: incremental bot messages delta via v3Client (etag → 304 → afterSe
   assert.equal(rawDelta.json.botKey, botKey);
   assert.equal(rawDelta.json.nextSeq, 1);
   assert.equal(rawDelta.json.etag, d1.etag);
-  assert.deepEqual(rawDelta.json.messages.map((m) => m.messageId), ["m-user-1"]);
+  assert.deepEqual(
+    rawDelta.json.messages.map((m) => m.messageId),
+    ["m-user-1"],
+  );
 
   // Same etag + no newer rows → 304 Not Modified.
   const futureMs = Date.now() + 60_000;
@@ -272,7 +266,10 @@ test("e2e: incremental bot messages delta via v3Client (etag → 304 → afterSe
   assert.equal(d2.notModified, false);
   assert.notEqual(d2.etag, d1.etag);
   assert.equal(d2.latestSeq, 2);
-  assert.deepEqual(d2.messages.map((m) => m.messageId), ["m-user-2"]);
+  assert.deepEqual(
+    d2.messages.map((m) => m.messageId),
+    ["m-user-2"],
+  );
   assert.equal(d2.messages[0].seq, 2);
 
   // Idempotent re-post of an existing message id must not create a new seq.
@@ -280,7 +277,11 @@ test("e2e: incremental bot messages delta via v3Client (etag → 304 → afterSe
     body: { id: "m-user-2", role: "user", content: "hello two" },
   });
   assert.equal(dup.status, 200, dup.text);
-  const d2again = await fetchIncrementalBotMessages(botKey, { ...opts, afterSeq: 2, updatedSinceMs: futureMs });
+  const d2again = await fetchIncrementalBotMessages(botKey, {
+    ...opts,
+    afterSeq: 2,
+    updatedSinceMs: futureMs,
+  });
   assert.equal(d2again.latestSeq, 2);
   assert.deepEqual(d2again.messages, []);
 
@@ -294,7 +295,11 @@ test("e2e: incremental bot messages delta via v3Client (etag → 304 → afterSe
   const chatSse = await chatRes.text();
   assert.match(chatSse, /event: done/);
 
-  const d3 = await fetchIncrementalBotMessages(botKey, { ...opts, afterSeq: 2, updatedSinceMs: futureMs });
+  const d3 = await fetchIncrementalBotMessages(botKey, {
+    ...opts,
+    afterSeq: 2,
+    updatedSinceMs: futureMs,
+  });
   assert.equal(d3.messages.length, 2, JSON.stringify(d3.messages));
   assert.equal(d3.messages[0].role, "user");
   assert.equal(d3.messages[0].content, "hello chat");
@@ -307,10 +312,6 @@ test("e2e: incremental bot messages delta via v3Client (etag → 304 → afterSe
   assert.equal(legacy.status, 200, legacy.text);
   assert.equal(legacy.json.bot.messages.length, 4);
 });
-
-// ---------------------------------------------------------------------------
-// 3. Approvals full chain (REST alias + SSE via v3Client)
-// ---------------------------------------------------------------------------
 
 test("e2e: approvals chain via v3Client — list alias, live SSE replay→resolved, decide, converge empty", async (t) => {
   resetClientAuth();
@@ -341,15 +342,28 @@ test("e2e: approvals chain via v3Client — list alias, live SSE replay→resolv
   assert.deepEqual(listed[0].allowedDecisions, ["allow-once", "deny"]);
 
   const listedAll = await listPendingApprovals(undefined, opts);
-  assert.ok(listedAll.some((a) => a.approvalId === approvalId), "unscoped list must include pending approval");
+  assert.ok(
+    listedAll.some((a) => a.approvalId === approvalId),
+    "unscoped list must include pending approval",
+  );
 
-  const legacyPending = await rawApi(gw.baseUrl, "GET", "/api/v3/approvals/pending?sessionKey=sess_e2e");
+  const legacyPending = await rawApi(
+    gw.baseUrl,
+    "GET",
+    "/api/v3/approvals/pending?sessionKey=sess_e2e",
+  );
   assert.equal(legacyPending.status, 200, legacyPending.text);
-  assert.deepEqual(legacyPending.json.approvals.map((a) => a.approvalId), [approvalId]);
+  assert.deepEqual(
+    legacyPending.json.approvals.map((a) => a.approvalId),
+    [approvalId],
+  );
 
   const sessionAlias = await rawApi(gw.baseUrl, "GET", "/api/v3/approvals?session=sess_e2e");
   assert.equal(sessionAlias.status, 200, sessionAlias.text);
-  assert.deepEqual(sessionAlias.json.approvals.map((a) => a.approvalId), [approvalId]);
+  assert.deepEqual(
+    sessionAlias.json.approvals.map((a) => a.approvalId),
+    [approvalId],
+  );
 
   const unrelated = await listPendingApprovals("sess_stranger", opts);
   assert.equal(unrelated.length, 0);
@@ -359,28 +373,29 @@ test("e2e: approvals chain via v3Client — list alias, live SSE replay→resolv
   const events = [];
   const resyncs = [];
   const errors = [];
-  const unsubscribe = subscribeApprovalCards(
-    "sess_e2e",
-    (ev) => events.push(ev),
-    {
-      ...opts,
-      signal: sseAbort.signal,
-      onResync: (info) => resyncs.push(info),
-      onError: (e) => errors.push(e),
-      initialBackoffMs: 20,
-      maxBackoffMs: 200,
-    },
-  );
+  const unsubscribe = subscribeApprovalCards("sess_e2e", (ev) => events.push(ev), {
+    ...opts,
+    signal: sseAbort.signal,
+    onResync: (info) => resyncs.push(info),
+    onError: (e) => errors.push(e),
+    initialBackoffMs: 20,
+    maxBackoffMs: 200,
+  });
   t.after(() => {
     unsubscribe();
     sseAbort.abort();
   });
 
   await waitFor(
-    () => resyncs.some((r) => Array.isArray(r?.approvals) && r.approvals.some((a) => a.approvalId === approvalId)),
+    () =>
+      resyncs.some(
+        (r) => Array.isArray(r?.approvals) && r.approvals.some((a) => a.approvalId === approvalId),
+      ),
     { label: "approval resync SSE" },
   );
-  const resynced = resyncs.flatMap((r) => r?.approvals || []).find((a) => a.approvalId === approvalId);
+  const resynced = resyncs
+    .flatMap((r) => r?.approvals || [])
+    .find((a) => a.approvalId === approvalId);
   assert.ok(resynced, "resync snapshot must include the pending approval");
   assert.equal(resynced.status, "pending");
   assert.equal(resynced.presentation.title, "Deploy to prod");
@@ -397,7 +412,8 @@ test("e2e: approvals chain via v3Client — list alias, live SSE replay→resolv
   assert.equal(decided.resolvedBy, "e2e-operator");
 
   await waitFor(
-    () => events.some((e) => e.approval.approvalId === approvalId && e.approval.status === "allowed"),
+    () =>
+      events.some((e) => e.approval.approvalId === approvalId && e.approval.status === "allowed"),
     { label: "approval resolved SSE" },
   );
   const resolvedEvent = events.find(
@@ -408,13 +424,25 @@ test("e2e: approvals chain via v3Client — list alias, live SSE replay→resolv
 
   // Pending set converges to empty.
   assert.equal((await listPendingApprovals("sess_e2e", opts)).length, 0);
-  const afterPending = await rawApi(gw.baseUrl, "GET", "/api/v3/approvals/pending?sessionKey=sess_e2e");
+  const afterPending = await rawApi(
+    gw.baseUrl,
+    "GET",
+    "/api/v3/approvals/pending?sessionKey=sess_e2e",
+  );
   assert.equal(afterPending.json.approvals.length, 0);
 
   // Second decision on the same approval → 409 APPROVAL_ALREADY_RESOLVED.
   await assert.rejects(
-    () => decideV3Approval(approvalId, { decision: "deny", resolvedBy: "e2e-operator", resolvedRole: "operator" }, opts),
-    (err) => err instanceof V3GatewayError && err.status === 409 && err.code === "APPROVAL_ALREADY_RESOLVED",
+    () =>
+      decideV3Approval(
+        approvalId,
+        { decision: "deny", resolvedBy: "e2e-operator", resolvedRole: "operator" },
+        opts,
+      ),
+    (err) =>
+      err instanceof V3GatewayError &&
+      err.status === 409 &&
+      err.code === "APPROVAL_ALREADY_RESOLVED",
   );
 
   // Original pending route without sessionKey keeps its 400 contract.
@@ -425,10 +453,6 @@ test("e2e: approvals chain via v3Client — list alias, live SSE replay→resolv
   sseAbort.abort();
   assert.deepEqual(errors, []);
 });
-
-// ---------------------------------------------------------------------------
-// 4. Group rooms full chain
-// ---------------------------------------------------------------------------
 
 test("e2e: group rooms chain via v3Client — create/list/get/member/message/memory(409)/stop-relay", async (t) => {
   resetClientAuth();
@@ -451,9 +475,20 @@ test("e2e: group rooms chain via v3Client — create/list/get/member/message/mem
   assert.equal(rooms.length, 1);
   assert.equal(rooms[0].roomId, roomId);
 
-  const member = await rawApi(gw.baseUrl, "POST", `/api/v3/rooms/${encodeURIComponent(roomId)}/members`, {
-    body: { memberId: "m_bot", threadId: "thr-bot", botId: "bot_room_e2e", displayName: "Room Bot", handle: "roombot" },
-  });
+  const member = await rawApi(
+    gw.baseUrl,
+    "POST",
+    `/api/v3/rooms/${encodeURIComponent(roomId)}/members`,
+    {
+      body: {
+        memberId: "m_bot",
+        threadId: "thr-bot",
+        botId: "bot_room_e2e",
+        displayName: "Room Bot",
+        handle: "roombot",
+      },
+    },
+  );
   assert.equal(member.status, 201, member.text);
 
   const got = await getV3Room(roomId, opts);
@@ -484,21 +519,29 @@ test("e2e: group rooms chain via v3Client — create/list/get/member/message/mem
 
   const messages = await listV3RoomMessages(roomId, undefined, opts);
   assert.equal(messages.length, 2);
-  assert.deepEqual(messages.map((m) => m.content), ["hello room", "second line"]);
+  assert.deepEqual(
+    messages.map((m) => m.content),
+    ["hello room", "second line"],
+  );
 
   const messagesAfter = await listV3RoomMessages(roomId, 1, opts);
   assert.equal(messagesAfter.length, 1);
   assert.equal(messagesAfter[0].seq, 2);
 
   // Memory optimistic concurrency: version 1 → 2 ok, stale version → 409.
-  const mem1 = await updateV3RoomMemory(roomId, { expectedVersion: 1, memoryMd: "# Room Memory v1" }, opts);
+  const mem1 = await updateV3RoomMemory(
+    roomId,
+    { expectedVersion: 1, memoryMd: "# Room Memory v1" },
+    opts,
+  );
   assert.equal(mem1.memoryVersion, 2);
   assert.equal(mem1.memoryMd, "# Room Memory v1");
   assert.equal(mem1.roomId, roomId);
 
   await assert.rejects(
     () => updateV3RoomMemory(roomId, { expectedVersion: 1, memoryMd: "# stale write" }, opts),
-    (err) => err instanceof V3GatewayError && err.status === 409 && err.code === "MEMORY_VERSION_CONFLICT",
+    (err) =>
+      err instanceof V3GatewayError && err.status === 409 && err.code === "MEMORY_VERSION_CONFLICT",
   );
   const still = await getV3Room(roomId, opts);
   assert.equal(still.memoryVersion, 2);
@@ -510,7 +553,11 @@ test("e2e: group rooms chain via v3Client — create/list/get/member/message/mem
   assert.equal(stopped.roomId, roomId);
 
   // Legacy `/stop` route keeps working alongside the `/stop-relay` alias.
-  const legacyStop = await rawApi(gw.baseUrl, "POST", `/api/v3/rooms/${encodeURIComponent(roomId)}/stop`);
+  const legacyStop = await rawApi(
+    gw.baseUrl,
+    "POST",
+    `/api/v3/rooms/${encodeURIComponent(roomId)}/stop`,
+  );
   assert.equal(legacyStop.status, 200, legacyStop.text);
   assert.equal(legacyStop.json.relayPaused, true);
 
@@ -518,10 +565,6 @@ test("e2e: group rooms chain via v3Client — create/list/get/member/message/mem
   assert.equal(missing.status, 404);
   assert.equal(missing.json.code, "ROOM_NOT_FOUND");
 });
-
-// ---------------------------------------------------------------------------
-// 5. Kanban + task lifecycle (claim → submit → review → freeze → unfreeze)
-// ---------------------------------------------------------------------------
 
 test("e2e: kanban & task chain via v3Client — claim, submit, review, freeze, unfreeze with approval", async (t) => {
   resetClientAuth();
@@ -542,7 +585,13 @@ test("e2e: kanban & task chain via v3Client — claim, submit, review, freeze, u
   assert.equal(t2.status, 201, t2.text);
 
   const board0 = await fetchV3KanbanBoard(opts);
-  assert.deepEqual(Object.keys(board0).sort(), ["archive", "building", "needs_review", "ready", "validating"]);
+  assert.deepEqual(Object.keys(board0).sort(), [
+    "archive",
+    "building",
+    "needs_review",
+    "ready",
+    "validating",
+  ]);
   assert.deepEqual(board0.building.map((x) => x.taskId).sort(), ["task_e2e_1", "task_e2e_2"]);
   assert.equal(board0.ready.length, 0);
 
@@ -559,7 +608,10 @@ test("e2e: kanban & task chain via v3Client — claim, submit, review, freeze, u
   assert.equal(claimed.rowVersion, 2);
 
   const board1 = await fetchV3KanbanBoard(opts);
-  assert.equal(board1.building.some((x) => x.taskId === "task_e2e_1"), true);
+  assert.equal(
+    board1.building.some((x) => x.taskId === "task_e2e_1"),
+    true,
+  );
 
   const submitted = await rawApi(gw.baseUrl, "POST", "/api/v3/tasks/task_e2e_1/submit", {
     body: { workerId: "worker-e2e", submissionId: "sub-e2e-1", summary: "done: all checks green" },
@@ -569,7 +621,10 @@ test("e2e: kanban & task chain via v3Client — claim, submit, review, freeze, u
   assert.equal(submitted.json.task.submission_id, "sub-e2e-1");
 
   const board2 = await fetchV3KanbanBoard(opts);
-  assert.equal(board2.needs_review.some((x) => x.taskId === "task_e2e_1"), true);
+  assert.equal(
+    board2.needs_review.some((x) => x.taskId === "task_e2e_1"),
+    true,
+  );
   const needsReviewItem = board2.needs_review.find((x) => x.taskId === "task_e2e_1");
   assert.equal(needsReviewItem.submissionId, "sub-e2e-1");
 
@@ -589,8 +644,14 @@ test("e2e: kanban & task chain via v3Client — claim, submit, review, freeze, u
   assert.equal(reviewed.submissionId, "sub-e2e-1");
 
   const board3 = await fetchV3KanbanBoard(opts);
-  assert.equal(board3.archive.some((x) => x.taskId === "task_e2e_1"), true);
-  assert.equal(board3.needs_review.some((x) => x.taskId === "task_e2e_1"), false);
+  assert.equal(
+    board3.archive.some((x) => x.taskId === "task_e2e_1"),
+    true,
+  );
+  assert.equal(
+    board3.needs_review.some((x) => x.taskId === "task_e2e_1"),
+    false,
+  );
 
   // Task 2: claim, then 3 attention stalls → frozen (archive column).
   const claimed2 = await claimV3Task("task_e2e_2", "worker-e2e", opts);
@@ -607,17 +668,27 @@ test("e2e: kanban & task chain via v3Client — claim, submit, review, freeze, u
 
   // A pending (not yet allowed) approval cannot unfreeze.
   const pendingApproval = await rawApi(gw.baseUrl, "POST", "/api/v3/approvals", {
-    body: { kind: "task.unfreeze", botKey: "bot_e2e", sourceSessionKey: "sess_unfreeze", taskId: "task_e2e_2", actionPayload: { taskId: "task_e2e_2" } },
+    body: {
+      kind: "task.unfreeze",
+      botKey: "bot_e2e",
+      sourceSessionKey: "sess_unfreeze",
+      taskId: "task_e2e_2",
+      actionPayload: { taskId: "task_e2e_2" },
+    },
   });
   assert.equal(pendingApproval.status, 201, pendingApproval.text);
   await assert.rejects(
     () =>
       unfreezeV3Task(
         "task_e2e_2",
-        { humanActor: { id: "human-e2e", role: "operator" }, approvalId: pendingApproval.json.approvalId },
+        {
+          humanActor: { id: "human-e2e", role: "operator" },
+          approvalId: pendingApproval.json.approvalId,
+        },
         opts,
       ),
-    (err) => err instanceof V3GatewayError && err.status === 409 && err.code === "APPROVAL_NOT_ALLOWED",
+    (err) =>
+      err instanceof V3GatewayError && err.status === 409 && err.code === "APPROVAL_NOT_ALLOWED",
   );
 
   // Allow the approval, then unfreeze with humanActor + approvalId.
@@ -642,13 +713,15 @@ test("e2e: kanban & task chain via v3Client — claim, submit, review, freeze, u
   assert.equal(unfrozen.status, "in_progress");
 
   const boardAfterUnfreeze = await fetchV3KanbanBoard(opts);
-  assert.equal(boardAfterUnfreeze.archive.some((x) => x.taskId === "task_e2e_2"), false);
-  assert.equal(boardAfterUnfreeze.building.some((x) => x.taskId === "task_e2e_2"), true);
+  assert.equal(
+    boardAfterUnfreeze.archive.some((x) => x.taskId === "task_e2e_2"),
+    false,
+  );
+  assert.equal(
+    boardAfterUnfreeze.building.some((x) => x.taskId === "task_e2e_2"),
+    true,
+  );
 });
-
-// ---------------------------------------------------------------------------
-// 6. Memory + Dream chain
-// ---------------------------------------------------------------------------
 
 test("e2e: memory & dream chain via v3Client — facts alias, proposals, decide, dream consolidation", async (t) => {
   resetClientAuth();
@@ -681,7 +754,11 @@ test("e2e: memory & dream chain via v3Client — facts alias, proposals, decide,
   assert.equal(facts0[0].namespace, ns);
   assert.ok(facts0[0].updatedAtMs > 0, "updatedAtMs must be populated for the client");
 
-  const legacyActive = await rawApi(gw.baseUrl, "GET", `/api/v3/memory/active?namespace=${encodeURIComponent(ns)}`);
+  const legacyActive = await rawApi(
+    gw.baseUrl,
+    "GET",
+    `/api/v3/memory/active?namespace=${encodeURIComponent(ns)}`,
+  );
   assert.equal(legacyActive.status, 200, legacyActive.text);
   assert.equal(legacyActive.json.facts.length, 1);
   assert.equal(legacyActive.json.facts[0].factId, factId);
@@ -771,11 +848,7 @@ test("e2e: memory & dream chain via v3Client — facts alias, proposals, decide,
   assert.equal(badTrigger.json.code, "DREAM_INVALID_TRIGGER");
 });
 
-// ---------------------------------------------------------------------------
-// 7. Agent card + metrics + clean shutdown
-// ---------------------------------------------------------------------------
-
-test("e2e: agent-card, /api/v3/metrics (agentPool + snapshot), and clean close with open SSE", async (t) => {
+test("e2e: agent-card, /api/v3/metrics (agentPool + snapshot), and clean close with open SSE", async () => {
   resetClientAuth();
   // Dedicated server (not auto-closed by helper) so we can observe shutdown semantics.
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-v3-e2e-shutdown-"));
@@ -806,19 +879,30 @@ test("e2e: agent-card, /api/v3/metrics (agentPool + snapshot), and clean close w
     assert.ok(sync?.twoPhaseReporter, "twoPhaseReporter must be mounted");
     assert.ok(sync?.mcpPool, "mcpPool must be mounted");
 
-    sync.agentPool.recordMetric("http://mock.local/v1/chat/completions", { ttftMs: 85, totalMs: 420, ok: true });
+    sync.agentPool.recordMetric("http://mock.local/v1/chat/completions", {
+      ttftMs: 85,
+      totalMs: 420,
+      ok: true,
+    });
 
     const metrics0 = await rawApi(baseUrl, "GET", "/api/v3/metrics");
     assert.equal(metrics0.status, 200, metrics0.text);
     assert.equal(metrics0.json.ok, true);
     assert.equal(metrics0.json.metrics.agentPool.total.count, 1);
-    assert.equal(metrics0.json.metrics.agentPool["http://mock.local/v1/chat/completions"].p50Ms, 420);
+    assert.equal(
+      metrics0.json.metrics.agentPool["http://mock.local/v1/chat/completions"].p50Ms,
+      420,
+    );
     assert.equal(metrics0.json.metrics.agentPool.total.successRate, 1);
     assert.equal(metrics0.json.metrics.metrics.mcpPoolSize, 0);
     assert.ok(metrics0.json.counts && typeof metrics0.json.counts.approvals === "number");
 
     // The router delta endpoint is also live with the bound message store.
-    const delta = await rawApi(baseUrl, "GET", "/api/v3/bots/bot_metrics/messages/delta?afterSeq=0");
+    const delta = await rawApi(
+      baseUrl,
+      "GET",
+      "/api/v3/bots/bot_metrics/messages/delta?afterSeq=0",
+    );
     assert.equal(delta.status, 200, delta.text);
     assert.equal(delta.json.latestSeq, 0);
 
@@ -851,7 +935,11 @@ test("e2e: agent-card, /api/v3/metrics (agentPool + snapshot), and clean close w
       3_000,
       "timeout",
     );
-    assert.equal(closeResult, "closed", "server.close() must resolve promptly even with an open v3 SSE client");
+    assert.equal(
+      closeResult,
+      "closed",
+      "server.close() must resolve promptly even with an open v3 SSE client",
+    );
     assert.equal(server.listening, false);
 
     // The tracked SSE client was terminated by v3Runtime.close().

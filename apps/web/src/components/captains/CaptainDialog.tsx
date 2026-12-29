@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 import { useAtomValue } from "@effect/atom-react";
 import {
   clampManagedRuntimeMode,
@@ -35,12 +36,7 @@ import { Label } from "../ui/label";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Textarea } from "../ui/textarea";
 import { captainDefaultModel, isDisallowedBotModel } from "./defaultModel";
-import {
-  type Captain,
-  cleanLabel,
-  type CaptainLook,
-  MAX_ROLE_LENGTH,
-} from "./captains.logic";
+import { type Captain, cleanLabel, type CaptainLook, MAX_ROLE_LENGTH } from "./captains.logic";
 import { PixelAvatar, spriteFor } from "./PixelAvatar";
 import {
   isRoutineValid,
@@ -115,11 +111,10 @@ function LookPicker(props: { look: CaptainLook; onChange: (look: CaptainLook) =>
             <button
               key={icon}
               type="button"
-              title={`头像 ${index + 1}`}
               aria-label={`头像 ${index + 1}`}
               aria-pressed={chosen === icon}
               onClick={() => onChange({ ...look, name: icon })}
-              className="cursor-pointer rounded-lg p-1 hover:bg-accent aria-pressed:bg-accent aria-pressed:ring-1 aria-pressed:ring-foreground/30"
+              className="cursor-pointer rounded-lg p-1 hover:bg-accent aria-pressed:bg-accent aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-foreground/30"
             >
               <PixelAvatar look={{ name: icon, color: look.color }} className="size-7" />
             </button>
@@ -130,7 +125,6 @@ function LookPicker(props: { look: CaptainLook; onChange: (look: CaptainLook) =>
             <button
               key={color}
               type="button"
-              title={`配色 ${index + 1}`}
               aria-label={`配色 ${index + 1}`}
               aria-pressed={chosenPalette === palette}
               onClick={() => onChange({ ...look, color })}
@@ -346,7 +340,7 @@ export function CaptainDialog(props: {
                       type="button"
                       aria-pressed={job === starter.job}
                       onClick={() => startFrom(starter)}
-                      className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-border py-1 ps-1.5 pe-2.5 text-xs outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring aria-pressed:border-foreground/40 aria-pressed:bg-accent"
+                      className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-border py-1 ps-1.5 pe-2.5 text-xs outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring aria-pressed:border-foreground/40 aria-pressed:bg-accent"
                     >
                       <PixelAvatar look={starter.look} className="size-5" />
                       {starter.label}
@@ -442,7 +436,9 @@ export function CaptainDialog(props: {
                         onValueChange={(next) => setProjectId(next ?? NO_PROJECT)}
                       >
                         <SelectTrigger id="captain-project">
-                          <SelectValue>{project?.title ?? "不绑定项目，使用独立文件夹"}</SelectValue>
+                          <SelectValue>
+                            {project?.title ?? "不绑定项目，使用独立文件夹"}
+                          </SelectValue>
                         </SelectTrigger>
                         <SelectPopup>
                           <SelectItem value={NO_PROJECT} disabled={!canSkipProject}>
@@ -490,9 +486,7 @@ export function CaptainDialog(props: {
                         />
                       </div>
                     ) : (
-                      <p className="text-destructive text-sm">
-                        这台机器暂无已登录的模型服务。
-                      </p>
+                      <p className="text-destructive text-sm">这台机器暂无已登录的模型服务。</p>
                     )}
                   </Field>
                   <Field label="定时任务" htmlFor="captain-routine">
@@ -532,7 +526,8 @@ export function CaptainDialog(props: {
                 </p>
               ) : isNew && environment && !settings.threadGroupsEnabled ? (
                 <p className="text-muted-foreground text-xs">
-                  这会在 {environment.label} 开启线程分组（设置 → 实验功能），让 Bot 的会话归在一起。
+                  这会在 {environment.label} 开启线程分组（设置 → 实验功能），让 Bot
+                  的会话归在一起。
                 </p>
               ) : null}
             </fieldset>

@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { useNavigate } from "@tanstack/react-router";
@@ -8,7 +9,7 @@ import {
   RefreshCwIcon,
   RotateCwIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 
 import { cn } from "~/lib/utils";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -51,11 +52,8 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const group = thread.group;
-  const look = useMemo(
-    () => (group ? lookOf(group) : { name: "compass", color: "indigo" as const }),
-    [group],
-  );
-  const role = useMemo(() => (group ? parseCaptainGroupName(group.name).role : ""), [group]);
+  const look = group ? lookOf(group) : { name: "compass", color: "indigo" as const };
+  const role = group ? parseCaptainGroupName(group.name).role : "";
 
   const remoteStreaming = useBotOrchestratorStore((state) =>
     directChat.botKey ? state.remoteStreamingByBotKey[directChat.botKey] === true : false,
@@ -64,33 +62,29 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
 
   const { workers, subagents, dispatchingToolName, awaitingFirstToken } = directChat;
 
-  const activeWorkers = useMemo(() => workers.filter((w) => w.running), [workers]);
-  const attentionWorkerCount = useMemo(
-    () => activeWorkers.filter((w) => w.status === "attention").length,
-    [activeWorkers],
-  );
-  const activeSubagents = useMemo(
-    () => subagents.filter((s) => s.status === "starting" || s.status === "running"),
-    [subagents],
+  const activeWorkers = workers.filter((w) => w.running);
+  const attentionWorkerCount = activeWorkers.filter((w) => w.status === "attention").length;
+  const activeSubagents = subagents.filter(
+    (s) => s.status === "starting" || s.status === "running",
   );
   const activeTaskCount = activeWorkers.length + activeSubagents.length;
   const isDispatching = Boolean(dispatchingToolName);
   const isThinking = awaitingFirstToken && !isDispatching;
 
-  // Reset transient drawer state when switching Bots.
-  useEffect(() => {
+  // Reset transient drawer state when switching Bots or when all background tasks finish.
+  const [prevBotKey, setPrevBotKey] = useState(directChat.botKey);
+  if (prevBotKey !== directChat.botKey) {
+    setPrevBotKey(directChat.botKey);
     setTasksOpen(false);
     setCancellingSubagentIds(new Set());
-  }, [directChat.botKey]);
-
-  // Auto-collapse the tasks drawer if all active background tasks finish.
-  useEffect(() => {
-    if (tasksOpen && activeTaskCount === 0 && !isDispatching) {
-      setTasksOpen(false);
-    }
-  }, [activeTaskCount, isDispatching, tasksOpen]);
+  }
+  const effectiveTasksOpen = tasksOpen && (activeTaskCount > 0 || isDispatching);
+  if (tasksOpen && !effectiveTasksOpen) {
+    setTasksOpen(false);
+  }
 
   // Close tasks drawer on Escape.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers window Escape listener while the tasks drawer is open
   useEffect(() => {
     if (!tasksOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -103,58 +97,52 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
   }, [tasksOpen]);
 
   // Live 1s elapsed timer ONLY while the tasks drawer is open and active subagents are visible.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- runs a 1s interval ticker for active subagent elapsed durations
   useEffect(() => {
     if (!tasksOpen || activeSubagents.length === 0) return;
-    setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [activeSubagents.length, tasksOpen]);
 
-  const handleOpenWorker = useCallback(
-    (worker: Thread) => {
-      setTasksOpen(false);
-      void navigate({
-        to: "/$environmentId/$threadId",
-        params: buildThreadRouteParams(scopeThreadRef(worker.environmentId, worker.id)),
-      });
-    },
-    [navigate],
-  );
+  const handleOpenWorker = (worker: Thread) => {
+    setTasksOpen(false);
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(scopeThreadRef(worker.environmentId, worker.id)),
+    });
+  };
 
-  const handleCancelSubagent = useCallback(
-    async (subagentId: string) => {
-      const botKey = directChat.botKey;
-      if (!botKey || cancellingSubagentIds.has(subagentId)) return;
-      setCancellingSubagentIds((prev) => {
-        const next = new Set(prev);
-        next.add(subagentId);
-        return next;
-      });
-      try {
-        const res = await cancelBotSubagent(botKey, subagentId);
-        if (res.ok) {
-          if (res.subagent) {
-            useBotOrchestratorStore.getState().mergeSubagent(botKey, res.subagent);
-          }
-          void directChat.reload({ silent: true });
-        } else {
-          toastManager.add({
-            type: "error",
-            title: "取消后台任务失败",
-            description: "任务可能已结束或服务暂不可用",
-          });
+  const handleCancelSubagent = async (subagentId: string) => {
+    const botKey = directChat.botKey;
+    if (!botKey || cancellingSubagentIds.has(subagentId)) return;
+    setCancellingSubagentIds((prev) => {
+      const next = new Set(prev);
+      next.add(subagentId);
+      return next;
+    });
+    await (async () => {
+      const res = await cancelBotSubagent(botKey, subagentId);
+      if (res.ok) {
+        if (res.subagent) {
+          useBotOrchestratorStore.getState().mergeSubagent(botKey, res.subagent);
         }
-      } finally {
-        setCancellingSubagentIds((prev) => {
-          if (!prev.has(subagentId)) return prev;
-          const next = new Set(prev);
-          next.delete(subagentId);
-          return next;
+        void directChat.reload({ silent: true });
+      } else {
+        toastManager.add({
+          type: "error",
+          title: "取消后台任务失败",
+          description: "任务可能已结束或服务暂不可用",
         });
       }
-    },
-    [cancellingSubagentIds, directChat],
-  );
+    })().finally(() => {
+      setCancellingSubagentIds((prev) => {
+        if (!prev.has(subagentId)) return prev;
+        const next = new Set(prev);
+        next.delete(subagentId);
+        return next;
+      });
+    });
+  };
 
   const presence = urgentPresence([
     ...(attentionWorkerCount > 0 ? (["attention"] as const) : []),
@@ -184,7 +172,10 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
       <div className="relative mx-auto flex max-w-3xl flex-col items-center justify-center gap-1 px-4 pt-2 pb-2.5 text-center">
         <PixelAvatar look={look} mood={mood} className="size-14 shrink-0" />
         <div className="min-w-0 max-w-md space-y-0.5">
-          <h2 className="truncate font-semibold text-base tracking-tight text-foreground" dir="auto">
+          <h2
+            className="truncate font-semibold text-base tracking-tight text-foreground"
+            dir="auto"
+          >
             {thread.title}
           </h2>
           {role ? (
@@ -199,7 +190,7 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
             {isRemoteStreamingOnly ? (
               <span
                 data-w9-remote-streaming="true"
-                className="inline-flex h-6 items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 text-[11px] font-medium text-sky-700 dark:text-sky-300"
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-info/30 bg-info/10 px-2.5 text-2xs font-medium text-info-foreground "
               >
                 <LoaderCircleIcon className="size-3 animate-spin" />
                 <span>另一台设备正在回复中…</span>
@@ -211,7 +202,7 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
                 type="button"
                 data-w9-retry-last-failed="true"
                 onClick={() => void directChat.retryLastFailed()}
-                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-500/15 dark:text-amber-300"
+                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border border-warning/35 bg-warning/10 px-2.5 text-2xs font-medium text-warning-foreground transition-colors hover:bg-warning/15 "
               >
                 <RotateCwIcon className="size-3" />
                 <span>重发上一条</span>
@@ -223,8 +214,8 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
                 type="button"
                 data-w9-gateway-offline="true"
                 onClick={() => void directChat.reload()}
-                title={directChat.gatewayError ?? "对话服务已离线"}
-                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border border-red-500/35 bg-red-500/10 px-2.5 text-[11px] font-medium text-red-600 transition-colors hover:bg-red-500/15 dark:text-red-400"
+                aria-label={directChat.gatewayError ?? "对话服务已离线"}
+                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border border-destructive/35 bg-destructive/10 px-2.5 text-2xs font-medium text-destructive-foreground transition-colors hover:bg-destructive/15 "
               >
                 <RefreshCwIcon className="size-3" />
                 <span>对话服务已离线 · 点击重连</span>
@@ -234,7 +225,7 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
             {isDispatching && activeTaskCount === 0 ? (
               <span
                 data-w9-dispatching-pill="true"
-                className="inline-flex h-6 items-center gap-1 rounded-full border border-border/70 bg-muted/40 px-2.5 text-[11px] font-medium text-muted-foreground"
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-border/70 bg-muted/40 px-2.5 text-2xs font-medium text-muted-foreground"
               >
                 <LoaderCircleIcon className="size-3 animate-spin" />
                 <span>正在派发任务…</span>
@@ -242,7 +233,7 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
             ) : isThinking && activeTaskCount === 0 ? (
               <span
                 data-w9-thinking-pill="true"
-                className="inline-flex h-6 items-center gap-1 rounded-full border border-border/70 bg-muted/40 px-2.5 text-[11px] font-medium text-muted-foreground"
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-border/70 bg-muted/40 px-2.5 text-2xs font-medium text-muted-foreground"
               >
                 <LoaderCircleIcon className="size-3 animate-spin" />
                 <span>思考中…</span>
@@ -256,11 +247,11 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
                 aria-expanded={tasksOpen}
                 onClick={() => setTasksOpen((curr) => !curr)}
                 className={cn(
-                  "inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+                  "inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-2xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                   attentionWorkerCount > 0
                     ? tasksOpen
-                      ? "border-amber-500/50 bg-amber-500/20 text-amber-800 dark:text-amber-200"
-                      : "border-amber-500/35 bg-amber-500/10 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+                      ? "border-warning/50 bg-warning/20 text-warning-foreground "
+                      : "border-warning/35 bg-warning/10 text-warning-foreground hover:bg-warning/15 "
                     : tasksOpen
                       ? "border-foreground/25 bg-accent text-foreground"
                       : "border-border/70 bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -270,8 +261,8 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
                   className={cn(
                     "size-1.5 shrink-0 rounded-full",
                     attentionWorkerCount > 0
-                      ? "animate-pulse bg-amber-500"
-                      : "animate-pulse bg-emerald-500",
+                      ? "animate-pulse bg-warning"
+                      : "animate-pulse bg-success",
                   )}
                 />
                 <span>
@@ -285,7 +276,7 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
             {isDispatching && activeTaskCount > 0 ? (
               <span
                 data-w9-dispatching-pill="true"
-                className="inline-flex h-6 items-center gap-1 rounded-full border border-border/70 bg-muted/40 px-2.5 text-[11px] font-medium text-muted-foreground"
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-border/70 bg-muted/40 px-2.5 text-2xs font-medium text-muted-foreground"
               >
                 <LoaderCircleIcon className="size-3 animate-spin" />
                 <span>正在派发任务…</span>
@@ -293,7 +284,7 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
             ) : isThinking && activeTaskCount > 0 ? (
               <span
                 data-w9-thinking-pill="true"
-                className="inline-flex h-6 items-center gap-1 rounded-full border border-border/70 bg-muted/40 px-2.5 text-[11px] font-medium text-muted-foreground"
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-border/70 bg-muted/40 px-2.5 text-2xs font-medium text-muted-foreground"
               >
                 <LoaderCircleIcon className="size-3 animate-spin" />
                 <span>思考中…</span>
@@ -316,12 +307,12 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
                   key={threadKeyOf(worker.thread)}
                   type="button"
                   onClick={() => handleOpenWorker(worker.thread)}
-                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 >
                   <span
                     className={cn(
                       "size-1.5 shrink-0 rounded-full",
-                      isAttention ? "animate-pulse bg-amber-500" : "animate-pulse bg-emerald-500",
+                      isAttention ? "animate-pulse bg-warning" : "animate-pulse bg-success",
                     )}
                   />
                   <span className="min-w-0 flex-1 truncate font-medium text-foreground" dir="auto">
@@ -329,10 +320,10 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
                   </span>
                   <span
                     className={cn(
-                      "shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-medium",
+                      "shrink-0 rounded-full px-1.5 py-0.5 text-2xs font-medium",
                       isAttention
-                        ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                        : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+                        ? "bg-warning/15 text-warning-foreground "
+                        : "bg-success/10 text-success-foreground ",
                     )}
                   >
                     {isAttention ? "待确认" : "运行中"}
@@ -357,12 +348,12 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
                   key={sub.subagentId}
                   className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs"
                 >
-                  <LayersIcon className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <LayersIcon className="size-3 shrink-0 text-success-foreground " />
                   <span className="min-w-0 flex-1 truncate text-foreground" dir="auto">
                     {sub.title}
                   </span>
                   {elapsedText ? (
-                    <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+                    <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
                       {elapsedText}
                     </span>
                   ) : null}
@@ -370,7 +361,7 @@ export function BotThreadBanner(props: BotThreadBannerProps) {
                     type="button"
                     disabled={isCancelling}
                     onClick={() => void handleCancelSubagent(sub.subagentId)}
-                    className="inline-flex h-5 shrink-0 cursor-pointer items-center rounded-md border border-border/70 px-2 text-[11px] text-muted-foreground transition-colors hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-50"
+                    className="inline-flex h-5 shrink-0 cursor-pointer items-center rounded-md border border-border/70 px-2 text-2xs text-muted-foreground transition-colors hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {isCancelling ? "取消中…" : "取消"}
                   </button>

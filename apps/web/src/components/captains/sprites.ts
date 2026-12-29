@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 import type { ProjectIconColor } from "@t3tools/contracts";
 
 import {
@@ -20,7 +21,7 @@ export interface Sprite {
 export const SPRITES: ReadonlyArray<Sprite> = [
   { icon: "compass", label: "Starry Cloud", shape: "cloud", face: "starry" },
   { icon: "shield", label: "Cool Squircle", shape: "squircle", face: "cool" },
-  { icon: "sparkles", label: "Wink Pebble", shape: "pebble", face: "wink" },
+  { icon: "sun", label: "Wink Pebble", shape: "pebble", face: "wink" },
   { icon: "activity", label: "Smirk Circle", shape: "circle", face: "smirk" },
   { icon: "bot", label: "Giddy Squircle", shape: "squircle", face: "giddy" },
   { icon: "cat", label: "Blush Cloud", shape: "cloud", face: "blush" },

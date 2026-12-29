@@ -49,10 +49,7 @@ const inFlightWarmByKey = new Map<string, InFlightWarmEntry>();
 const inFlightReadByKey = new Map<string, InFlightReadEntry>();
 const latestWriteSeqByKey = new Map<string, number>();
 
-export function claimNextCacheWriteSeq(
-  seqByKey: Map<string, number>,
-  key: string,
-): number {
+export function claimNextCacheWriteSeq(seqByKey: Map<string, number>, key: string): number {
   const next = (seqByKey.get(key) ?? 0) + 1;
   seqByKey.set(key, next);
   return next;
@@ -235,8 +232,7 @@ function inspectVisiblePreview(threadRef: ScopedThreadRef): VisiblePreviewInspec
     ? (panelState.surfaces.find((s) => s.id === panelState.activeSurfaceId) ?? null)
     : null;
   const previewState = readThreadPreviewState(threadRef);
-  const panelSide =
-    document.documentElement.dataset.t3PanelsSwapped === "true" ? "左侧" : "右侧";
+  const panelSide = document.documentElement.dataset.t3PanelsSwapped === "true" ? "左侧" : "右侧";
 
   const activePreviewTabId =
     activeSurface?.kind === "preview"
@@ -289,7 +285,7 @@ function inspectVisiblePreview(threadRef: ScopedThreadRef): VisiblePreviewInspec
   };
 }
 
-export function shouldAttachVisualScreenshot(
+function shouldAttachVisualScreenshot(
   runtimeTabId: string | null,
   textLength: number,
   userPromptText: string,
@@ -317,11 +313,7 @@ export function resolveLiveScreenshotNeed(input: {
   if (!input.runtimeTabId) return false;
   if (input.forceScreenshot === false) return false;
   if (input.forceScreenshot === true) return true;
-  return shouldAttachVisualScreenshot(
-    input.runtimeTabId,
-    input.textLength,
-    input.userPromptText,
-  );
+  return shouldAttachVisualScreenshot(input.runtimeTabId, input.textLength, input.userPromptText);
 }
 
 /**
@@ -683,13 +675,7 @@ export function warmLiveBrowserContextCache(
   return task;
 }
 
-/**
- * Reads live context from T3 Code's open built-in Preview Browser panel beside the Bot chat:
- * - Instant DOM text, URL, title, selected text, and open tabs (~15ms, read-only)
- * - Optional transient viewport screenshot (~120ms) when the user asks about the open page/visuals
- *   or when the page has minimal text (image/meme/chart/PDF/app).
- * Deduplicates concurrent reads per thread and guards cache write-backs with sequence numbers.
- */
+/** Reads live context from T3 Code's open built-in Preview Browser panel beside the Bot chat: */
 export function readLiveOpenBrowserContext(
   threadRef: ScopedThreadRef,
   userPromptText: string,

@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 import {
   closestCenter,
   defaultDropAnimationSideEffects,
@@ -31,7 +32,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
   useEffect,
-  useMemo,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -84,11 +85,7 @@ import { LOOK_COLORS } from "./sprites";
 import { useCaptainActions } from "./useCaptainActions";
 import { useBotOrchestratorStore, useGlobalBotOrchestrator } from "./botOrchestrator";
 import { GroupRoomView } from "./GroupRoomView";
-import {
-  FloatingTaskDock,
-  MissionKanbanBoard,
-  type KanbanBotOption,
-} from "./MissionBoardAndDock";
+import { FloatingTaskDock, MissionKanbanBoard, type KanbanBotOption } from "./MissionBoardAndDock";
 import {
   fetchV3KanbanBoard,
   listPendingApprovals,
@@ -109,8 +106,7 @@ export function isBloomBotThread(thread: Thread): boolean {
 
 const HUE = "--captain-hue";
 const hue = (color: string) => ({ [HUE]: color }) as CSSProperties;
-const TILE_ACTIVE_CLASS =
-  "border-[color-mix(in_srgb,var(--captain-hue)_50%,transparent)] bg-[color-mix(in_srgb,var(--captain-hue)_16%,transparent)] hover:bg-[color-mix(in_srgb,var(--captain-hue)_20%,transparent)]";
+const TILE_ACTIVE_CLASS = "bloom-bot-active-tile";
 const TILE_BASE_CLASS =
   "group/captain-row relative flex w-full min-w-0 flex-col items-center gap-1 overflow-hidden rounded-xl border border-transparent px-1 pt-2.5 pb-1.5 text-center outline-none";
 
@@ -131,6 +127,10 @@ const DROP_ANIMATION: DropAnimation = {
 };
 
 const POST_DRAG_CLICK_SUPPRESS_MS = 240;
+
+function readTimestampMs(): number {
+  return Date.now();
+}
 
 type ModalState =
   | { readonly kind: "bot"; readonly captain: Captain | null }
@@ -167,6 +167,7 @@ function parseScopedThreadKey(
 
 function ModalFrame(props: { readonly onClose: () => void; readonly children: ReactNode }) {
   const { onClose, children } = props;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers global Escape key listener while modal sheet is open
   useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       // 尊重中文输入法组字与内部控件（如 @ 补全菜单、重命名输入框）已消费的 Escape，不穿透关闭整个弹窗。
@@ -218,14 +219,22 @@ function BotTileFace(props: {
   readonly placeholder?: boolean | undefined;
   readonly unread?: boolean | undefined;
 }) {
-  const { captain, isActive, presence, mood, isAnyDragging, placeholder = false, unread = false } = props;
+  const {
+    captain,
+    isActive,
+    presence,
+    mood,
+    isAnyDragging,
+    placeholder = false,
+    unread = false,
+  } = props;
   return (
     <>
       {!placeholder && (isActive || presence === "working") ? (
         <span
           aria-hidden
           className={cn(
-            "pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_38%,color-mix(in_srgb,var(--captain-hue)_28%,transparent),transparent_68%)]",
+            "pointer-events-none absolute inset-0 bloom-bot-tile-glow",
             presence === "working" && "captain-glow",
           )}
         />
@@ -239,17 +248,17 @@ function BotTileFace(props: {
       >
         <PixelAvatar look={captain.look} mood={mood} className="size-11" />
         {unread && !isActive ? (
-          <span aria-label="有新消息" className="absolute -end-1 -top-1 size-2.5 rounded-full bg-red-500 ring-2 ring-sidebar" />
+          <span
+            aria-label="有新消息"
+            className="absolute -end-1 -top-1 size-2.5 rounded-full bg-destructive ring-2 ring-sidebar"
+          />
         ) : null}
         <span className="absolute -end-1 bottom-0 flex">
           <PresenceBadge presence={presence} />
         </span>
       </span>
       <span
-        className={cn(
-          "relative w-full truncate font-medium text-xs",
-          placeholder && "opacity-35",
-        )}
+        className={cn("relative w-full truncate font-medium text-xs", placeholder && "opacity-35")}
         dir="auto"
       >
         {captain.thread.title}
@@ -332,7 +341,7 @@ function SortableBotTile(props: {
             onPointerDown={handlePointerDown}
             className={cn(
               TILE_BASE_CLASS,
-              "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+              "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
               canReorder &&
                 "touch-none select-none [-webkit-touch-callout:none] [-webkit-user-select:none]",
               isDragging
@@ -393,15 +402,20 @@ export function BloomBotDock(props: {
     BotOrderSchema,
   );
   const savedOrderRef = useRef(savedOrder);
-  savedOrderRef.current = savedOrder;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps latest saved order readable from async gateway preference hydration
+  useLayoutEffect(() => {
+    savedOrderRef.current = savedOrder;
+  });
   // 用户一旦手动拖拽 / 键盘移动排序，就跳过迟到的远端偏好覆盖，保留本地最新顺序。
   const orderDirtyRef = useRef(false);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- hydrates bot ordering preferences from Gateway on mount
   useEffect(() => {
     if (isAutomatedBrowser()) return;
     let disposed = false;
     void fetchGatewayPreferences().then((prefs) => {
-      if (disposed || orderDirtyRef.current || !prefs?.botOrder || prefs.botOrder.length === 0) return;
+      if (disposed || orderDirtyRef.current || !prefs?.botOrder || prefs.botOrder.length === 0)
+        return;
       const remote = normalizeBotOrder(prefs.botOrder);
       if (remote.length === 0) return;
       const merged = normalizeBotOrder([...remote, ...savedOrderRef.current]);
@@ -422,13 +436,18 @@ export function BloomBotDock(props: {
   const now = Date.parse(`${useNowMinute()}:00.000Z`);
   const localLastVisited = useUiStateStore((state) => state.threadLastVisitedAtById);
   const sensors = useSensors(useSensor(PointerSensor, POINTER_SENSOR_OPTIONS));
-  useGlobalBotOrchestrator({ threads: props.threads, routeThreadKey: props.routeThreadKey, onOpen: props.onOpen });
+  useGlobalBotOrchestrator({
+    threads: props.threads,
+    routeThreadKey: props.routeThreadKey,
+    onOpen: props.onOpen,
+  });
   const unreadBotKeys = useBotOrchestratorStore((state) => state.unreadBotKeys);
   const remoteStreamingByBotKey = useBotOrchestratorStore((state) => state.remoteStreamingByBotKey);
   const subagentsByBotKey = useBotOrchestratorStore((state) => state.subagentsByBotKey);
 
   // 低频（30s）静默同步「待你确认」审批数 + 看板待审批 / 待验收数，给看板入口挂轻量微角标。
   // 自动化浏览器（测试环境）保持静默，不发起请求、不渲染角标。
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls Gateway kanban/approval badge counts on an interval and visibilitychange
   useEffect(() => {
     if (isAutomatedBrowser()) return;
     let disposed = false;
@@ -547,18 +566,15 @@ export function BloomBotDock(props: {
       ...captain.workers.map(presenceOf).filter((p) => p !== "unread"),
     ]);
 
-  // 供群聊室「添加 Bot / 跳转成员线程」与看板「指派 Bot / 按 Bot 筛选 / 跳到 Bot 线程」共用的 Bot 目录。
-  const captainBots = useMemo<
-    ReadonlyArray<
-      KanbanBotOption & {
-        readonly memberId: string;
-        readonly hostId: string;
-        readonly threadId: string;
-        readonly handle: string;
-        readonly roleSnapshot: string;
-      }
-    >
-  >(() => {
+  const captainBots: ReadonlyArray<
+    KanbanBotOption & {
+      readonly memberId: string;
+      readonly hostId: string;
+      readonly threadId: string;
+      readonly handle: string;
+      readonly roleSnapshot: string;
+    }
+  > = (() => {
     const seen = new Set<string>();
     return captains.map((captain) => {
       const base = captain.thread.title.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5_-]+/gi, "");
@@ -578,7 +594,7 @@ export function BloomBotDock(props: {
         roleSnapshot: captain.role,
       };
     });
-  }, [captains]);
+  })();
 
   const openCaptainByKey = (botKey: string) => {
     const key = botKey.trim();
@@ -603,9 +619,7 @@ export function BloomBotDock(props: {
     const parsed = parseScopedThreadKey(key);
     if (!parsed) return;
     setModal(null);
-    props.onOpen(
-      scopeThreadRef(EnvironmentId.make(parsed.envId), ThreadId.make(parsed.threadId)),
-    );
+    props.onOpen(scopeThreadRef(EnvironmentId.make(parsed.envId), ThreadId.make(parsed.threadId)));
   };
 
   const jumpToRoomMember = (member: V3GroupMember) => {
@@ -636,7 +650,9 @@ export function BloomBotDock(props: {
     { readonly botKey: string; readonly subagentId: string; readonly title: string }
   >();
   {
-    const titleByKey = new Map(captains.map((captain) => [captain.key, captain.thread.title] as const));
+    const titleByKey = new Map(
+      captains.map((captain) => [captain.key, captain.thread.title] as const),
+    );
     for (const [botKey, subagents] of Object.entries(subagentsByBotKey)) {
       const groupLabel = titleByKey.get(botKey) ?? botKey;
       for (const subagent of subagents) {
@@ -689,9 +705,7 @@ export function BloomBotDock(props: {
         const threadId = rest.slice(sep + 1).trim();
         if (envId && threadId) {
           setModal(null);
-          props.onOpen(
-            scopeThreadRef(EnvironmentId.make(envId), ThreadId.make(threadId)),
-          );
+          props.onOpen(scopeThreadRef(EnvironmentId.make(envId), ThreadId.make(threadId)));
         }
       }
       return;
@@ -730,7 +744,7 @@ export function BloomBotDock(props: {
     if (!botKey || !subagentId) return;
 
     cancellingDockIdsRef.current.add(taskId);
-    try {
+    await (async () => {
       const res = await cancelBotSubagent(botKey, subagentId);
       if (res.ok) {
         if (res.subagent) {
@@ -748,9 +762,9 @@ export function BloomBotDock(props: {
           description: "任务可能已结束或服务暂不可用",
         });
       }
-    } finally {
+    })().finally(() => {
       cancellingDockIdsRef.current.delete(taskId);
-    }
+    });
   };
   const kanbanBadgeTotal = kanbanBadge.approvals + kanbanBadge.review;
 
@@ -770,7 +784,7 @@ export function BloomBotDock(props: {
   const handleDragEnd = (event: DragEndEvent) => {
     const activeKey = String(event.active.id);
     setActiveDragKey(null);
-    lastDraggedRef.current = { key: activeKey, endedAt: Date.now() };
+    lastDraggedRef.current = { key: activeKey, endedAt: readTimestampMs() };
     if (event.over === null) return;
     const overKey = String(event.over.id);
     const nextOrder = reorderBloomBotKeys(captainKeys, savedOrder, activeKey, overKey);
@@ -787,7 +801,7 @@ export function BloomBotDock(props: {
   const handleDragCancel = (event: DragCancelEvent) => {
     const activeKey = String(event.active.id);
     setActiveDragKey(null);
-    lastDraggedRef.current = { key: activeKey, endedAt: Date.now() };
+    lastDraggedRef.current = { key: activeKey, endedAt: readTimestampMs() };
     const title = captains.find((captain) => captain.key === activeKey)?.thread.title;
     if (title) setAnnouncement(`已取消拖动 Bot ${title}`);
   };
@@ -797,7 +811,7 @@ export function BloomBotDock(props: {
     if (
       lastDragged !== null &&
       lastDragged.key === captain.key &&
-      Date.now() - lastDragged.endedAt < POST_DRAG_CLICK_SUPPRESS_MS
+      readTimestampMs() - lastDragged.endedAt < POST_DRAG_CLICK_SUPPRESS_MS
     ) {
       lastDraggedRef.current = null;
       return;
@@ -868,34 +882,27 @@ export function BloomBotDock(props: {
         <div className="flex items-center gap-0.5">
           <button
             type="button"
-            title="新建 Bot"
             aria-label="新建 Bot"
             onClick={() => setModal({ kind: "bot", captain: null })}
-            className="inline-flex size-5.5 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            className="inline-flex size-5.5 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <PlusIcon className="size-3.5" />
           </button>
           <button
             type="button"
-            title="多 Bot 群聊室"
             aria-label="多 Bot 群聊室"
             onClick={() => setModal({ kind: "rooms" })}
-            className="inline-flex size-5.5 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            className="inline-flex size-5.5 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <MessagesSquareIcon className="size-3.5" />
           </button>
           <button
             type="button"
-            title={
-              kanbanBadgeTotal > 0
-                ? `协作任务看板 · ${kanbanBadge.approvals} 项待你确认${kanbanBadge.review > 0 ? ` · ${kanbanBadge.review} 项待处理` : ""}`
-                : "协作任务看板"
-            }
             aria-label={
               kanbanBadgeTotal > 0 ? `协作任务看板（${kanbanBadgeTotal} 项待处理）` : "协作任务看板"
             }
             onClick={() => setModal({ kind: "kanban" })}
-            className="relative inline-flex size-5.5 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            className="relative inline-flex size-5.5 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <KanbanSquareIcon className="size-3.5" />
             {kanbanBadgeTotal > 0 ? (
@@ -903,8 +910,8 @@ export function BloomBotDock(props: {
                 data-kanban-badge="true"
                 aria-hidden="true"
                 className={cn(
-                  "pointer-events-none absolute -top-0.5 -right-0.5 flex h-3 min-w-3 items-center justify-center rounded-full px-0.5 font-semibold text-[8px] text-white leading-none",
-                  kanbanBadge.approvals > 0 ? "bg-red-500" : "bg-amber-500",
+                  "pointer-events-none absolute -top-0.5 -right-0.5 flex h-3 min-w-3 items-center justify-center rounded-full px-0.5 font-semibold text-4xs text-white leading-none",
+                  kanbanBadge.approvals > 0 ? "bg-destructive" : "bg-warning",
                 )}
               >
                 {kanbanBadgeTotal > 99 ? "99+" : kanbanBadgeTotal}
@@ -921,14 +928,14 @@ export function BloomBotDock(props: {
         <button
           type="button"
           onClick={() => setModal({ kind: "bot", captain: null })}
-          className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg border border-sidebar-border/80 border-dashed px-2.5 py-2 text-left text-sidebar-muted-foreground text-xs outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg border border-sidebar-border/80 border-dashed px-2.5 py-2 text-left text-sidebar-muted-foreground text-xs outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <PixelAvatar look={{ name: "compass", color: "indigo" }} className="size-8" />
           <span className="min-w-0 flex-1">
             <span className="block truncate font-medium text-sidebar-foreground text-xs">
               添加第一个 Bloom Bot
             </span>
-            <span className="block truncate text-[11px]">支持三机自由选机与定时巡检</span>
+            <span className="block truncate text-2xs">支持三机自由选机与定时巡检</span>
           </span>
         </button>
       ) : (

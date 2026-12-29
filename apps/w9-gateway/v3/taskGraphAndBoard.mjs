@@ -1,20 +1,6 @@
-/**
- * W9Bots v3 — Task Graph, Board & File Leases (Phase 2 · Wave A / S6)
- *
- * Zero external npm dependencies (Node.js v26 built-ins only).
- *
- * Implements:
- *   1. AgentTeams 9-state Chief-of-Staff task machine + Beads DAG dependency
- *      graph with cycle/deadlock detection, optimistic-locking leases
- *      (claim / heartbeat / CAS release / expiry reclaim).
- *   2. Agent-Orchestrator derived Kanban reducer (multi-PR "most-behind" rule).
- *   3. Advisory file & memory lease manager (glob-prefix conflict detection).
- *
- * Clean-room implementation. Only the shared `contracts.mjs` helpers and the
- * `db.mjs` schema/tables are reused; no third-party or restricted code.
- */
+/** W9Bots v3 — Task Graph, Board & File Leases (Phase 2 · Wave A / S6) */
 
-import crypto from "node:crypto";
+import * as NodeCrypto from "node:crypto";
 import {
   TASK_STATUS,
   TASK_TERMINAL_STATUSES,
@@ -26,6 +12,8 @@ import {
   randomId,
   W9Error,
 } from "./contracts.mjs";
+
+const crypto = NodeCrypto;
 
 /** Structural dependency edge types that participate in cycle detection. */
 const STRUCTURAL_DEP_TYPES = new Set([
@@ -74,7 +62,7 @@ const CLAIMABLE_STATUSES = new Set([
   TASK_STATUS.REVISION,
 ]);
 
-function fail(code, message, status = 400, details = undefined) {
+function fail(code, message, status = 400, details) {
   return new W9Error(code, message, status, details);
 }
 
@@ -92,20 +80,7 @@ function normalizePrChecks(prChecks) {
   return parseJson(prChecks, []);
 }
 
-/**
- * Derive the Agent-Orchestrator Kanban column for a single task.
- *
- * Rules (first match wins):
- *   1. archive       — terminal status (completed/cancelled/blocked) or
- *                      absorbed decision (frozen/paused).
- *   2. needs_review  — human decision gate (decision spec_conflict/blocked).
- *   3. building      — rejected for rework (status revision).
- *   4. Open PR signal (authoritative when any open PR exists) using the
- *      "most-behind" rule so a single green PR can never mask a failing one.
- *   5. Fallback      — submitted → needs_review; otherwise building.
- *
- * Pure function. `pr_checks_json` may be an array or a JSON string.
- */
+/** Derive the Agent-Orchestrator Kanban column for a single task. */
 export function deriveKanbanColumn(task) {
   const status = task?.status;
   const decision = task?.decision_status;
@@ -252,11 +227,11 @@ export function createTaskGraphEngine({
       originId = null,
       title,
       spec = "",
-      description = undefined,
+      description,
       priority = 50,
       pinned = false,
       assignee = null,
-      assigneeBotId = undefined,
+      assigneeBotId,
     } = {}) {
       if (!taskId) throw fail("TASK_ID_REQUIRED", "taskId is required", 400);
       if (!title || String(title).trim() === "") {
@@ -269,10 +244,14 @@ export function createTaskGraphEngine({
       if (assigneeRaw !== null && typeof assigneeRaw !== "string") {
         throw fail("INVALID_ASSIGNEE", "assignee must be a string or null", 400);
       }
-      const normalizedAssignee = typeof assigneeRaw === "string" && assigneeRaw.trim() ? assigneeRaw.trim() : null;
-      const effectiveSpec = spec === undefined || spec === null || spec === "" ? description ?? "" : spec;
+      const normalizedAssignee =
+        typeof assigneeRaw === "string" && assigneeRaw.trim() ? assigneeRaw.trim() : null;
+      const effectiveSpec =
+        spec === undefined || spec === null || spec === "" ? (description ?? "") : spec;
       const dedupeOriginId =
-        originKind === "group_room" && typeof originId === "string" && originId.trim() ? originId.trim() : null;
+        originKind === "group_room" && typeof originId === "string" && originId.trim()
+          ? originId.trim()
+          : null;
       const effectiveOriginId = dedupeOriginId ?? originId;
       return store.withWriteTx(() => {
         if (dedupeOriginId) {
@@ -338,12 +317,29 @@ export function createTaskGraphEngine({
      * board detail drawer. Terminal tasks are immutable; only supplied fields
      * change. `assignee: null` clears the assignee.
      */
-    updateTask(taskId, { title, spec, description, priority, assignee, assigneeBotId, actor = null, actorRole = null, note = "" } = {}) {
+    updateTask(
+      taskId,
+      {
+        title,
+        spec,
+        description,
+        priority,
+        assignee,
+        assigneeBotId,
+        actor = null,
+        actorRole = null,
+        note = "",
+      } = {},
+    ) {
       return store.withWriteTx(() => {
         const task = getTask(taskId);
         if (!task) throw fail("NOT_FOUND", `task ${taskId} not found`, 404);
         if (TASK_TERMINAL_STATUSES.has(task.status)) {
-          throw fail("TASK_TERMINAL", `task ${taskId} is terminal (${task.status}) and cannot be edited`, 409);
+          throw fail(
+            "TASK_TERMINAL",
+            `task ${taskId} is terminal (${task.status}) and cannot be edited`,
+            409,
+          );
         }
         const fields = {};
         const patch = {};
@@ -364,7 +360,8 @@ export function createTaskGraphEngine({
         }
         if (priority !== undefined) {
           const n = Number(priority);
-          if (!Number.isFinite(n)) throw fail("INVALID_PRIORITY", "priority must be a finite number", 400);
+          if (!Number.isFinite(n))
+            throw fail("INVALID_PRIORITY", "priority must be a finite number", 400);
           fields.priority = Math.trunc(n);
           patch.priority = fields.priority;
         }
@@ -373,7 +370,8 @@ export function createTaskGraphEngine({
           if (assigneeInput !== null && typeof assigneeInput !== "string") {
             throw fail("INVALID_ASSIGNEE", "assignee must be a string or null", 400);
           }
-          fields.assignee = typeof assigneeInput === "string" && assigneeInput.trim() ? assigneeInput.trim() : null;
+          fields.assignee =
+            typeof assigneeInput === "string" && assigneeInput.trim() ? assigneeInput.trim() : null;
           patch.assignee = fields.assignee;
         }
         if (Object.keys(fields).length === 0) return task;
@@ -443,7 +441,8 @@ export function createTaskGraphEngine({
         let lease = null;
         if (leaseExpiresAtMs !== null && leaseExpiresAtMs !== undefined) {
           const n = Number(leaseExpiresAtMs);
-          if (!Number.isFinite(n)) throw fail("INVALID_LEASE", "leaseExpiresAtMs must be a finite number or null", 400);
+          if (!Number.isFinite(n))
+            throw fail("INVALID_LEASE", "leaseExpiresAtMs must be a finite number or null", 400);
           lease = Math.trunc(n);
         }
         const ts = now();
@@ -527,7 +526,11 @@ export function createTaskGraphEngine({
      * whitelist, optimistic-lock `expectedRowVersion`, atomic row_version bump
      * and history append.
      */
-    transitionTask(taskId, nextStatus, { actor = null, actorRole = null, expectedRowVersion = null, patch = {}, note = "" } = {}) {
+    transitionTask(
+      taskId,
+      nextStatus,
+      { actor = null, actorRole = null, expectedRowVersion = null, patch = {}, note = "" } = {},
+    ) {
       return store.withWriteTx(() => {
         const task = getTask(taskId);
         if (!task) throw fail("NOT_FOUND", `task ${taskId} not found`, 404);
@@ -536,7 +539,11 @@ export function createTaskGraphEngine({
         }
         const allowed = TASK_TRANSITIONS[task.status];
         if (!allowed || !allowed.has(nextStatus)) {
-          throw fail("INVALID_TRANSITION", `cannot transition ${task.status} -> ${nextStatus}`, 409);
+          throw fail(
+            "INVALID_TRANSITION",
+            `cannot transition ${task.status} -> ${nextStatus}`,
+            409,
+          );
         }
         if (expectedRowVersion != null && task.row_version !== expectedRowVersion) {
           throw fail(
@@ -561,7 +568,10 @@ export function createTaskGraphEngine({
           updated_at_ms: ts,
           history_json: pushHistory(task.history_json, entry),
         };
-        if (nextStatus === TASK_STATUS.SUBMITTED && (task.submission_id == null || task.submission_id === "")) {
+        if (
+          nextStatus === TASK_STATUS.SUBMITTED &&
+          (task.submission_id == null || task.submission_id === "")
+        ) {
           fields.submission_id = randomId("sub");
         }
         for (const key of Object.keys(patch)) {
@@ -617,7 +627,11 @@ export function createTaskGraphEngine({
         const task = getTask(taskId);
         if (!task) throw fail("NOT_FOUND", `task ${taskId} not found`, 404);
         if (task.assignee !== workerId) {
-          throw fail("ASSIGNEE_MISMATCH", `ASSIGNEE_MISMATCH: ${taskId} is held by ${task.assignee}`, 409);
+          throw fail(
+            "ASSIGNEE_MISMATCH",
+            `ASSIGNEE_MISMATCH: ${taskId} is held by ${task.assignee}`,
+            409,
+          );
         }
         if (expectedClaimEpoch != null && task.claim_epoch !== expectedClaimEpoch) {
           throw fail(
@@ -644,7 +658,11 @@ export function createTaskGraphEngine({
         const task = getTask(taskId);
         if (!task) throw fail("NOT_FOUND", `task ${taskId} not found`, 404);
         if (task.assignee !== workerId) {
-          throw fail("ASSIGNEE_MISMATCH", `ASSIGNEE_MISMATCH: ${taskId} is held by ${task.assignee}`, 409);
+          throw fail(
+            "ASSIGNEE_MISMATCH",
+            `ASSIGNEE_MISMATCH: ${taskId} is held by ${task.assignee}`,
+            409,
+          );
         }
         const ts = now();
         applyUpdates(taskId, {
@@ -659,17 +677,12 @@ export function createTaskGraphEngine({
       });
     },
 
-    /**
-     * Reap expired in_progress leases back to `prepared`, minting a fresh
-     * `claim_epoch` + `row_version` so a waking zombie worker is fenced out by
-     * optimistic locking.
-     *
-     * Orphaned `in_progress` tasks with NO lease (`lease_expires_at_ms IS NULL`)
-     * whose `updated_at_ms` is older than `staleNoLeaseMs` (default 6h) are
-     * reclaimed to the terminal `blocked` state instead, so a restart or a
-     * missed terminal event can never leave them stuck in the `building` column.
-     */
-    reclaimExpiredLeases({ graceMs = 0, dryRun = false, staleNoLeaseMs = DEFAULT_STALE_NO_LEASE_MS } = {}) {
+    /** Reap expired in_progress leases back to `prepared`, minting a fresh */
+    reclaimExpiredLeases({
+      graceMs = 0,
+      dryRun = false,
+      staleNoLeaseMs = DEFAULT_STALE_NO_LEASE_MS,
+    } = {}) {
       const ts = now();
       const cutoff = ts - graceMs;
       const noLeaseCutoff = ts - Math.max(0, Number(staleNoLeaseMs) || 0);
@@ -733,7 +746,8 @@ export function createTaskGraphEngine({
         for (const id of orphanIds()) {
           const task = getTask(id);
           if (!task || task.status !== TASK_STATUS.IN_PROGRESS) continue;
-          if (task.lease_expires_at_ms != null || Number(task.updated_at_ms) >= noLeaseCutoff) continue;
+          if (task.lease_expires_at_ms != null || Number(task.updated_at_ms) >= noLeaseCutoff)
+            continue;
           const entry = {
             at_ms: ts,
             from: task.status,
@@ -759,7 +773,17 @@ export function createTaskGraphEngine({
     },
 
     /** Chief-of-staff submission with idempotent submissionId + result digest. */
-    submitTask(taskId, { workerId, expectedRowVersion, submissionId, summary, deliverables = [], conclusions = [] } = {}) {
+    submitTask(
+      taskId,
+      {
+        workerId,
+        expectedRowVersion,
+        submissionId,
+        summary,
+        deliverables = [],
+        conclusions = [],
+      } = {},
+    ) {
       if (!summary || String(summary).trim() === "") {
         throw fail("SUMMARY_REQUIRED", "summary must be non-empty", 400);
       }
@@ -780,14 +804,20 @@ export function createTaskGraphEngine({
           return getTask(taskId); // idempotent replay
         }
         if (task.submission_id && task.submission_id !== submissionId) {
-          throw fail("SUBMISSION_ID_CONFLICT", `task ${taskId} already has a different submission`, 409);
+          throw fail(
+            "SUBMISSION_ID_CONFLICT",
+            `task ${taskId} already has a different submission`,
+            409,
+          );
         }
         const allowed = TASK_TRANSITIONS[task.status];
         if (!allowed || !allowed.has(TASK_STATUS.SUBMITTED)) {
           throw fail("INVALID_TRANSITION", `cannot submit from ${task.status}`, 409);
         }
         const ts = now();
-        const digest = sha256Hex(canonicalJson({ submissionId, summary, deliverables, conclusions }));
+        const digest = sha256Hex(
+          canonicalJson({ submissionId, summary, deliverables, conclusions }),
+        );
         const entry = {
           at_ms: ts,
           from: task.status,
@@ -1004,7 +1034,10 @@ export function createFileReservationManager({
   }
 
   function getReservation(reservationId) {
-    return db.prepare("SELECT * FROM file_reservations WHERE reservation_id = ?").get(reservationId) ?? undefined;
+    return (
+      db.prepare("SELECT * FROM file_reservations WHERE reservation_id = ?").get(reservationId) ??
+      undefined
+    );
   }
 
   function activeRows(projectId, ts) {
@@ -1031,7 +1064,14 @@ export function createFileReservationManager({
     },
 
     /** Advisory reserve: records the lease (cooperative; use checkConflicts to gate). */
-    reserve({ projectId = "default", holderId, pathPattern, exclusive = true, reason = "", ttlMs } = {}) {
+    reserve({
+      projectId = "default",
+      holderId,
+      pathPattern,
+      exclusive = true,
+      reason = "",
+      ttlMs,
+    } = {}) {
       if (!holderId) throw fail("HOLDER_ID_REQUIRED", "holderId is required", 400);
       if (!pathPattern) throw fail("INVALID_PATTERN", "pathPattern is required", 400);
       const ts = now();
@@ -1061,7 +1101,11 @@ export function createFileReservationManager({
         const row = getReservation(reservationId);
         if (!row) throw fail("NOT_FOUND", `reservation ${reservationId} not found`, 404);
         if (row.holder_id !== holderId) {
-          throw fail("HOLDER_MISMATCH", `reservation ${reservationId} is held by ${row.holder_id}`, 409);
+          throw fail(
+            "HOLDER_MISMATCH",
+            `reservation ${reservationId} is held by ${row.holder_id}`,
+            409,
+          );
         }
         if (row.released_at_ms != null) {
           throw fail("INVALID_STATE", `reservation ${reservationId} is already released`, 409);
@@ -1079,7 +1123,11 @@ export function createFileReservationManager({
         const row = getReservation(reservationId);
         if (!row) throw fail("NOT_FOUND", `reservation ${reservationId} not found`, 404);
         if (!force && row.holder_id !== holderId) {
-          throw fail("HOLDER_MISMATCH", `reservation ${reservationId} is held by ${row.holder_id}`, 409);
+          throw fail(
+            "HOLDER_MISMATCH",
+            `reservation ${reservationId} is held by ${row.holder_id}`,
+            409,
+          );
         }
         if (row.released_at_ms != null) return toReservation(row); // idempotent
         db.prepare("UPDATE file_reservations SET released_at_ms = ? WHERE reservation_id = ?").run(

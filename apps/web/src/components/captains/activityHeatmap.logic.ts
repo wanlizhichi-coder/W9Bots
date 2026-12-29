@@ -5,10 +5,7 @@
  * viewer's local timezone (`YYYY-MM-DD` keys built from local getFullYear/getMonth/getDate).
  */
 
-import {
-  isListedThreadLineage,
-  type OrchestrationV2AppThreadLineage,
-} from "@t3tools/contracts";
+import { isListedThreadLineage, type OrchestrationV2AppThreadLineage } from "@t3tools/contracts";
 import {
   filterVisibleThreadListThreads,
   type VisibleThreadListThread,
@@ -23,7 +20,7 @@ export const HEATMAP_OLDER_PAGE_LIMIT = 50;
 export const HEATMAP_OLDER_MAX_PAGES = 60;
 
 /** Minimum daily thread count needed for levels 1, 2, 3 and 4 (anything above the last is 4). */
-export const LEVEL_THRESHOLDS = [1, 2, 4, 7] as const;
+const LEVEL_THRESHOLDS = [1, 2, 4, 7] as const;
 
 export type HeatmapLevel = 0 | 1 | 2 | 3 | 4;
 
@@ -121,11 +118,7 @@ export function dateFromLocalKey(key: string): Date | null {
   const month = Number(match[2]);
   const day = Number(match[3]);
   const date = new Date(year, month - 1, day);
-  if (
-    date.getFullYear() !== year ||
-    date.getMonth() !== month - 1 ||
-    date.getDate() !== day
-  ) {
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) {
     return null;
   }
   return date;
@@ -137,7 +130,7 @@ export function startOfLocalDay(date: Date): Date {
 }
 
 /** Local midnight of the Sunday that starts the week containing `date`. */
-export function startOfLocalWeek(date: Date): Date {
+function startOfLocalWeek(date: Date): Date {
   const day = startOfLocalDay(date);
   return new Date(day.getFullYear(), day.getMonth(), day.getDate() - day.getDay());
 }
@@ -164,10 +157,7 @@ function parseTimestamp(value: string | null | undefined): Date | null {
 
 /** Local midnight of the first day in the 20-week window that ends with `anchor`'s week. */
 export function activityHeatmapWindowStart(anchor: Date): Date {
-  return addLocalDays(
-    startOfLocalWeek(anchor),
-    -(HEATMAP_WEEKS - 1) * HEATMAP_DAYS_PER_WEEK,
-  );
+  return addLocalDays(startOfLocalWeek(anchor), -(HEATMAP_WEEKS - 1) * HEATMAP_DAYS_PER_WEEK);
 }
 
 /**
@@ -180,7 +170,10 @@ export function isCountableHeatmapThread(thread: HeatmapThreadLike | null | unde
   if (thread.deletedAt != null) return false;
   if (thread.archivedAt != null) return false;
   if (thread.delegatedFrom != null) return false;
-  if (thread.lineage != null && !isListedThreadLineage(thread.lineage as OrchestrationV2AppThreadLineage)) {
+  if (
+    thread.lineage != null &&
+    !isListedThreadLineage(thread.lineage as OrchestrationV2AppThreadLineage)
+  ) {
     return false;
   }
   return true;
@@ -222,24 +215,20 @@ export interface HeatmapScopeOptions {
  * and departed handoff copies whose continuation is also listed (so one conversation is never
  * counted twice). Returns the original thread references.
  */
-export function filterVisibleHeatmapThreads<
+function filterVisibleHeatmapThreads<
   T extends HeatmapThreadLike & { readonly id: string; readonly environmentId: string },
->(
-  threads: ReadonlyArray<T>,
-  scope: HeatmapScopeOptions = {},
-): ReadonlyArray<T> {
+>(threads: ReadonlyArray<T>, scope: HeatmapScopeOptions = {}): ReadonlyArray<T> {
   const originals = new Map<object, T>();
   const wrappers = threads.map((thread) => {
     const wrapper = {
       ...thread,
       archivedAt: thread.archivedAt ?? null,
       projectId: thread.projectId ?? "",
-      lineage:
-        thread.lineage ?? {
-          rootThreadId: thread.id,
-          parentThreadId: null,
-          relationshipToParent: null,
-        },
+      lineage: thread.lineage ?? {
+        rootThreadId: thread.id,
+        parentThreadId: null,
+        relationshipToParent: null,
+      },
     };
     originals.set(wrapper, thread);
     return wrapper;
@@ -247,9 +236,7 @@ export function filterVisibleHeatmapThreads<
   const visible = filterVisibleThreadListThreads(
     wrappers as unknown as ReadonlyArray<VisibleThreadListThread>,
     {
-      ...(scope.scopedProjectKeys == null
-        ? {}
-        : { scopedProjectKeys: scope.scopedProjectKeys }),
+      ...(scope.scopedProjectKeys == null ? {} : { scopedProjectKeys: scope.scopedProjectKeys }),
       ...(scope.delegatedUnderParent === undefined
         ? {}
         : { delegatedUnderParent: scope.delegatedUnderParent }),
@@ -407,7 +394,13 @@ export function nextOlderSettledPageStep(input: OlderSettledPageStepInput): Olde
   };
 }
 
-export type HeatmapNavigationKey = "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End";
+export type HeatmapNavigationKey =
+  | "ArrowLeft"
+  | "ArrowRight"
+  | "ArrowUp"
+  | "ArrowDown"
+  | "Home"
+  | "End";
 
 /** Index of the last focusable (non-future) cell, i.e. today. */
 export function lastFocusableHeatmapIndex(
@@ -469,9 +462,7 @@ export function buildActivityHeatmap(
   now: Date | string | number = new Date(),
 ): ActivityHeatmapModel {
   const reference = asDate(now);
-  const today = startOfLocalDay(
-    Number.isNaN(reference.getTime()) ? new Date() : reference,
-  );
+  const today = startOfLocalDay(Number.isNaN(reference.getTime()) ? new Date() : reference);
   const todayKey = localDateKey(today);
   const windowStart = activityHeatmapWindowStart(today);
   const startKey = localDateKey(windowStart);

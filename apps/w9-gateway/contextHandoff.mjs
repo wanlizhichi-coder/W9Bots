@@ -1,17 +1,4 @@
-/**
- * W9Bots Gateway v2.7 — context handoff utilities.
- *
- * Pure, dependency-free helpers used to keep cross-model conversations coherent
- * within a character budget:
- *   - UTF-16 surrogate-safe slicing / head+tail excerpting
- *   - Rolling worker / routine digests (bounded count + bounded chars)
- *   - Budgeted recent chat window + compressed older context block
- *   - Cross-model switch detection + neutral handoff notice
- *   - Keyword / message-id search over older history (with redaction hook)
- *
- * Everything in this module is side-effect free: inputs are never mutated and
- * returned message objects are shallow clones.
- */
+/** W9Bots Gateway v2.7 — context handoff utilities. */
 
 export const DEFAULT_RECENT_BUDGET_CHARS = 22000;
 export const DEFAULT_OLDER_BUDGET_CHARS = 4000;
@@ -47,10 +34,6 @@ const EVENT_KIND_LABELS = new Map([
   ["canceled", "已取消"],
   ["unknown", "事件"],
 ]);
-
-// ---------------------------------------------------------------------------
-// Small shared helpers
-// ---------------------------------------------------------------------------
 
 function isHighSurrogate(code) {
   return code >= 0xd800 && code <= 0xdbff;
@@ -108,20 +91,7 @@ function toIsoText(value) {
   return value === undefined || value === null ? "" : String(value);
 }
 
-// ---------------------------------------------------------------------------
-// UTF-16 surrogate-safe slicing & excerpting
-// ---------------------------------------------------------------------------
-
-/**
- * Slice `str` from `start` to `end` (UTF-16 code units) without ever emitting a
- * lone surrogate.
- *
- * - If `start` lands on a low surrogate that is preceded by a high surrogate,
- *   `start` is pulled back by one unit so the complete surrogate pair is kept.
- * - If `end` lands right after a high surrogate that is followed by a low
- *   surrogate, `end` is pulled back by one unit so the dangling high surrogate
- *   is excluded.
- */
+/** Slice `str` from `start` to `end` (UTF-16 code units) without ever emitting a */
 export function safeSliceUtf16(str, start = 0, end) {
   const s = str === undefined || str === null ? "" : String(str);
   const len = s.length;
@@ -145,14 +115,7 @@ function buildOmissionMarker(msgId) {
   return `\n[... 已省略中间内容，可用 search_history 按消息 ID "${id}" 检索全文 ...]\n`;
 }
 
-/**
- * Excerpt `text` so the result never exceeds `limit` UTF-16 code units.
- *
- * - Empty input or text already within `limit` is returned unchanged.
- * - `limit < 48`: head slice + "…".
- * - Otherwise: head (~62% of the remaining budget) + omission marker + tail
- *   (~38% of the remaining budget), guaranteed `<= limit` and surrogate-safe.
- */
+/** Excerpt `text` so the result never exceeds `limit` UTF-16 code units. */
 export function historyExcerpt(text, limit, msgId = "") {
   const s = text === undefined || text === null ? "" : String(text);
   if (!s) return "";
@@ -205,8 +168,10 @@ const PINNED_MAX_IDS = 8;
 const PINNED_MESSAGE_SUMMARY_CHARS = 360;
 
 const PINNED_CONSTRAINT_RE = /(?:不要|禁止|必须|务必|始终|记住|只改|规则|不得|严禁|不允许)/u;
-const PINNED_DECISION_RE = /(?:决定|决策|确定采用|最终方案|最终决定|采用(?:了)?|结论[：:]|定稿|敲定)/u;
-const PINNED_PENDING_RE = /(?:TODO|FIXME|待办|待处理|未完成|尚未完成|未闭环|下一步|还需要|待确认|待定|待拍板)/iu;
+const PINNED_DECISION_RE =
+  /(?:决定|决策|确定采用|最终方案|最终决定|采用(?:了)?|结论[：:]|定稿|敲定)/u;
+const PINNED_PENDING_RE =
+  /(?:TODO|FIXME|待办|待处理|未完成|尚未完成|未闭环|下一步|还需要|待确认|待定|待拍板)/iu;
 const PINNED_PENDING_STATUSES = new Set([
   "attention",
   "dispatched",
@@ -220,7 +185,7 @@ const PINNED_PENDING_STATUSES = new Set([
   "todo",
 ]);
 const PINNED_PATH_RE =
-  /(?:\/(?:Users|tmp|var|etc|opt|home|private|usr|Volumes)\/[A-Za-z0-9._\-/]+|[A-Za-z]:\\[A-Za-z0-9._\\-]+|(?:\.{0,2}\/)?[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-]+)*\.(?:mjs|cjs|js|jsx|ts|tsx|json|md|py|go|rs|sh|css|html|ya?ml|toml|swift|kt|java|sql))/g;
+  /(?:\/(?:Users|tmp|var|etc|opt|home|private|usr|Volumes)\/[A-Za-z0-9._\-/]+|[A-Za-z]:\\[A-Za-z0-9._\\-]+|(?:\.{0,2}\/)?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.(?:mjs|cjs|js|jsx|ts|tsx|json|md|py|go|rs|sh|css|html|ya?ml|toml|swift|kt|java|sql))/g;
 const PINNED_ID_RE =
   /\b(threadId|environmentId|reportId|subagentId|messageId|msgId|taskId|sessionId|botKey|env)\s*[=:：]\s*["'`]?([A-Za-z0-9][A-Za-z0-9_-]{2,})/gi;
 const PINNED_UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
@@ -245,19 +210,7 @@ function buildHeadTailMarker(omittedChars, msgId) {
     : `\n…[省略 ${omittedChars} 字符]…\n`;
 }
 
-/**
- * Head + tail excerpt that never exceeds `maxChars` UTF-16 code units.
- *
- * Unlike `historyExcerpt` (whose omission marker is fixed), the marker here
- * reports how many characters were dropped: `\n…[省略 N 字符]…\n`.
- *
- * - Empty input, invalid limit or text already within `maxChars` -> unchanged.
- * - Otherwise: head (~62%) + omission marker + tail (~38%), so trailing error
- *   stacks, final conclusions and latest state survive truncation.
- * - Surrogate-safe: never emits a lone surrogate.
- * - `options.msgId`: embed a `search_history` hint naming the message id.
- * - When the marker alone cannot fit (tiny limits), degrades to head + "…" + tail.
- */
+/** Head + tail excerpt that never exceeds `maxChars` UTF-16 code units. */
 export function headTailExcerpt(text, maxChars, options = {}) {
   const s = text === undefined || text === null ? "" : String(text);
   if (!s) return "";
@@ -327,7 +280,13 @@ export function formatPinnedState(state, options = {}) {
     const body = collapseWhitespace(text);
     if (body) sections.push({ label, body });
   };
-  push("约束", (Array.isArray(s.constraints) ? s.constraints : []).map(pinnedItemText).filter(Boolean).join("；"));
+  push(
+    "约束",
+    (Array.isArray(s.constraints) ? s.constraints : [])
+      .map(pinnedItemText)
+      .filter(Boolean)
+      .join("；"),
+  );
   push(
     "待处理/未闭环",
     (Array.isArray(s.pendingActions) ? s.pendingActions : [])
@@ -339,16 +298,25 @@ export function formatPinnedState(state, options = {}) {
       .filter(Boolean)
       .join("；"),
   );
-  push("关键决策", (Array.isArray(s.keyDecisions) ? s.keyDecisions : []).map(pinnedItemText).filter(Boolean).join("；"));
-  const refs = [
-    ...(Array.isArray(s.paths) ? s.paths : []),
-    ...(Array.isArray(s.ids) ? s.ids : []),
-  ]
+  push(
+    "关键决策",
+    (Array.isArray(s.keyDecisions) ? s.keyDecisions : [])
+      .map(pinnedItemText)
+      .filter(Boolean)
+      .join("；"),
+  );
+  const refs = [...(Array.isArray(s.paths) ? s.paths : []), ...(Array.isArray(s.ids) ? s.ids : [])]
     .map((x) => (typeof x === "string" ? x : x?.value))
     .map((x) => collapseWhitespace(x))
     .filter(Boolean);
   push("文件路径/ID", refs.join("、"));
-  push("最近结论", (Array.isArray(s.recentConclusions) ? s.recentConclusions : []).map(pinnedItemText).filter(Boolean).join("；"));
+  push(
+    "最近结论",
+    (Array.isArray(s.recentConclusions) ? s.recentConclusions : [])
+      .map(pinnedItemText)
+      .filter(Boolean)
+      .join("；"),
+  );
   if (sections.length === 0) return "";
 
   // Fair-share the remaining budget across sections; short sections hand
@@ -375,7 +343,10 @@ export function formatPinnedState(state, options = {}) {
 export function extractPinnedState(messages, options = {}) {
   const list = normalizeChatMessages(messages);
   const opts = options && typeof options === "object" ? options : {};
-  const maxChars = Math.max(PINNED_STATE_MIN_CHARS, toInteger(opts.maxChars, PINNED_STATE_DEFAULT_CHARS));
+  const maxChars = Math.max(
+    PINNED_STATE_MIN_CHARS,
+    toInteger(opts.maxChars, PINNED_STATE_DEFAULT_CHARS),
+  );
   const constraints = [];
   const pendingActions = [];
   const keyDecisions = [];
@@ -386,7 +357,9 @@ export function extractPinnedState(messages, options = {}) {
 
   for (const item of list) {
     const role = item.role.toLowerCase();
-    const status = String(item.raw?.status ?? item.raw?.eventKind ?? "").trim().toLowerCase();
+    const status = String(item.raw?.status ?? item.raw?.eventKind ?? "")
+      .trim()
+      .toLowerCase();
     const content = item.content;
     if (!content) continue;
     const createdAt = toIsoText(item.createdAt);
@@ -397,7 +370,8 @@ export function extractPinnedState(messages, options = {}) {
     }
     if (PINNED_PENDING_STATUSES.has(status) || PINNED_PENDING_RE.test(content)) {
       const summary = pinnedMessageSummary(item);
-      if (summary) pendingActions.push({ id: item.id, status: status || "open", summary, createdAt });
+      if (summary)
+        pendingActions.push({ id: item.id, status: status || "open", summary, createdAt });
     }
     if (role === "assistant" && PINNED_DECISION_RE.test(content)) {
       const summary = pinnedMessageSummary(item);
@@ -450,10 +424,6 @@ export function extractPinnedConversationState(messages, options = {}) {
   return extractPinnedState(messages, options);
 }
 
-// ---------------------------------------------------------------------------
-// Rolling worker / routine digests
-// ---------------------------------------------------------------------------
-
 function normalizeDigestEntry(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const reportId = clipOneLine(raw.reportId, 120);
@@ -503,16 +473,7 @@ function boundDigests(input) {
   return normalized.slice(start);
 }
 
-/**
- * Append a digest entry to a rolling list. Pure: returns a new array and never
- * mutates `existingDigests`.
- *
- * `entry`: `{ reportId?, workerTitle, eventKind, summary, threadId?, environmentId?, createdAt? }`
- * - Entries with the same non-empty `reportId` are replaced (moved to newest).
- * - `summary` is normalized to a single line and trimmed via `historyExcerpt`.
- * - Keeps at most `MAX_WORKER_DIGESTS` newest entries, then drops oldest entries
- *   until `sum(workerTitle.length + summary.length) <= MAX_WORKER_DIGEST_TOTAL_CHARS`.
- */
+/** Append a digest entry to a rolling list. Pure: returns a new array and never */
 export function appendWorkerDigest(existingDigests, entry) {
   const base = boundDigests(existingDigests);
   const incoming = normalizeDigestEntry(entry);
@@ -557,16 +518,13 @@ export function formatWorkerDigestsForPrompt(digests) {
   return bounded.map(formatDigestLine).join("\n");
 }
 
-// ---------------------------------------------------------------------------
-// Budgeted chat window
-// ---------------------------------------------------------------------------
-
 function normalizeChatMessages(messages) {
   if (!Array.isArray(messages)) return [];
   const out = [];
   for (const m of messages) {
     if (!m || typeof m !== "object") continue;
-    const content = typeof m.content === "string" ? m.content : m.content == null ? "" : String(m.content);
+    const content =
+      typeof m.content === "string" ? m.content : m.content == null ? "" : String(m.content);
     out.push({
       raw: m,
       id: m.id == null ? "" : String(m.id),
@@ -639,24 +597,7 @@ function buildHandoffNotice(previousModel, chosenModel) {
   );
 }
 
-/**
- * Build a character-budgeted chat window from stored bot messages.
- *
- * Options:
- *   - chosenModel: model selected for the current turn (for cross-model switch detection)
- *   - currentUserMsgId: id of the current user message (always kept, prioritized);
- *     falls back to the last `role === "user"` message when omitted or not found
- *   - recentBudgetChars / olderBudgetChars / maxSingleMessageChars / maxRecentMessages
- *
- * Returns:
- *   - selectedMessages: chronological array of shallow-cloned messages (content may be excerpted)
- *   - olderContextBlock: compressed, searchable summary of earlier turns ("" when none)
- *   - switchedFromModel: previous assistant model when the model changed, else null
- *   - handoffNotice: neutral Chinese handoff instruction ("" when not switched)
- *   - stats: { totalMessages, selectedCount, olderCount, recentChars, olderChars }
- *     where recentChars is the summed content length of selectedMessages and
- *     olderChars is the length of olderContextBlock (both bounded by their budgets).
- */
+/** Build a character-budgeted chat window from stored bot messages. */
 export function buildBudgetedChatWindow(messages, options = {}) {
   const opts = options && typeof options === "object" ? options : {};
   const chosenModel = typeof opts.chosenModel === "string" ? opts.chosenModel.trim() : "";
@@ -707,7 +648,8 @@ export function buildBudgetedChatWindow(messages, options = {}) {
 
     if (cursor === currentIdx) {
       let content = item.content;
-      if (content.length > currentHardCap) content = headTailExcerpt(content, currentHardCap, { msgId: item.id });
+      if (content.length > currentHardCap)
+        content = headTailExcerpt(content, currentHardCap, { msgId: item.id });
       picked.push({ index: cursor, message: { ...item.raw, content } });
       pickedIdx.add(cursor);
       recentChars += content.length;
@@ -758,12 +700,11 @@ export function buildBudgetedChatWindow(messages, options = {}) {
   }
   // Pin durable state inside at most half of the older budget so older turn
   // lines still fit, and keep the whole block within olderBudgetChars.
-  const pinnedBudget = Math.min(
-    PINNED_STATE_DEFAULT_CHARS,
-    Math.floor(olderBudgetChars * 0.5),
-  );
+  const pinnedBudget = Math.min(PINNED_STATE_DEFAULT_CHARS, Math.floor(olderBudgetChars * 0.5));
   const pinnedState =
-    pinnedBudget >= PINNED_STATE_MIN_CHARS ? extractPinnedState(olderItems, { maxChars: pinnedBudget }) : null;
+    pinnedBudget >= PINNED_STATE_MIN_CHARS
+      ? extractPinnedState(olderItems, { maxChars: pinnedBudget })
+      : null;
   const olderContextBlock = buildOlderContextBlock(
     olderItems,
     olderBudgetChars,
@@ -800,11 +741,7 @@ export function buildBudgetedChatWindow(messages, options = {}) {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Older history search
-// ---------------------------------------------------------------------------
-
-function recencyValue(message, index) {
+function recencyValue(message, _index) {
   if (message.createdAt instanceof Date) {
     const t = message.createdAt.getTime();
     if (Number.isFinite(t)) return t;
@@ -849,10 +786,20 @@ function buildFocusedExcerpt(text, firstIdx, firstLen, maxChars) {
     // Move inward past any split surrogate pair (keeps the snippet within budget).
     let s = start;
     let e = end;
-    if (s > 0 && s < len && isLowSurrogate(text.charCodeAt(s)) && isHighSurrogate(text.charCodeAt(s - 1))) {
+    if (
+      s > 0 &&
+      s < len &&
+      isLowSurrogate(text.charCodeAt(s)) &&
+      isHighSurrogate(text.charCodeAt(s - 1))
+    ) {
       s += 1;
     }
-    if (e > s && e < len && isHighSurrogate(text.charCodeAt(e - 1)) && isLowSurrogate(text.charCodeAt(e))) {
+    if (
+      e > s &&
+      e < len &&
+      isHighSurrogate(text.charCodeAt(e - 1)) &&
+      isLowSurrogate(text.charCodeAt(e))
+    ) {
       e -= 1;
     }
 
@@ -870,22 +817,12 @@ function buildFocusedExcerpt(text, firstIdx, firstLen, maxChars) {
   return best;
 }
 
-/**
- * Search stored bot messages by exact/substring message id or by whitespace
- * separated keywords (case-insensitive; works for Chinese substrings and
- * English words).
- *
- * Params: `{ query = "", messageId = "", limit = 8, maxExcerptChars = 800, redact = (s) => s }`
- * - `limit` is clamped to [1, 20], `maxExcerptChars` to [8, 4000].
- * - `redact` is applied to the full message content before matching/excerpting,
- *   so secrets can never leak through a snippet boundary.
- *
- * Returns `{ matches: [{ id, role, createdAt, model, excerpt, score }], totalMatched }`.
- */
+/** Search stored bot messages by exact/substring message id or by whitespace */
 export function searchBotHistory(messages, params = {}) {
   const p = params && typeof params === "object" ? params : {};
   const query = p.query === undefined || p.query === null ? "" : String(p.query).trim();
-  const messageId = p.messageId === undefined || p.messageId === null ? "" : String(p.messageId).trim();
+  const messageId =
+    p.messageId === undefined || p.messageId === null ? "" : String(p.messageId).trim();
   const limit = Math.min(SEARCH_MAX_LIMIT, Math.max(SEARCH_MIN_LIMIT, toInteger(p.limit, 8)));
   const maxExcerptChars = Math.min(
     SEARCH_MAX_EXCERPT_CHARS,
@@ -899,7 +836,6 @@ export function searchBotHistory(messages, params = {}) {
 
   const list = normalizeChatMessages(messages);
 
-  // --- Exact / unique-substring message id lookup -------------------------
   if (messageId) {
     let target = list.find((m) => m.id === messageId);
     if (!target) {
@@ -929,7 +865,6 @@ export function searchBotHistory(messages, params = {}) {
     };
   }
 
-  // --- Keyword / phrase search -------------------------------------------
   const lowerQuery = query.replace(/\s+/g, " ").toLowerCase();
   if (!lowerQuery) return { matches: [], totalMatched: 0 };
   const tokens = Array.from(new Set(lowerQuery.split(" ").filter(Boolean)));

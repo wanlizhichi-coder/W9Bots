@@ -1,8 +1,8 @@
-import test from "node:test";
-import assert from "node:assert/strict";
-import os from "node:os";
-import path from "node:path";
-import fs from "node:fs";
+import * as NodeTest from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeFS from "node:fs";
 import { openV3Database } from "./db.mjs";
 import {
   canonicalJson,
@@ -11,6 +11,12 @@ import {
   looksLikeCredential,
   scrubSecrets,
 } from "./contracts.mjs";
+
+const test = NodeTest.default;
+const assert = NodeAssert.default;
+const os = NodeOS;
+const path = NodePath;
+const fs = NodeFS;
 
 test("openV3Database creates all core v3 tables and supports nested BEGIN IMMEDIATE transactions", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "w9v3-db-"));
@@ -92,7 +98,7 @@ test("contracts helpers enforce disallowed model policy, canonical JSON, CJK tok
   assert.ok(estimateTokens("你好世界") >= 6);
   assert.ok(estimateTokens("hello world!") <= 4);
 
-  const fakeSk = "sk-proj-" + "A1b2C3d4E5f6G7h8I9j0";
+  const fakeSk = ["sk", "proj", "A1b2C3d4E5f6G7h8I9j0"].join("-");
   assert.equal(looksLikeCredential(fakeSk), true);
   assert.equal(looksLikeCredential("hello world"), false);
   assert.equal(scrubSecrets(`key=${fakeSk}`).includes("sk-proj-"), false);

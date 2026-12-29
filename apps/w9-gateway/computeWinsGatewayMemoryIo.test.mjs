@@ -1,20 +1,16 @@
-/**
- * COMPUTE WINS — CW-05 + CW-07 + CW-10 regression tests.
- *
- *  CW-05: dedupe legacy IdleMemoryReviewer against v3 memoryDream (default) with opt-in fallback,
- *         raised idle defaults (120s / 8 substantive turns), mtime/signature-cached legacy→v3
- *         memory sync on hot paths, and a bounded LIMIT 120 prefilter for combined fact reads.
- *  CW-07: `peekMetadata` + lightweight abnormal-bot index (no readdirSync / structuredClone of
- *         histories) and a 128-sample ring buffer for keep-alive pool metrics.
- *  CW-10: streamed media responses with Weak ETag / 304, plus periodic PASSIVE WAL checkpoint and
- *         pruning of >7d terminal stream_events / wakeup_requests and expired SSE tickets.
- */
-import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import http from "node:http";
-import os from "node:os";
-import path from "node:path";
-import test from "node:test";
+/* oxlint-disable t3code/no-wall-clock-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
+/** COMPUTE WINS — CW-05 + CW-07 + CW-10 regression tests. */
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeTest from "node:test";
+
+const assert = NodeAssert.default;
+const fs = NodeFSP;
+const os = NodeOS;
+const path = NodePath;
+const test = NodeTest.default;
 
 const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-cw-gateway-memory-io-"));
 process.env.W9_GATEWAY_DATA = tmpDir;
@@ -23,14 +19,16 @@ delete process.env.W9_ENABLE_LEGACY_MEMORY_REVIEWER;
 
 const { createGatewayServer } = await import("./server.mjs");
 const { createIdleMemoryReviewer } = await import("./backgroundRuntime.mjs");
-const { createBotFileCache, collectAbnormalBotsFromCache } = await import("./botCacheAndMetrics.mjs");
+const { createBotFileCache, collectAbnormalBotsFromCache } =
+  await import("./botCacheAndMetrics.mjs");
 const {
   syncLegacyMemoryToV3FactsCached,
   resetLegacyMemorySyncCache,
   queryCombinedFacts,
   getUnifiedMemoryForPrompt,
 } = await import("./memoryBridge.mjs");
-const { createKeepAliveAgentPool, KEEP_ALIVE_METRIC_SAMPLE_LIMIT } = await import("./v3/syncAndPerf.mjs");
+const { createKeepAliveAgentPool, KEEP_ALIVE_METRIC_SAMPLE_LIMIT } =
+  await import("./v3/syncAndPerf.mjs");
 const { openV3Database, runV3StorageMaintenance } = await import("./v3/db.mjs");
 const { createSecurityManager } = await import("./v3/security.mjs");
 const { createMemoryEngine } = await import("./v3/memoryDream.mjs");
@@ -48,10 +46,6 @@ async function listen(server) {
 async function closeServer(server) {
   await new Promise((resolve) => server.close(resolve));
 }
-
-// ---------------------------------------------------------------------------
-// CW-05 — memory extractor dedupe + hot-path cache + prefilter
-// ---------------------------------------------------------------------------
 
 test("CW-05 idle memory reviewer defaults to 120s idle window and 8 substantive turns, and can be disabled at runtime", async () => {
   const bot = {
@@ -129,7 +123,11 @@ test("CW-05 idle memory reviewer defaults to 120s idle window and 8 substantive 
 test("CW-05 gateway dedupes the legacy reviewer when v3 memoryDream is active and keeps an explicit fallback switch", async () => {
   const dirDedup = await fs.mkdtemp(path.join(os.tmpdir(), "w9-cw-dedup-"));
   const dirFallback = await fs.mkdtemp(path.join(os.tmpdir(), "w9-cw-fallback-"));
-  const dedupServer = createGatewayServer({ dataDir: dirDedup, apiKey: "", enableMemoryReviewer: true });
+  const dedupServer = createGatewayServer({
+    dataDir: dirDedup,
+    apiKey: "",
+    enableMemoryReviewer: true,
+  });
   const fallbackServer = createGatewayServer({
     dataDir: dirFallback,
     apiKey: "",
@@ -204,7 +202,9 @@ test("CW-05 cached legacy→v3 sync skips v3 work on unchanged memory and queryC
   assert.equal(calls.list, listAfterFirst + 1);
 
   // Changed memory re-syncs only the new entry.
-  const changed = syncLegacyMemoryToV3FactsCached("b1", [...memory, "新事实"], v3, { mtimeMs: 3000 });
+  const changed = syncLegacyMemoryToV3FactsCached("b1", [...memory, "新事实"], v3, {
+    mtimeMs: 3000,
+  });
   assert.equal(changed.cached, false);
   assert.equal(changed.added, 1);
   assert.equal(changed.deduped, 2);
@@ -212,14 +212,20 @@ test("CW-05 cached legacy→v3 sync skips v3 work on unchanged memory and queryC
   // Combined prompt read: LIMIT 120 prefilter passed down, output capped by `limit`.
   calls.prefilter.length = 0;
   calls.limit.length = 0;
-  const combined = queryCombinedFacts("b1", { v3Memory: v3, bot: { memory }, query: "偏好", limit: 2 });
+  const combined = queryCombinedFacts("b1", {
+    v3Memory: v3,
+    bot: { memory },
+    query: "偏好",
+    limit: 2,
+  });
   assert.equal(calls.prefilter.at(-1), 120);
   assert.equal(calls.limit.at(-1), 2);
   assert.equal(combined.length, 2);
-  assert.deepEqual(
-    getUnifiedMemoryForPrompt("b1", { v3Memory: v3, bot: { memory }, limit: 25 }),
-    ["偏好中文", "项目使用 Node", "新事实"],
-  );
+  assert.deepEqual(getUnifiedMemoryForPrompt("b1", { v3Memory: v3, bot: { memory }, limit: 25 }), [
+    "偏好中文",
+    "项目使用 Node",
+    "新事实",
+  ]);
   assert.equal(calls.prefilter.at(-1), 120);
   resetLegacyMemorySyncCache(v3);
 });
@@ -239,19 +245,26 @@ test("CW-05 memory engine queryActiveFacts honours prefilterLimit (SQL LIMIT) be
         sourceRef: `msg:${i}`,
       });
     }
-    assert.equal(engine.queryActiveFacts({ namespace: "private:b1", query: "", limit: 1000 }).length, 130);
-    const capped = engine.queryActiveFacts({ namespace: "private:b1", query: "", limit: 25, prefilterLimit: 120 });
+    assert.equal(
+      engine.queryActiveFacts({ namespace: "private:b1", query: "", limit: 1000 }).length,
+      130,
+    );
+    const capped = engine.queryActiveFacts({
+      namespace: "private:b1",
+      query: "",
+      limit: 25,
+      prefilterLimit: 120,
+    });
     assert.equal(capped.length, 25);
     // Without the prefilter the legacy behaviour is unchanged.
-    assert.equal(engine.queryActiveFacts({ namespace: "private:b1", query: "", limit: 25 }).length, 25);
+    assert.equal(
+      engine.queryActiveFacts({ namespace: "private:b1", query: "", limit: 25 }).length,
+      25,
+    );
   } finally {
     store.close();
   }
 });
-
-// ---------------------------------------------------------------------------
-// CW-07 — abnormal-bot index (no clone / no disk scan) + bounded metrics
-// ---------------------------------------------------------------------------
 
 test("CW-07 peekMetadata and abnormal-bot index never structuredClone histories or leak message bodies", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-cw-botindex-"));
@@ -264,11 +277,27 @@ test("CW-07 peekMetadata and abnormal-bot index never structuredClone histories 
       JSON.stringify({
         botKey: "b-worker",
         messages: [
-          { id: "u1", role: "user", content: "WORKER_SECRET_BODY", createdAt: new Date(now - 30 * 60 * 1000).toISOString() },
-          { id: "a1", role: "assistant", content: "ok", createdAt: new Date(now - 29 * 60 * 1000).toISOString() },
+          {
+            id: "u1",
+            role: "user",
+            content: "WORKER_SECRET_BODY",
+            createdAt: new Date(now - 30 * 60 * 1000).toISOString(),
+          },
+          {
+            id: "a1",
+            role: "assistant",
+            content: "ok",
+            createdAt: new Date(now - 29 * 60 * 1000).toISOString(),
+          },
         ],
         dispatchedWorkers: [
-          { status: "failed", threadId: "t1", environmentId: "e1", title: "失败任务", updatedAt: new Date(now - 60_000).toISOString() },
+          {
+            status: "failed",
+            threadId: "t1",
+            environmentId: "e1",
+            title: "失败任务",
+            updatedAt: new Date(now - 60_000).toISOString(),
+          },
           { status: "completed", threadId: "t2", environmentId: "e1", title: "已完成" },
         ],
       }),
@@ -277,14 +306,25 @@ test("CW-07 peekMetadata and abnormal-bot index never structuredClone histories 
       stalledFile,
       JSON.stringify({
         botKey: "b-stalled",
-        messages: [{ id: "u9", role: "user", content: "STALLED_SECRET_BODY", createdAt: new Date(now - 30 * 60 * 1000).toISOString() }],
+        messages: [
+          {
+            id: "u9",
+            role: "user",
+            content: "STALLED_SECRET_BODY",
+            createdAt: new Date(now - 30 * 60 * 1000).toISOString(),
+          },
+        ],
         dispatchedWorkers: [],
       }),
     );
     const cache = createBotFileCache();
     await cache.read(workerFile);
     await cache.read(stalledFile);
-    assert.equal(cache.peekMetadata(path.join(dir, "never-cached.json")), null, "peekMetadata must not touch disk");
+    assert.equal(
+      cache.peekMetadata(path.join(dir, "never-cached.json")),
+      null,
+      "peekMetadata must not touch disk",
+    );
 
     const originalClone = globalThis.structuredClone;
     let clones = 0;
@@ -298,13 +338,20 @@ test("CW-07 peekMetadata and abnormal-bot index never structuredClone histories 
       assert.equal(typeof meta.mtimeMs, "number");
       assert.equal(typeof meta.size, "number");
       const items = collectAbnormalBotsFromCache(cache, { nowMs: now });
-      assert.equal(clones, 0, "peekMetadata / abnormal index must not structuredClone cached values");
+      assert.equal(
+        clones,
+        0,
+        "peekMetadata / abnormal index must not structuredClone cached values",
+      );
       const worker = items.find((i) => i.botKey === "b-worker" && i.kind === "worker");
       assert.ok(worker, "failed worker must be indexed");
       assert.equal(worker.status, "failed");
       assert.equal(worker.workerId, "e1:t1");
       assert.equal(worker.title, "失败任务");
-      assert.equal(items.some((i) => i.botKey === "b-worker" && i.kind === "stalled"), false);
+      assert.equal(
+        items.some((i) => i.botKey === "b-worker" && i.kind === "stalled"),
+        false,
+      );
       const stalled = items.find((i) => i.botKey === "b-stalled" && i.kind === "stalled");
       assert.ok(stalled, "unanswered user message must be indexed as stalled");
       assert.equal(stalled.userMessageId, "u9");
@@ -319,7 +366,10 @@ test("CW-07 peekMetadata and abnormal-bot index never structuredClone histories 
     // Deleting the bot record drops it from the index.
     cache.invalidate(stalledFile);
     const afterDelete = collectAbnormalBotsFromCache(cache, { nowMs: now });
-    assert.equal(afterDelete.some((i) => i.botKey === "b-stalled"), false);
+    assert.equal(
+      afterDelete.some((i) => i.botKey === "b-stalled"),
+      false,
+    );
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
@@ -348,10 +398,6 @@ test("CW-07 keep-alive pool recordMetric keeps at most 128 samples per origin", 
     pool.destroy();
   }
 });
-
-// ---------------------------------------------------------------------------
-// CW-10 — media streaming / ETag / 304 + WAL & terminal-state hygiene
-// ---------------------------------------------------------------------------
 
 test("CW-10 media endpoints stream with Weak ETag, 304 on If-None-Match, private cache headers, and a bot-scoped alias", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-cw-media-"));
@@ -429,11 +475,22 @@ test("CW-10 storage maintenance runs PASSIVE checkpoint and prunes >7d terminal 
     insertWake.run("w-old-coalesced", "b1", "r", "coalesced", now - 8 * DAY_MS, now - 8 * DAY_MS);
     insertWake.run("w-old-queued", "b1", "r", "queued", now - 8 * DAY_MS, now - 8 * DAY_MS);
     insertWake.run("w-old-claimed", "b1", "r", "claimed", now - 8 * DAY_MS, now - 8 * DAY_MS);
-    insertWake.run("w-recent-completed", "b1", "r", "completed", now - 1 * DAY_MS, now - 1 * DAY_MS);
+    insertWake.run(
+      "w-recent-completed",
+      "b1",
+      "r",
+      "completed",
+      now - 1 * DAY_MS,
+      now - 1 * DAY_MS,
+    );
 
     // stream_events is an optional table in deployments that persist stream events.
-    db.exec("CREATE TABLE stream_events (id INTEGER PRIMARY KEY, stream_id TEXT, status TEXT, created_at_ms INTEGER)");
-    const insertEvent = db.prepare("INSERT INTO stream_events (stream_id, status, created_at_ms) VALUES (?, ?, ?)");
+    db.exec(
+      "CREATE TABLE stream_events (id INTEGER PRIMARY KEY, stream_id TEXT, status TEXT, created_at_ms INTEGER)",
+    );
+    const insertEvent = db.prepare(
+      "INSERT INTO stream_events (stream_id, status, created_at_ms) VALUES (?, ?, ?)",
+    );
     insertEvent.run("s1", "completed", now - 8 * DAY_MS);
     insertEvent.run("s1", "errored", now - 8 * DAY_MS);
     insertEvent.run("s1", "active", now - 8 * DAY_MS);
@@ -461,7 +518,9 @@ test("CW-10 storage maintenance runs PASSIVE checkpoint and prunes >7d terminal 
       .all()
       .map((r) => r.wake_id);
     assert.deepEqual(remainingWake, ["w-old-claimed", "w-old-queued", "w-recent-completed"]);
-    const remainingEvents = db.prepare("SELECT status, created_at_ms FROM stream_events ORDER BY id").all();
+    const remainingEvents = db
+      .prepare("SELECT status, created_at_ms FROM stream_events ORDER BY id")
+      .all();
     assert.deepEqual(
       remainingEvents.map((r) => r.status),
       ["active", "completed"],
@@ -485,9 +544,19 @@ test("CW-10 storage maintenance runs PASSIVE checkpoint and prunes >7d terminal 
   const secStore = openV3Database(":memory:");
   try {
     let clock = 1_700_000_000_000;
-    const manager = createSecurityManager({ store: secStore, signingSecret: "test-secret", now: () => clock });
-    const expired = manager.issueSseTicket({ role: "operator-ui", allowedBots: ["*"] }, { clientIp: "127.0.0.1", ttlMs: 1_000 });
-    const live = manager.issueSseTicket({ role: "operator-ui", allowedBots: ["*"] }, { clientIp: "127.0.0.1", ttlMs: 60_000 });
+    const manager = createSecurityManager({
+      store: secStore,
+      signingSecret: "test-secret",
+      now: () => clock,
+    });
+    const expired = manager.issueSseTicket(
+      { role: "operator-ui", allowedBots: ["*"] },
+      { clientIp: "127.0.0.1", ttlMs: 1_000 },
+    );
+    const live = manager.issueSseTicket(
+      { role: "operator-ui", allowedBots: ["*"] },
+      { clientIp: "127.0.0.1", ttlMs: 60_000 },
+    );
     clock += 5_000;
     assert.equal(manager.purgeExpiredSseTickets(), 1);
     assert.equal(manager.purgeExpiredSseTickets(), 0);
@@ -526,7 +595,10 @@ test("CW-10 gateway maintenance tick runs PASSIVE checkpoint, prunes old termina
     assert.ok(first.passiveCheckpoint, "PASSIVE wal_checkpoint must run");
     assert.equal(first.purged.wakeupRequests, 1);
     assert.equal(typeof first.purged.sseTickets, "number");
-    const remaining = db.prepare("SELECT wake_id FROM wakeup_requests ORDER BY wake_id").all().map((r) => r.wake_id);
+    const remaining = db
+      .prepare("SELECT wake_id FROM wakeup_requests ORDER BY wake_id")
+      .all()
+      .map((r) => r.wake_id);
     assert.deepEqual(remaining, ["old-active", "recent-terminal"]);
 
     // Throttled: an immediate next tick does not re-run maintenance.

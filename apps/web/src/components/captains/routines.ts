@@ -4,7 +4,6 @@ import {
   type EnvironmentId,
   type ScheduledTask,
   type ScheduledTaskUpsertSchedule,
-  scheduledTaskThreadMode,
 } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 
@@ -126,12 +125,3 @@ export function plannedRuns(routines: ReadonlyArray<Routine>, until: number): Pl
     })
     .toSorted((a, b) => a.at - b.at);
 }
-
-/** Midnight, on this device, `days` after the day that holds `at`. */
-export function dayStart(at: number, days = 0): number {
-  const date = new Date(at);
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + days).getTime();
-}
-
-export const postsToThread = (task: ScheduledTask) =>
-  scheduledTaskThreadMode(task) !== "new_thread" && task.threadId !== null;

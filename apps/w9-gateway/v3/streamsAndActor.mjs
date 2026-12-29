@@ -1,22 +1,4 @@
-/**
- * W9Bots v3 — Chunked Persistent Streams (SSE + Last-Event-ID resume) &
- *               Per-Bot Single-Thread Stateful Actor Mailbox Queue
- *
- * Zero external dependencies (Node.js v26 built-ins only).
- * Reuses `bot_streams`, `bot_stream_blocks`, `bot_active_streams`, `bot_jobs`
- * defined in `db.mjs`. Clean-room implementation inspired by:
- *   - Cloudflare Agents: chunked append-only stream persistence (256 KiB blocks)
- *   - OpenRig: subscribe-first, then replay up to a frozen watermark, then drain live buffer
- *   - A2A-JS: consumer (SSE / reader) fully decoupled from producer (backend writer)
- *
- * Export surface:
- *   createChunkedStreamManager({ store, maxBlockBytes, retentionMaxBlocks, heartbeatMs, now })
- *     -> { createStream, appendEvent, closeStream, getStream, getActiveStream,
- *          readEventsAfter, subscribeStream, attachSseResponse }
- *   createBotActorQueue({ store, leaseMs, now })
- *     -> { enqueue, claimNext, heartbeat, complete, fail, recoverStaleJobs, getJob,
- *          listJobs, setActiveHandlers, leaseMs }
- */
+/** W9Bots v3 — Chunked Persistent Streams (SSE + Last-Event-ID resume) & */
 
 import { W9Error, randomId } from "./contracts.mjs";
 
@@ -90,14 +72,12 @@ function buildFrame(seq, eventPayload, ts) {
     eventPayload.type.trim() !== ""
   ) {
     type = eventPayload.type.trim();
-    data = Object.prototype.hasOwnProperty.call(eventPayload, "data") ? eventPayload.data : eventPayload;
+    data = Object.prototype.hasOwnProperty.call(eventPayload, "data")
+      ? eventPayload.data
+      : eventPayload;
   }
   return { seq, type, ts, data };
 }
-
-// ============================================================================
-// 1. Chunked Persistent Stream Manager
-// ============================================================================
 
 export function createChunkedStreamManager({
   store,
@@ -109,7 +89,11 @@ export function createChunkedStreamManager({
   now = () => Date.now(),
 } = {}) {
   if (!store || !store.db || typeof store.withWriteTx !== "function") {
-    throw new W9Error("INVALID_STORE", "createChunkedStreamManager requires a store from openV3Database()", 400);
+    throw new W9Error(
+      "INVALID_STORE",
+      "createChunkedStreamManager requires a store from openV3Database()",
+      400,
+    );
   }
   const blockLimit = Math.max(64, toInt(maxBlockBytes, 256 * 1024));
   const retentionLimit = Math.max(1, toInt(retentionMaxBlocks, 64));
@@ -187,11 +171,15 @@ export function createChunkedStreamManager({
 
   /** Evict the oldest blocks beyond `retentionMaxBlocks`, advancing `retention_floor`. */
   function pruneBlocksTx(db, streamId, ts) {
-    const count = db.prepare("SELECT COUNT(*) AS c FROM bot_stream_blocks WHERE stream_id = ?").get(streamId).c;
+    const count = db
+      .prepare("SELECT COUNT(*) AS c FROM bot_stream_blocks WHERE stream_id = ?")
+      .get(streamId).c;
     const excess = count - retentionLimit;
     if (excess <= 0) return null;
     const victims = db
-      .prepare("SELECT block_no, seq_to FROM bot_stream_blocks WHERE stream_id = ? ORDER BY block_no ASC LIMIT ?")
+      .prepare(
+        "SELECT block_no, seq_to FROM bot_stream_blocks WHERE stream_id = ? ORDER BY block_no ASC LIMIT ?",
+      )
       .all(streamId, excess);
     let prunedThrough = 0;
     const del = db.prepare("DELETE FROM bot_stream_blocks WHERE stream_id = ? AND block_no = ?");
@@ -209,7 +197,8 @@ export function createChunkedStreamManager({
 
   /** Read frames with seq in `(afterSeq, maxSeq]`, up to `limit`, across blocks in order. */
   function readFramesRange(db, streamId, afterSeq, maxSeq, limit) {
-    if (maxSeq <= afterSeq || limit <= 0) return { events: [], nextAfterSeq: afterSeq, hasMore: false };
+    if (maxSeq <= afterSeq || limit <= 0)
+      return { events: [], nextAfterSeq: afterSeq, hasMore: false };
     const blocks = db
       .prepare(
         `SELECT block_no, seq_from, seq_to, body FROM bot_stream_blocks
@@ -252,7 +241,9 @@ export function createChunkedStreamManager({
     const ses = sessionId == null || sessionId === "" ? "default" : String(sessionId);
     const metaJson = JSON.stringify(metadata ?? {});
     const stream = store.withWriteTx((db) => {
-      const existing = db.prepare("SELECT stream_id FROM bot_streams WHERE stream_id = ?").get(streamId);
+      const existing = db
+        .prepare("SELECT stream_id FROM bot_streams WHERE stream_id = ?")
+        .get(streamId);
       if (existing) {
         throw new W9Error("STREAM_EXISTS", `stream already exists: ${streamId}`, 409);
       }
@@ -260,7 +251,9 @@ export function createChunkedStreamManager({
       // Epoch is monotonic per (botKey, sessionId): a restarted/replaced stream can never
       // reuse sequence numbers from an older epoch.
       const maxEpoch = db
-        .prepare("SELECT COALESCE(MAX(epoch), 0) AS m FROM bot_streams WHERE bot_key = ? AND session_id = ?")
+        .prepare(
+          "SELECT COALESCE(MAX(epoch), 0) AS m FROM bot_streams WHERE bot_key = ? AND session_id = ?",
+        )
         .get(botKey, ses).m;
       const epoch = toInt(maxEpoch, 0) + 1;
       db.prepare(
@@ -292,13 +285,19 @@ export function createChunkedStreamManager({
         const f = buildFrame(seq, eventPayload, ts);
         // JSON.stringify inside appendFrameTx validates serializability inside the tx.
         appendFrameTx(db, streamId, f, ts);
-        db.prepare("UPDATE bot_streams SET last_seq = ?, updated_at_ms = ? WHERE stream_id = ?").run(seq, ts, streamId);
+        db.prepare(
+          "UPDATE bot_streams SET last_seq = ?, updated_at_ms = ? WHERE stream_id = ?",
+        ).run(seq, ts, streamId);
         pruneBlocksTx(db, streamId, ts);
         return f;
       });
     } catch (err) {
       if (err instanceof W9Error) throw err;
-      throw new W9Error("INVALID_EVENT", `event payload is not JSON-serializable: ${err?.message || err}`, 400);
+      throw new W9Error(
+        "INVALID_EVENT",
+        `event payload is not JSON-serializable: ${err?.message || err}`,
+        400,
+      );
     }
     // Persisted first, then broadcast to in-memory subscribers.
     broadcast(streamId, frame, null);
@@ -345,11 +344,9 @@ export function createChunkedStreamManager({
       pruneBlocksTx(db, streamId, ts);
       // CAS cleanup: only delete the active pointer if it still points at THIS stream,
       // so a slow-finishing old stream can never clobber a newer stream's pointer.
-      db.prepare("DELETE FROM bot_active_streams WHERE bot_key = ? AND session_id = ? AND stream_id = ?").run(
-        cur.bot_key,
-        cur.session_id,
-        streamId,
-      );
+      db.prepare(
+        "DELETE FROM bot_active_streams WHERE bot_key = ? AND session_id = ? AND stream_id = ?",
+      ).run(cur.bot_key, cur.session_id, streamId);
       return getStreamRow(db, streamId);
     });
     const stream = rowToStream(row);
@@ -463,7 +460,7 @@ export function createChunkedStreamManager({
   function broadcast(streamId, frame, closeInfo) {
     const set = subscribers.get(streamId);
     if (!set || set.size === 0) return;
-    for (const sub of [...set]) {
+    for (const sub of Array.from(set)) {
       if (sub.closed) {
         set.delete(sub);
         continue;
@@ -600,11 +597,21 @@ export function createChunkedStreamManager({
 
         const midRow = getStreamRow(store.db, streamId);
         if (!midRow) {
-          finishSub(sub, { type: "error", state: "errored", seq: sub.lastDelivered, epoch, streamId, errorMessage: "stream_missing" });
+          finishSub(sub, {
+            type: "error",
+            state: "errored",
+            seq: sub.lastDelivered,
+            epoch,
+            streamId,
+            errorMessage: "stream_missing",
+          });
           return;
         }
         if (midRow.epoch !== epoch) {
-          resyncSub(sub, "epoch_mismatch", { lastSeq: midRow.last_seq, retentionFloor: midRow.retention_floor });
+          resyncSub(sub, "epoch_mismatch", {
+            lastSeq: midRow.last_seq,
+            retentionFloor: midRow.retention_floor,
+          });
           return;
         }
         // If retention advanced past our replay cursor while we were yielding, history is lost.
@@ -711,7 +718,8 @@ export function createChunkedStreamManager({
     const releaseSlot = () => {
       activeSse.delete(sseSlot);
     };
-    const intervalMs = opts.heartbeatMs === undefined ? defaultHeartbeatMs : Math.max(0, toInt(opts.heartbeatMs, 0));
+    const intervalMs =
+      opts.heartbeatMs === undefined ? defaultHeartbeatMs : Math.max(0, toInt(opts.heartbeatMs, 0));
 
     const cleanup = () => {
       ended = true;
@@ -780,7 +788,10 @@ export function createChunkedStreamManager({
     const formatFrame = (frame) => {
       let out = "";
       const hasId =
-        frame.seq !== undefined && frame.seq !== null && Number.isFinite(Number(frame.seq)) && frame.type !== "resync";
+        frame.seq !== undefined &&
+        frame.seq !== null &&
+        Number.isFinite(Number(frame.seq)) &&
+        frame.type !== "resync";
       if (hasId) out += `id: ${frame.seq}\n`;
       out += `event: ${frame.type || "message"}\n`;
       out += `data: ${JSON.stringify(frame)}\n\n`;
@@ -856,10 +867,6 @@ export function createChunkedStreamManager({
   };
 }
 
-// ============================================================================
-// 2. Per-Bot Actor Mailbox Queue (bot_jobs)
-// ============================================================================
-
 function rowToJob(r) {
   if (!r) return null;
   let payload = null;
@@ -899,7 +906,11 @@ function rowToJob(r) {
 
 export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.now() } = {}) {
   if (!store || !store.db || typeof store.withWriteTx !== "function") {
-    throw new W9Error("INVALID_STORE", "createBotActorQueue requires a store from openV3Database()", 400);
+    throw new W9Error(
+      "INVALID_STORE",
+      "createBotActorQueue requires a store from openV3Database()",
+      400,
+    );
   }
   const lease = Math.max(1, toInt(leaseMs, 30_000));
 
@@ -912,19 +923,43 @@ export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.
 
   function queuePosition(db, botKey, priorityTime) {
     return db
-      .prepare("SELECT COUNT(*) AS c FROM bot_jobs WHERE bot_key = ? AND status = 'queued' AND priority_time <= ?")
+      .prepare(
+        "SELECT COUNT(*) AS c FROM bot_jobs WHERE bot_key = ? AND status = 'queued' AND priority_time <= ?",
+      )
       .get(botKey, priorityTime).c;
   }
 
   function nextSteerPriority(db, botKey) {
     const m = db
-      .prepare("SELECT MAX(priority_time) AS m FROM bot_jobs WHERE bot_key = ? AND priority_time < 0")
+      .prepare(
+        "SELECT MAX(priority_time) AS m FROM bot_jobs WHERE bot_key = ? AND priority_time < 0",
+      )
       .get(botKey).m;
     if (m == null) return STEER_PRIORITY_BASE + 1;
     return Math.min(toInt(m, STEER_PRIORITY_BASE) + 1, -1);
   }
 
-  function insertJob(db, { jobId, botKey, kind, status, priorityTime, payload, idempotencyKey, singleflightKey, attempts, maxAttempts, generation, lockedUntilMs, ownerPid, resultJson, errorMessage, ts }) {
+  function insertJob(
+    db,
+    {
+      jobId,
+      botKey,
+      kind,
+      status,
+      priorityTime,
+      payload,
+      idempotencyKey,
+      singleflightKey,
+      attempts,
+      maxAttempts,
+      generation,
+      lockedUntilMs,
+      ownerPid,
+      resultJson,
+      errorMessage,
+      ts,
+    },
+  ) {
     db.prepare(
       `INSERT INTO bot_jobs
          (job_id, bot_key, kind, status, priority_time, payload_json, idempotency_key, singleflight_key,
@@ -959,16 +994,22 @@ export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.
       return { ...cancelLedger.get(ledgerKey), deduplicated: true };
     }
     const targetJobId =
-      payload && typeof payload === "object" && payload.jobId != null ? String(payload.jobId) : null;
+      payload && typeof payload === "object" && payload.jobId != null
+        ? String(payload.jobId)
+        : null;
     const reason =
-      payload && typeof payload === "object" && payload.reason != null ? String(payload.reason) : "canceled_by_client";
+      payload && typeof payload === "object" && payload.reason != null
+        ? String(payload.reason)
+        : "canceled_by_client";
     let notifyTarget = null;
 
     const result = store.withWriteTx((db) => {
       const ts = toInt(now(), 0);
       let row;
       if (targetJobId) {
-        row = db.prepare("SELECT * FROM bot_jobs WHERE job_id = ? AND bot_key = ?").get(targetJobId, botKey);
+        row = db
+          .prepare("SELECT * FROM bot_jobs WHERE job_id = ? AND bot_key = ?")
+          .get(targetJobId, botKey);
       } else {
         row = db
           .prepare(
@@ -977,7 +1018,14 @@ export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.
           .get(botKey);
       }
       if (!row) {
-        return { job: null, canceled: false, queued: false, position: 0, mode: "cancel", reason: "no_running_job" };
+        return {
+          job: null,
+          canceled: false,
+          queued: false,
+          position: 0,
+          mode: "cancel",
+          reason: "no_running_job",
+        };
       }
       if (row.status === "running") {
         const res = db
@@ -987,7 +1035,14 @@ export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.
           .run(reason, ts, row.job_id, row.generation);
         if (res.changes !== 1) {
           const fresh = rowToJob(getJobStmt(db).get(row.job_id));
-          return { job: fresh, canceled: false, queued: false, position: 0, mode: "cancel", reason: "race_lost" };
+          return {
+            job: fresh,
+            canceled: false,
+            queued: false,
+            position: 0,
+            mode: "cancel",
+            reason: "race_lost",
+          };
         }
         notifyTarget = { jobId: row.job_id, generation: row.generation, reason };
         return {
@@ -1012,7 +1067,14 @@ export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.
           reason: "canceled_queued_job",
         };
       }
-      return { job: rowToJob(row), canceled: false, queued: false, position: 0, mode: "cancel", reason: "already_terminal" };
+      return {
+        job: rowToJob(row),
+        canceled: false,
+        queued: false,
+        position: 0,
+        mode: "cancel",
+        reason: "already_terminal",
+      };
     });
 
     if (notifyTarget) {
@@ -1024,7 +1086,10 @@ export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.
         typeof active.onCancel === "function"
       ) {
         try {
-          active.onCancel(notifyTarget.reason, { jobId: notifyTarget.jobId, generation: notifyTarget.generation });
+          active.onCancel(notifyTarget.reason, {
+            jobId: notifyTarget.jobId,
+            generation: notifyTarget.generation,
+          });
         } catch {
           // ignore callback failures
         }
@@ -1123,7 +1188,12 @@ export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.
             errorMessage: null,
             ts,
           });
-          notifySteer = { handler: active.onSteer, job, targetJobId: active.jobId, targetGeneration: active.generation };
+          notifySteer = {
+            handler: active.onSteer,
+            job,
+            targetJobId: active.jobId,
+            targetGeneration: active.generation,
+          };
           return {
             job,
             position: 0,
@@ -1244,7 +1314,11 @@ export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.
         )
         .run(ts + lease, ts, jobId, generation);
       if (res.changes !== 1) {
-        throw new W9Error("CLAIM_LOST", `heartbeat rejected: claim lost for job ${jobId} generation ${generation}`, 409);
+        throw new W9Error(
+          "CLAIM_LOST",
+          `heartbeat rejected: claim lost for job ${jobId} generation ${generation}`,
+          409,
+        );
       }
       return rowToJob(getJobStmt(db).get(jobId));
     });
@@ -1269,7 +1343,11 @@ export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.
         )
         .run(resultJson, ts, jobId, generation);
       if (res.changes !== 1) {
-        throw new W9Error("CLAIM_LOST", `complete rejected: claim lost for job ${jobId} generation ${generation}`, 409);
+        throw new W9Error(
+          "CLAIM_LOST",
+          `complete rejected: claim lost for job ${jobId} generation ${generation}`,
+          409,
+        );
       }
       return rowToJob(getJobStmt(db).get(jobId));
     });
@@ -1278,10 +1356,16 @@ export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.
   function fail(jobId, generation, errorMessage = "job_failed") {
     return store.withWriteTx((db) => {
       const row = db
-        .prepare("SELECT * FROM bot_jobs WHERE job_id = ? AND generation = ? AND status = 'running'")
+        .prepare(
+          "SELECT * FROM bot_jobs WHERE job_id = ? AND generation = ? AND status = 'running'",
+        )
         .get(jobId, generation);
       if (!row) {
-        throw new W9Error("CLAIM_LOST", `fail rejected: claim lost for job ${jobId} generation ${generation}`, 409);
+        throw new W9Error(
+          "CLAIM_LOST",
+          `fail rejected: claim lost for job ${jobId} generation ${generation}`,
+          409,
+        );
       }
       const ts = toInt(now(), 0);
       const msg = errorMessage == null ? "job_failed" : String(errorMessage);
@@ -1347,14 +1431,23 @@ export function createBotActorQueue({ store, leaseMs = 30_000, now = () => Date.
   function listJobs(botKey, { status = null } = {}) {
     const rows = status
       ? store.db
-          .prepare("SELECT * FROM bot_jobs WHERE bot_key = ? AND status = ? ORDER BY priority_time ASC, created_at_ms ASC")
+          .prepare(
+            "SELECT * FROM bot_jobs WHERE bot_key = ? AND status = ? ORDER BY priority_time ASC, created_at_ms ASC",
+          )
           .all(botKey, status)
-      : store.db.prepare("SELECT * FROM bot_jobs WHERE bot_key = ? ORDER BY priority_time ASC, created_at_ms ASC").all(botKey);
+      : store.db
+          .prepare(
+            "SELECT * FROM bot_jobs WHERE bot_key = ? ORDER BY priority_time ASC, created_at_ms ASC",
+          )
+          .all(botKey);
     return rows.map(rowToJob);
   }
 
   /** Register the in-memory steer/cancel hooks for the currently running job of a bot. */
-  function setActiveHandlers(botKey, { jobId = null, generation = null, onSteer = null, onCancel = null, pid = process.pid } = {}) {
+  function setActiveHandlers(
+    botKey,
+    { jobId = null, generation = null, onSteer = null, onCancel = null, pid = process.pid } = {},
+  ) {
     const token = { jobId, generation, onSteer, onCancel, pid };
     activeHandlers.set(botKey, token);
     return () => {

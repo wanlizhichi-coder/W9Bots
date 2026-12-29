@@ -3,9 +3,13 @@
  * Node.js v26 built-ins only.
  */
 
-import crypto from "node:crypto";
-import http from "node:http";
-import https from "node:https";
+import * as NodeCrypto from "node:crypto";
+import * as NodeHttp from "node:http";
+import * as NodeHttps from "node:https";
+
+const crypto = NodeCrypto;
+const http = NodeHttp;
+const https = NodeHttps;
 
 // [P2-3] Message IDs are only unique per bot: two different bots may mirror the
 // same upstream message id without colliding. The composite key is
@@ -70,7 +74,10 @@ function ensureMessageSchema(store, db) {
       .get();
     if (hasCompositeMessageUnique(current?.sql)) return;
     const existingColumns = new Set(
-      tx.prepare("PRAGMA table_info(v3_bot_messages)").all().map((c) => String(c.name)),
+      tx
+        .prepare("PRAGMA table_info(v3_bot_messages)")
+        .all()
+        .map((c) => String(c.name)),
     );
     const missing = MESSAGE_COLUMNS.filter((name) => !existingColumns.has(name));
     if (missing.length > 0) {
@@ -81,7 +88,9 @@ function ensureMessageSchema(store, db) {
     const cols = MESSAGE_COLUMNS.join(", ");
     tx.exec("DROP TABLE IF EXISTS v3_bot_messages_v2");
     tx.exec(messageTableSql("v3_bot_messages_v2"));
-    tx.exec(`INSERT OR IGNORE INTO v3_bot_messages_v2 (${cols}) SELECT ${cols} FROM v3_bot_messages`);
+    tx.exec(
+      `INSERT OR IGNORE INTO v3_bot_messages_v2 (${cols}) SELECT ${cols} FROM v3_bot_messages`,
+    );
     tx.exec("DROP TABLE v3_bot_messages");
     tx.exec("ALTER TABLE v3_bot_messages_v2 RENAME TO v3_bot_messages");
     // The old index was dropped together with the legacy table; recreate it.
@@ -115,7 +124,9 @@ function writeTx(store, fn) {
     db.exec("COMMIT");
     return result;
   } catch (error) {
-    try { db.exec("ROLLBACK"); } catch {}
+    try {
+      db.exec("ROLLBACK");
+    } catch {}
     throw error;
   }
 }
@@ -135,10 +146,14 @@ function runReadSnapshot(store, db, fn) {
   }
   try {
     const result = fn(db);
-    try { db.exec("COMMIT"); } catch {}
+    try {
+      db.exec("COMMIT");
+    } catch {}
     return result;
   } catch (error) {
-    try { db.exec("ROLLBACK"); } catch {}
+    try {
+      db.exec("ROLLBACK");
+    } catch {}
     throw error;
   }
 }
@@ -151,7 +166,11 @@ function finiteInt(value, fallback, min = -Infinity) {
 
 function parseMetadata(value) {
   if (value && typeof value === "object") return value;
-  try { return value ? JSON.parse(value) : {}; } catch { return {}; }
+  try {
+    return value ? JSON.parse(value) : {};
+  } catch {
+    return {};
+  }
 }
 
 function rowToMessage(row) {
@@ -178,15 +197,7 @@ function calculateEtag(botKey, latestSeq, maxRevisionSum) {
   return `W/"${botHash(botKey)}:${latestSeq}:${maxRevisionSum}"`;
 }
 
-/**
- * Durable per-bot, row-oriented incremental message store.
- *
- * @param {object} [options]
- * @param {object|import("node:sqlite").DatabaseSync} [options.store]
- * @param {() => number} [options.now]
- * @param {number|null} [options.maxMessagesPerBot=2000] Retain at most this many
- *   newest rows (by `seq`) per bot after each append; `0` or `null` disables trimming.
- */
+/** Durable per-bot, row-oriented incremental message store. */
 export function createIncrementalMessageStore({
   store,
   now = () => Date.now(),
@@ -196,8 +207,16 @@ export function createIncrementalMessageStore({
   const migrated = ensureMessageSchema(store, db);
   const retainLimit = normalizeRetainLimit(maxMessagesPerBot);
 
-  function appendMessage({ botKey, messageId, role, content, status = "final", metadata = {} } = {}) {
-    if (botKey == null || messageId == null) throw new TypeError("botKey and messageId are required");
+  function appendMessage({
+    botKey,
+    messageId,
+    role,
+    content,
+    status = "final",
+    metadata = {},
+  } = {}) {
+    if (botKey == null || messageId == null)
+      throw new TypeError("botKey and messageId are required");
     const key = String(botKey);
     const id = String(messageId);
     return writeTx(store, (tx) => {
@@ -205,16 +224,31 @@ export function createIncrementalMessageStore({
         .prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND message_id = ?")
         .get(key, id);
       if (existing) return rowToMessage(existing);
-      const next = tx.prepare("SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM v3_bot_messages WHERE bot_key = ?").get(key);
+      const next = tx
+        .prepare(
+          "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM v3_bot_messages WHERE bot_key = ?",
+        )
+        .get(key);
       const timestamp = finiteInt(now(), Date.now());
       tx.prepare(`INSERT INTO v3_bot_messages
         (bot_key, seq, message_id, role, content, revision, status, metadata_json, created_at_ms, updated_at_ms)
-        VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`)
-        .run(key, Number(next.next_seq), id, String(role ?? "assistant"), String(content ?? ""), String(status ?? "final"), JSON.stringify(metadata ?? {}), timestamp, timestamp);
+        VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`).run(
+        key,
+        Number(next.next_seq),
+        id,
+        String(role ?? "assistant"),
+        String(content ?? ""),
+        String(status ?? "final"),
+        JSON.stringify(metadata ?? {}),
+        timestamp,
+        timestamp,
+      );
       if (retainLimit > 0) {
         // Keep the `retainLimit` newest rows for this bot; trim only by oldest `seq`.
         const boundary = tx
-          .prepare("SELECT seq FROM v3_bot_messages WHERE bot_key = ? ORDER BY seq DESC LIMIT 1 OFFSET ?")
+          .prepare(
+            "SELECT seq FROM v3_bot_messages WHERE bot_key = ? ORDER BY seq DESC LIMIT 1 OFFSET ?",
+          )
           .get(key, retainLimit - 1);
         if (boundary) {
           tx.prepare("DELETE FROM v3_bot_messages WHERE bot_key = ? AND seq < ?").run(
@@ -223,22 +257,42 @@ export function createIncrementalMessageStore({
           );
         }
       }
-      return rowToMessage(tx.prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND seq = ?").get(key, Number(next.next_seq)));
+      return rowToMessage(
+        tx
+          .prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND seq = ?")
+          .get(key, Number(next.next_seq)),
+      );
     });
   }
 
   function patchMessage({ botKey, messageId, content, status, metadataPatch } = {}) {
-    if (botKey == null || messageId == null) throw new TypeError("botKey and messageId are required");
+    if (botKey == null || messageId == null)
+      throw new TypeError("botKey and messageId are required");
     return writeTx(store, (tx) => {
-      const old = tx.prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND message_id = ?").get(String(botKey), String(messageId));
+      const old = tx
+        .prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND message_id = ?")
+        .get(String(botKey), String(messageId));
       if (!old) return null;
-      const metadata = { ...parseMetadata(old.metadata_json), ...(metadataPatch && typeof metadataPatch === "object" ? metadataPatch : {}) };
+      const metadata = {
+        ...parseMetadata(old.metadata_json),
+        ...(metadataPatch && typeof metadataPatch === "object" ? metadataPatch : {}),
+      };
       const timestamp = Math.max(finiteInt(now(), Date.now()), Number(old.updated_at_ms) + 1);
       tx.prepare(`UPDATE v3_bot_messages
         SET content = ?, status = ?, metadata_json = ?, revision = revision + 1, updated_at_ms = ?
-        WHERE bot_key = ? AND message_id = ?`)
-        .run(content === undefined ? old.content : String(content), status === undefined ? old.status : String(status), JSON.stringify(metadata), timestamp, String(botKey), String(messageId));
-      return rowToMessage(tx.prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND message_id = ?").get(String(botKey), String(messageId)));
+        WHERE bot_key = ? AND message_id = ?`).run(
+        content === undefined ? old.content : String(content),
+        status === undefined ? old.status : String(status),
+        JSON.stringify(metadata),
+        timestamp,
+        String(botKey),
+        String(messageId),
+      );
+      return rowToMessage(
+        tx
+          .prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND message_id = ?")
+          .get(String(botKey), String(messageId)),
+      );
     });
   }
 
@@ -273,27 +327,35 @@ export function createIncrementalMessageStore({
       // [P2-5] Oldest surviving seq for this bot (null when nothing is retained).
       const trimmedBeforeSeq = latest.min_seq == null ? null : Number(latest.min_seq);
       // A caller resuming from a cursor older than the retained window has lost rows.
-      const gapDetected = Boolean(after > 0 && trimmedBeforeSeq != null && after < trimmedBeforeSeq - 1);
+      const gapDetected = Boolean(
+        after > 0 && trimmedBeforeSeq != null && after < trimmedBeforeSeq - 1,
+      );
       const etag = calculateEtag(key, latestSeq, Number(latest.max_revision_sum));
       const newRows = tx
-        .prepare("SELECT * FROM v3_bot_messages WHERE bot_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?")
+        .prepare(
+          "SELECT * FROM v3_bot_messages WHERE bot_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+        )
         .all(key, after, pageSize);
       // [P2-3] Only scan revised rows when the caller passed a positive
       // `updatedSinceMs`. With 0/omitted the query used to match every row
       // (`updated_at_ms > 0`) with `seq <= afterSeq`, so `updatedMessages` was
-      // never empty and `If-None-Match` could never produce a 304.
-      // [P2-5] `updatedAfterSeq` is an optional cursor over updated rows.
-      const updatedRows = since > 0
-        ? tx
-            .prepare(
-              "SELECT * FROM v3_bot_messages WHERE bot_key = ? AND updated_at_ms > ? AND seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?",
-            )
-            .all(key, since, updatedAfter, after, pageSize)
-        : [];
+      const updatedRows =
+        since > 0
+          ? tx
+              .prepare(
+                "SELECT * FROM v3_bot_messages WHERE bot_key = ? AND updated_at_ms > ? AND seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?",
+              )
+              .all(key, since, updatedAfter, after, pageSize)
+          : [];
       const lastDeliveredSeq = newRows.length > 0 ? Number(newRows[newRows.length - 1].seq) : null;
       const nextAfterSeq = lastDeliveredSeq == null ? after : lastDeliveredSeq;
       const hasMore = Boolean(lastDeliveredSeq != null && lastDeliveredSeq < latestSeq);
-      if (ifNoneMatch != null && String(ifNoneMatch) === etag && newRows.length === 0 && updatedRows.length === 0) {
+      if (
+        ifNoneMatch != null &&
+        String(ifNoneMatch) === etag &&
+        newRows.length === 0 &&
+        updatedRows.length === 0
+      ) {
         return {
           notModified: true,
           etag,
@@ -333,14 +395,36 @@ export function createIncrementalMessageStore({
     });
   }
 
-  return { appendMessage, patchMessage, getDelta, clearBotMessages, migrated, maxMessagesPerBot: retainLimit };
+  return {
+    appendMessage,
+    patchMessage,
+    getDelta,
+    clearBotMessages,
+    migrated,
+    maxMessagesPerBot: retainLimit,
+  };
 }
 
 /** Fast provisional report plus an optional asynchronous in-place refinement. */
-export function createTwoPhaseReporter({ messageStore, onBroadcast, refineFn = null, refineTimeoutMs = 5_000, now = () => Date.now() } = {}) {
-  if (!messageStore?.appendMessage || !messageStore?.patchMessage) throw new TypeError("messageStore is required");
+export function createTwoPhaseReporter({
+  messageStore,
+  onBroadcast,
+  refineFn = null,
+  refineTimeoutMs = 5_000,
+  now = () => Date.now(),
+} = {}) {
+  if (!messageStore?.appendMessage || !messageStore?.patchMessage)
+    throw new TypeError("messageStore is required");
   const broadcast = typeof onBroadcast === "function" ? onBroadcast : () => {};
-  function reportWorkerEvent({ botKey, reportId, eventKind, title, rawConclusion, threadUrl, metadata = {} } = {}) {
+  function reportWorkerEvent({
+    botKey,
+    reportId,
+    eventKind,
+    title,
+    rawConclusion,
+    threadUrl,
+    metadata = {},
+  } = {}) {
     const started = now();
     const message = messageStore.appendMessage({
       botKey,
@@ -350,37 +434,65 @@ export function createTwoPhaseReporter({ messageStore, onBroadcast, refineFn = n
       status: "provisional",
       metadata: { ...metadata, reportId, eventKind, threadUrl },
     });
-    try { broadcast({ type: "proactive_fast", botKey, seq: message.seq, message }); } catch {}
+    try {
+      broadcast({ type: "proactive_fast", botKey, seq: message.seq, message });
+    } catch {}
     const fastMs = Math.max(0, Number(now()) - Number(started));
     let refinementPromise = Promise.resolve(null);
     if (typeof refineFn === "function") {
-      refinementPromise = Promise.resolve().then(async () => {
-        let timedOut = false;
-        let timeoutHandle;
-        const timeout = Math.max(1, finiteInt(refineTimeoutMs, 5_000, 1));
-        let refined;
-        try {
-          refined = await Promise.race([
-            Promise.resolve().then(() => refineFn({ botKey, reportId, eventKind, title, rawConclusion, threadUrl, metadata, message })),
-            new Promise((resolve) => { timeoutHandle = setTimeout(() => { timedOut = true; resolve(null); }, timeout); }),
-          ]);
-        } finally {
-          if (timeoutHandle) clearTimeout(timeoutHandle);
-        }
-        if (timedOut || refined == null) return null;
-        const patch = typeof refined === "string" ? { content: refined } : refined;
-        const updated = messageStore.patchMessage({
-          botKey,
-          messageId: message.messageId,
-          content: patch.content === undefined ? message.content : patch.content,
-          status: patch.status === undefined ? "refined" : patch.status,
-          metadataPatch: patch.metadataPatch || patch.metadata,
-        });
-        if (updated) {
-          try { broadcast({ type: "proactive_refined", botKey, seq: updated.seq, revision: updated.revision, message: updated }); } catch {}
-        }
-        return updated;
-      }).catch(() => null);
+      refinementPromise = Promise.resolve()
+        .then(async () => {
+          let timedOut = false;
+          let timeoutHandle;
+          const timeout = Math.max(1, finiteInt(refineTimeoutMs, 5_000, 1));
+          let refined;
+          try {
+            refined = await Promise.race([
+              Promise.resolve().then(() =>
+                refineFn({
+                  botKey,
+                  reportId,
+                  eventKind,
+                  title,
+                  rawConclusion,
+                  threadUrl,
+                  metadata,
+                  message,
+                }),
+              ),
+              new Promise((resolve) => {
+                timeoutHandle = setTimeout(() => {
+                  timedOut = true;
+                  resolve(null);
+                }, timeout);
+              }),
+            ]);
+          } finally {
+            if (timeoutHandle) clearTimeout(timeoutHandle);
+          }
+          if (timedOut || refined == null) return null;
+          const patch = typeof refined === "string" ? { content: refined } : refined;
+          const updated = messageStore.patchMessage({
+            botKey,
+            messageId: message.messageId,
+            content: patch.content === undefined ? message.content : patch.content,
+            status: patch.status === undefined ? "refined" : patch.status,
+            metadataPatch: patch.metadataPatch || patch.metadata,
+          });
+          if (updated) {
+            try {
+              broadcast({
+                type: "proactive_refined",
+                botKey,
+                seq: updated.seq,
+                revision: updated.revision,
+                message: updated,
+              });
+            } catch {}
+          }
+          return updated;
+        })
+        .catch(() => null);
     }
     return { message, fastMs, refinementPromise };
   }
@@ -400,10 +512,22 @@ function percentile(values, p) {
 export const KEEP_ALIVE_METRIC_SAMPLE_LIMIT = 128;
 
 /** Reusable HTTP/HTTPS keep-alive agents with endpoint latency metrics. */
-export function createKeepAliveAgentPool({ maxSockets = 16, keepAliveMsecs = 30_000, maxMetricSamples = KEEP_ALIVE_METRIC_SAMPLE_LIMIT } = {}) {
+export function createKeepAliveAgentPool({
+  maxSockets = 16,
+  keepAliveMsecs = 30_000,
+  maxMetricSamples = KEEP_ALIVE_METRIC_SAMPLE_LIMIT,
+} = {}) {
   const agents = {
-    http: new http.Agent({ keepAlive: true, maxSockets: finiteInt(maxSockets, 16, 1), keepAliveMsecs: finiteInt(keepAliveMsecs, 30_000, 0) }),
-    https: new https.Agent({ keepAlive: true, maxSockets: finiteInt(maxSockets, 16, 1), keepAliveMsecs: finiteInt(keepAliveMsecs, 30_000, 0) }),
+    http: new http.Agent({
+      keepAlive: true,
+      maxSockets: finiteInt(maxSockets, 16, 1),
+      keepAliveMsecs: finiteInt(keepAliveMsecs, 30_000, 0),
+    }),
+    https: new https.Agent({
+      keepAlive: true,
+      maxSockets: finiteInt(maxSockets, 16, 1),
+      keepAliveMsecs: finiteInt(keepAliveMsecs, 30_000, 0),
+    }),
   };
   const sampleLimit = finiteInt(maxMetricSamples, KEEP_ALIVE_METRIC_SAMPLE_LIMIT, 1);
   const metrics = new Map();
@@ -420,7 +544,11 @@ export function createKeepAliveAgentPool({ maxSockets = 16, keepAliveMsecs = 30_
       rows = [];
       metrics.set(key, rows);
     }
-    rows.push({ ttftMs: Math.max(0, Number(ttftMs) || 0), totalMs: Math.max(0, Number(totalMs) || 0), ok: Boolean(ok) });
+    rows.push({
+      ttftMs: Math.max(0, Number(ttftMs) || 0),
+      totalMs: Math.max(0, Number(totalMs) || 0),
+      ok: Boolean(ok),
+    });
     // Bounded ring buffer: drop the oldest samples once the cap is exceeded.
     if (rows.length > sampleLimit) rows.splice(0, rows.length - sampleLimit);
   }
@@ -442,11 +570,17 @@ export function createKeepAliveAgentPool({ maxSockets = 16, keepAliveMsecs = 30_
   function getStats() {
     const result = {};
     const all = [];
-    for (const [endpoint, rows] of metrics) { result[endpoint] = summarize(rows); all.push(...rows); }
+    for (const [endpoint, rows] of metrics) {
+      result[endpoint] = summarize(rows);
+      all.push(...rows);
+    }
     result.total = summarize(all);
     return result;
   }
-  function destroy() { agents.http.destroy(); agents.https.destroy(); }
+  function destroy() {
+    agents.http.destroy();
+    agents.https.destroy();
+  }
   return { getAgent, recordMetric, getStats, destroy };
 }
 
@@ -459,21 +593,44 @@ export function createSseDeltaBatcher({ flushIntervalMs = 24, maxBatchBytes = 51
   let bytes = 0;
   let timer = null;
   let closed = false;
-  function clearTimer() { if (timer !== null) { clearTimeout(timer); timer = null; } }
-  function emit(frame) { try { onFlush(frame); } catch {} }
+  function clearTimer() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+  function emit(frame) {
+    try {
+      onFlush(frame);
+    } catch {}
+  }
   function flush() {
-    if (!chunks.length) { clearTimer(); return null; }
+    if (!chunks.length) {
+      clearTimer();
+      return null;
+    }
     clearTimer();
     const frame = { type: "delta", text: chunks.join(""), mergedChunks: chunks.length };
-    chunks = []; bytes = 0; emit(frame); return frame;
+    chunks = [];
+    bytes = 0;
+    emit(frame);
+    return frame;
   }
-  function schedule() { if (timer === null) timer = setTimeout(() => { timer = null; flush(); }, interval); }
+  function schedule() {
+    if (timer === null)
+      timer = setTimeout(() => {
+        timer = null;
+        flush();
+      }, interval);
+  }
   function pushDelta(text) {
     if (closed) return false;
     const value = String(text ?? "");
     if (!value) return true;
-    chunks.push(value); bytes += Buffer.byteLength(value);
-    if (bytes >= maxBytes) flush(); else schedule();
+    chunks.push(value);
+    bytes += Buffer.byteLength(value);
+    if (bytes >= maxBytes) flush();
+    else schedule();
     return true;
   }
   function pushControl(frame) {
@@ -482,12 +639,21 @@ export function createSseDeltaBatcher({ flushIntervalMs = 24, maxBatchBytes = 51
     emit(frame);
     return true;
   }
-  function close() { if (closed) return; flush(); clearTimer(); closed = true; }
+  function close() {
+    if (closed) return;
+    flush();
+    clearTimer();
+    closed = true;
+  }
   return { pushDelta, pushControl, flush, close };
 }
 
 /** TTL-scoped, single-flight MCP session reuse pool. */
-export function createMcpSessionPool({ createSession, ttlMs = 300_000, now = () => Date.now() } = {}) {
+export function createMcpSessionPool({
+  createSession,
+  ttlMs = 300_000,
+  now = () => Date.now(),
+} = {}) {
   if (typeof createSession !== "function") throw new TypeError("createSession is required");
   const sessions = new Map();
   const pending = new Map();
@@ -498,24 +664,39 @@ export function createMcpSessionPool({ createSession, ttlMs = 300_000, now = () 
     const timestamp = Number(now());
     if (current && timestamp - current.createdAt < ttl) return current.session;
     if (pending.has(key)) return pending.get(key);
-    const promise = Promise.resolve().then(() => createSession(environmentId)).then((session) => {
-      sessions.set(key, { session, createdAt: Number(now()) });
-      pending.delete(key);
-      return session;
-    }, (error) => {
-      pending.delete(key);
-      sessions.delete(key);
-      throw error;
-    });
+    const promise = Promise.resolve()
+      .then(() => createSession(environmentId))
+      .then(
+        (session) => {
+          sessions.set(key, { session, createdAt: Number(now()) });
+          pending.delete(key);
+          return session;
+        },
+        (error) => {
+          pending.delete(key);
+          sessions.delete(key);
+          throw error;
+        },
+      );
     pending.set(key, promise);
     return promise;
   }
-  function invalidate(environmentId) { sessions.delete(String(environmentId)); }
+  function invalidate(environmentId) {
+    sessions.delete(String(environmentId));
+  }
   async function call(environmentId, fn) {
     const key = String(environmentId);
     const session = await getSession(key);
-    try { return await fn(session); } catch (error) { invalidate(key); throw error; }
+    try {
+      return await fn(session);
+    } catch (error) {
+      invalidate(key);
+      throw error;
+    }
   }
-  function clear() { sessions.clear(); pending.clear(); }
+  function clear() {
+    sessions.clear();
+    pending.clear();
+  }
   return { getSession, call, invalidate, clear, size: () => sessions.size };
 }

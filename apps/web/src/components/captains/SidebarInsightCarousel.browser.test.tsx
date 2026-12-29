@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
@@ -36,6 +36,10 @@ const SAMPLE_USAGE = [
 ];
 
 function renderCarousel(extraProps: Partial<Parameters<typeof ActivityHeatmap>[0]> = {}) {
+  window.localStorage.removeItem(INSIGHT_SLIDE_STORAGE_KEY);
+  window.localStorage.removeItem(HEATMAP_COLLAPSED_STORAGE_KEY);
+  window.localStorage.removeItem(GITHUB_USERNAME_STORAGE_KEY);
+  window.localStorage.removeItem(USAGE_METRIC_STORAGE_KEY);
   return render(
     <div style={{ width: 268, padding: 12, background: "#f8fafc" }}>
       <ActivityHeatmap
@@ -50,13 +54,6 @@ function renderCarousel(extraProps: Partial<Parameters<typeof ActivityHeatmap>[0
   );
 }
 
-beforeEach(() => {
-  window.localStorage.removeItem(INSIGHT_SLIDE_STORAGE_KEY);
-  window.localStorage.removeItem(HEATMAP_COLLAPSED_STORAGE_KEY);
-  window.localStorage.removeItem(GITHUB_USERNAME_STORAGE_KEY);
-  window.localStorage.removeItem(USAGE_METRIC_STORAGE_KEY);
-});
-
 describe("SidebarInsightCarousel vertical switching", () => {
   it("renders right-side indicator dots with active highlight and switches on click without auto-play", async () => {
     await using screen = await renderCarousel();
@@ -64,9 +61,15 @@ describe("SidebarInsightCarousel vertical switching", () => {
     const section = screen.container.querySelector("[data-insight-carousel]")!;
     expect(section.getAttribute("data-active-slide")).toBe("activity");
 
-    const activityDot = screen.container.querySelector<HTMLButtonElement>('[data-carousel-dot="activity"]')!;
-    const githubDot = screen.container.querySelector<HTMLButtonElement>('[data-carousel-dot="github"]')!;
-    const usageDot = screen.container.querySelector<HTMLButtonElement>('[data-carousel-dot="usage"]')!;
+    const activityDot = screen.container.querySelector<HTMLButtonElement>(
+      '[data-carousel-dot="activity"]',
+    )!;
+    const githubDot = screen.container.querySelector<HTMLButtonElement>(
+      '[data-carousel-dot="github"]',
+    )!;
+    const usageDot = screen.container.querySelector<HTMLButtonElement>(
+      '[data-carousel-dot="usage"]',
+    )!;
 
     expect(activityDot.getAttribute("aria-selected")).toBe("true");
     expect(githubDot.getAttribute("aria-selected")).toBe("false");
@@ -78,7 +81,9 @@ describe("SidebarInsightCarousel vertical switching", () => {
     expect(githubDot.getAttribute("aria-selected")).toBe("true");
     expect(activityDot.getAttribute("aria-selected")).toBe("false");
     expect(screen.container.querySelector(".ah-title")?.textContent).toBe("GitHub");
-    expect(screen.container.querySelector(".ah-meta")?.textContent).toBe("17 contributions · 20 weeks");
+    expect(screen.container.querySelector(".ah-meta")?.textContent).toBe(
+      "17 contributions · 20 weeks",
+    );
 
     // Click Usage dot -> switches to Usage slide and renders curve + metric toggle.
     await userEvent.click(usageDot);
@@ -94,6 +99,7 @@ describe("SidebarInsightCarousel vertical switching", () => {
     expect(screen.container.querySelector(".ah-meta")?.textContent).toBe("$13.40 · 30d");
 
     // Default: NO auto-play after waiting.
+    // oxlint-disable-next-line t3code/no-real-time-wait-in-tests, t3code/no-frame-waits-in-browser-tests -- verifying absence of auto-play timer in real browser DOM
     await new Promise((resolve) => setTimeout(resolve, 650));
     expect(section.getAttribute("data-active-slide")).toBe("usage");
   });
@@ -102,7 +108,9 @@ describe("SidebarInsightCarousel vertical switching", () => {
     await using screen = await renderCarousel();
 
     const section = screen.container.querySelector("[data-insight-carousel]")!;
-    const viewport = screen.container.querySelector<HTMLElement>('[data-carousel-viewport="true"]')!;
+    const viewport = screen.container.querySelector<HTMLElement>(
+      '[data-carousel-viewport="true"]',
+    )!;
 
     // Focusing the carousel viewport allows ArrowDown / ArrowUp to switch slides.
     viewport.focus();
@@ -128,7 +136,9 @@ describe("SidebarInsightCarousel vertical switching", () => {
     expect(document.activeElement?.getAttribute("data-date")).toBe("2026-12-23");
 
     // ArrowDown on the right dot tablist switches slides and moves focus to the newly selected dot.
-    const activityDot = screen.container.querySelector<HTMLButtonElement>('[data-carousel-dot="activity"]')!;
+    const activityDot = screen.container.querySelector<HTMLButtonElement>(
+      '[data-carousel-dot="activity"]',
+    )!;
     activityDot.focus();
     await userEvent.keyboard("{ArrowDown}");
     expect(section.getAttribute("data-active-slide")).toBe("github");
@@ -144,7 +154,9 @@ describe("SidebarInsightCarousel vertical switching", () => {
     const stage = screen.container.querySelector<HTMLElement>(".ah-stage")!;
 
     // Horizontal wheel is ignored.
-    stage.dispatchEvent(new WheelEvent("wheel", { deltaX: 80, deltaY: 10, bubbles: true, cancelable: true }));
+    stage.dispatchEvent(
+      new WheelEvent("wheel", { deltaX: 80, deltaY: 10, bubbles: true, cancelable: true }),
+    );
     expect(section.getAttribute("data-active-slide")).toBe("activity");
 
     // Deliberate downward wheel advances one slide and prevents default.
@@ -155,10 +167,12 @@ describe("SidebarInsightCarousel vertical switching", () => {
 
     // Immediate inertial wheel tail does NOT skip straight to usage.
     stage.dispatchEvent(new WheelEvent("wheel", { deltaY: 90, bubbles: true, cancelable: true }));
+    // oxlint-disable-next-line t3code/no-real-time-wait-in-tests, t3code/no-frame-waits-in-browser-tests -- verifying wheel inertial cooldown suppression in real browser DOM
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(section.getAttribute("data-active-slide")).toBe("github");
 
     // After cooldown expires, scrolling up returns to activity.
+    // oxlint-disable-next-line t3code/no-real-time-wait-in-tests, t3code/no-frame-waits-in-browser-tests -- waiting for wheel cooldown window to elapse in real browser DOM
     await new Promise((resolve) => setTimeout(resolve, 340));
     stage.dispatchEvent(new WheelEvent("wheel", { deltaY: -54, bubbles: true, cancelable: true }));
     await expect.poll(() => section.getAttribute("data-active-slide")).toBe("activity");
@@ -168,42 +182,99 @@ describe("SidebarInsightCarousel vertical switching", () => {
     await using screen = await renderCarousel();
 
     const section = screen.container.querySelector("[data-insight-carousel]")!;
-    const viewport = screen.container.querySelector<HTMLElement>('[data-carousel-viewport="true"]')!;
+    const viewport = screen.container.querySelector<HTMLElement>(
+      '[data-carousel-viewport="true"]',
+    )!;
 
     // Horizontal touch swipe does not switch.
     viewport.dispatchEvent(
-      new PointerEvent("pointerdown", { pointerId: 1, pointerType: "touch", clientX: 100, clientY: 100, bubbles: true }),
+      new PointerEvent("pointerdown", {
+        pointerId: 1,
+        pointerType: "touch",
+        clientX: 100,
+        clientY: 100,
+        bubbles: true,
+      }),
     );
     viewport.dispatchEvent(
-      new PointerEvent("pointermove", { pointerId: 1, pointerType: "touch", clientX: 40, clientY: 90, bubbles: true }),
+      new PointerEvent("pointermove", {
+        pointerId: 1,
+        pointerType: "touch",
+        clientX: 40,
+        clientY: 90,
+        bubbles: true,
+      }),
     );
     viewport.dispatchEvent(
-      new PointerEvent("pointerup", { pointerId: 1, pointerType: "touch", clientX: 40, clientY: 90, bubbles: true }),
+      new PointerEvent("pointerup", {
+        pointerId: 1,
+        pointerType: "touch",
+        clientX: 40,
+        clientY: 90,
+        bubbles: true,
+      }),
     );
+    // oxlint-disable-next-line t3code/no-real-time-wait-in-tests, t3code/no-frame-waits-in-browser-tests -- verifying horizontal pointer swipe does not switch slides in real browser DOM
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(section.getAttribute("data-active-slide")).toBe("activity");
 
     // Vertical swipe UP advances to GitHub.
     viewport.dispatchEvent(
-      new PointerEvent("pointerdown", { pointerId: 2, pointerType: "touch", clientX: 100, clientY: 120, bubbles: true }),
+      new PointerEvent("pointerdown", {
+        pointerId: 2,
+        pointerType: "touch",
+        clientX: 100,
+        clientY: 120,
+        bubbles: true,
+      }),
     );
     viewport.dispatchEvent(
-      new PointerEvent("pointermove", { pointerId: 2, pointerType: "touch", clientX: 102, clientY: 70, bubbles: true }),
+      new PointerEvent("pointermove", {
+        pointerId: 2,
+        pointerType: "touch",
+        clientX: 102,
+        clientY: 70,
+        bubbles: true,
+      }),
     );
     viewport.dispatchEvent(
-      new PointerEvent("pointerup", { pointerId: 2, pointerType: "touch", clientX: 102, clientY: 70, bubbles: true }),
+      new PointerEvent("pointerup", {
+        pointerId: 2,
+        pointerType: "touch",
+        clientX: 102,
+        clientY: 70,
+        bubbles: true,
+      }),
     );
     await expect.poll(() => section.getAttribute("data-active-slide")).toBe("github");
 
     // Vertical swipe DOWN returns to Activity.
     viewport.dispatchEvent(
-      new PointerEvent("pointerdown", { pointerId: 3, pointerType: "touch", clientX: 100, clientY: 60, bubbles: true }),
+      new PointerEvent("pointerdown", {
+        pointerId: 3,
+        pointerType: "touch",
+        clientX: 100,
+        clientY: 60,
+        bubbles: true,
+      }),
     );
     viewport.dispatchEvent(
-      new PointerEvent("pointermove", { pointerId: 3, pointerType: "touch", clientX: 98, clientY: 115, bubbles: true }),
+      new PointerEvent("pointermove", {
+        pointerId: 3,
+        pointerType: "touch",
+        clientX: 98,
+        clientY: 115,
+        bubbles: true,
+      }),
     );
     viewport.dispatchEvent(
-      new PointerEvent("pointerup", { pointerId: 3, pointerType: "touch", clientX: 98, clientY: 115, bubbles: true }),
+      new PointerEvent("pointerup", {
+        pointerId: 3,
+        pointerType: "touch",
+        clientX: 98,
+        clientY: 115,
+        bubbles: true,
+      }),
     );
     await expect.poll(() => section.getAttribute("data-active-slide")).toBe("activity");
   });
@@ -224,10 +295,14 @@ describe("SidebarInsightCarousel vertical switching", () => {
     const card = screen.container.querySelector<HTMLElement>(".ah-card")!;
     const heightActivity = Math.round(card.getBoundingClientRect().height);
 
-    await userEvent.click(screen.container.querySelector<HTMLButtonElement>('[data-carousel-dot="github"]')!);
+    await userEvent.click(
+      screen.container.querySelector<HTMLButtonElement>('[data-carousel-dot="github"]')!,
+    );
     const heightGitHub = Math.round(card.getBoundingClientRect().height);
 
-    await userEvent.click(screen.container.querySelector<HTMLButtonElement>('[data-carousel-dot="usage"]')!);
+    await userEvent.click(
+      screen.container.querySelector<HTMLButtonElement>('[data-carousel-dot="usage"]')!,
+    );
     const heightUsage = Math.round(card.getBoundingClientRect().height);
 
     // Sub-pixel layout rounding can differ by 1px between slides; anything larger is a real layout jump.

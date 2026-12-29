@@ -1,5 +1,5 @@
 import type { ScopedThreadRef } from "@t3tools/contracts";
-import { type ComponentProps, useLayoutEffect, useMemo } from "react";
+import { type ComponentProps, useLayoutEffect } from "react";
 import { useIncrementalTimelineEntries } from "../../hooks/useIncrementalTimelineEntries";
 import type { TimelineEntriesInput, TimelineEntry } from "../../session-logic";
 import { useTimelineVisibleTurnItems } from "../../state/entities";
@@ -49,7 +49,7 @@ export function ThreadTimeline({
     remembered,
   );
   const baseEntries = draftEntries ?? serverEntries;
-  const entries = useMemo(() => {
+  const entries = (() => {
     if (!extraEntries || extraEntries.length === 0) return baseEntries;
     if (baseEntries.length === 0) return extraEntries;
     const seen = new Set(baseEntries.map((entry) => entry.id));
@@ -62,7 +62,7 @@ export function ThreadTimeline({
     }
     merged.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     return merged;
-  }, [baseEntries, extraEntries]);
+  })();
   const displayedEntries = resolveThreadSwitchTimeline({
     loading: entries.length === 0 && syncing,
     activeThreadKey,
