@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
 import * as NodeTest from "node:test";
 import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
@@ -5,6 +6,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import {
+  activeSubagentIds,
   buildSshControlMasterArgs,
   buildSubagentCommandSpec,
   clearCommandExistsCache,
@@ -189,7 +191,7 @@ test("SSH ControlMaster args inject short isolated ControlPath <= 96 bytes by de
   );
   const muxParentStat = fs.lstatSync(path.dirname(pathA1));
   assert.equal(muxParentStat.isDirectory(), true);
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- standalone node:test suite outside Effect
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- standalone Node test outside Effect runtime
   if (process.platform !== "win32") {
     assert.equal(muxParentStat.mode & 0o777, 0o700, "ControlMaster socket directory must be 0700");
   }
@@ -453,4 +455,237 @@ test("appendCapture preserves final answer when trailing JSONL line has no trail
   managerClaude.dispose();
   assert.equal(finishedClaude.status, "completed");
   assert.equal(finishedClaude.summary, "Claude 尾行无换行最终结论");
+
+  /**
+   * Write an executable fake agent binary (plain /bin/sh script) so child startup is
+   * fast and deterministic — no Node runtime boot delay in timing assertions.
+   */
+  async function writeFakeAgentBin(dir, name, shellBody) {
+    const binPath = path.join(dir, `${name}-bin`);
+    await fsp.writeFile(binPath, `#!/bin/sh\n${shellBody}\n`, { encoding: "utf8", mode: 0o755 });
+    await fsp.chmod(binPath, 0o755);
+    return binPath;
+  }
+
+  /** Kill a detached grandchild recorded in `pidFile` (best-effort test cleanup). */
+  async function killRecordedPid(pidFile) {
+    try {
+      const raw = (await fsp.readFile(pidFile, "utf8")).trim();
+      const pid = Number(raw);
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+
+  async function withEnv(overrides, fn) {
+    const previous = {};
+    for (const key of Object.keys(overrides)) {
+      previous[key] = process.env[key];
+      if (overrides[key] === undefined) delete process.env[key];
+      else process.env[key] = overrides[key];
+    }
+    try {
+      return await fn();
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  test("B07-006 a throwing onState callback never leaks concurrency slots or hangs ctx.promise", async () => {
+    const warnings = [];
+    let stateCalls = 0;
+    const manager = createSubagentManager({
+      maxConcurrent: 1,
+      executor: async ({ writeStdout }) => {
+        writeStdout("done\n");
+        return { exitCode: 0, output: "completed output" };
+      },
+      onState: () => {
+        stateCalls += 1;
+        throw new Error("onState exploded");
+      },
+      warn: (...args) => warnings.push(args.map(String).join(" ")),
+    });
+
+    try {
+      const first = manager.spawn({ title: "first", brief: "b", timeoutSec: 30 });
+      const firstRecord = await first.promise;
+      assert.equal(firstRecord.status, "completed");
+      assert.equal(stateCalls, 1);
+      assert.equal(manager.activeCount, 0, "slot must be released even when onState throws");
+      assert.equal(manager.has(first.subagentId), false);
+      assert.equal(activeSubagentIds.has(first.subagentId), false);
+      assert.ok(
+        warnings.some(
+          (line) => line.includes("onState callback failed") && line.includes("onState exploded"),
+        ),
+        `expected isolated onState warning, got ${JSON.stringify(warnings)}`,
+      );
+
+      // The single concurrency slot is reusable: a leak would throw "并发数已达上限".
+      const second = manager.spawn({ title: "second", brief: "b", timeoutSec: 30 });
+      const secondRecord = await second.promise;
+      assert.equal(secondRecord.status, "completed");
+      assert.equal(stateCalls, 2);
+      assert.equal(manager.activeCount, 0);
+      assert.equal(activeSubagentIds.has(second.subagentId), false);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  test("B07-006 timeout timers are unref'd so pending subagents never pin the event loop", async () => {
+    const originalSetTimeout = globalThis.setTimeout;
+    const captured = [];
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      const handle = originalSetTimeout(fn, ms, ...args);
+      if (ms === 5000) captured.push(handle);
+      return handle;
+    };
+    const manager = createSubagentManager({
+      minTimeoutMs: 1000,
+      timeoutGraceMs: 20,
+      executor: async ({ signal }) => {
+        await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+        return { status: "timeout" };
+      },
+    });
+    try {
+      const spawned = manager.spawn({ title: "timer", brief: "b", timeoutSec: 5 });
+      // run(ctx) installs the timeout timer synchronously before awaiting the executor.
+      assert.equal(captured.length, 1, "expected the subagent timeout timer to be created");
+      assert.equal(
+        typeof captured[0].hasRef === "function" && captured[0].hasRef(),
+        false,
+        "timeout timer must be unref'd",
+      );
+      manager.cancel(spawned.subagentId);
+      await spawned.promise;
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+      manager.dispose();
+    }
+  });
+
+  test("B07-006 child exit with pipes held open by a detached grandchild still finishes and frees the slot", async (t) => {
+    const dir = await makeTempDir(t, "w9-subagent-exit-fallback-");
+    const pidFile = path.join(dir, "grandchild.pid");
+    // The direct child exits immediately; a setsid()'d grandchild (/bin/sleep 3) inherits
+    // stdout/stderr and keeps the pipes open, so Node's "close" only fires ~3s later.
+    const bin = await writeFakeAgentBin(
+      dir,
+      "exit-with-open-pipes",
+      [
+        `perl -e 'use POSIX (); POSIX::setsid(); exec @ARGV' /bin/sleep 3 &`,
+        `echo $! > ${JSON.stringify(pidFile)}`,
+        `echo "partial output"`,
+        `exit 0`,
+      ].join("\n"),
+    );
+    t.after(() => killRecordedPid(pidFile));
+
+    await withEnv(
+      {
+        W9_SUBAGENT_CODEX_BIN: bin,
+        W9_SUBAGENT_CODEX_MODEL: "gpt-6.3-astra",
+        W9_SUBAGENT_SSH_MAP: undefined,
+      },
+      async () => {
+        const manager = createSubagentManager({ exitFallbackMs: 60, timeoutGraceMs: 60 });
+        try {
+          const startedAt = Date.now();
+          const spawned = manager.spawn({
+            title: "open pipes",
+            brief: "b",
+            agent: "codex",
+            model: "gpt-6.3-astra",
+            cwd: dir,
+            timeoutSec: 30,
+          });
+          const record = await spawned.promise;
+          const elapsed = Date.now() - startedAt;
+          assert.equal(
+            record.status,
+            "completed",
+            `expected completed, got ${JSON.stringify(record.error)}`,
+          );
+          assert.equal(record.exitCode, 0);
+          assert.ok(
+            elapsed < 1500,
+            `exit fallback must finish before the grandchild exits (took ${elapsed}ms)`,
+          );
+          assert.equal(manager.activeCount, 0, "slot must be released after the exit fallback");
+          assert.equal(manager.has(spawned.subagentId), false);
+          assert.equal(activeSubagentIds.has(spawned.subagentId), false);
+        } finally {
+          manager.dispose();
+        }
+      },
+    );
+  });
+
+  test("B07-006 SIGKILL after cancel still reclaims the slot when a detached grandchild keeps the pipes open", async (t) => {
+    const dir = await makeTempDir(t, "w9-subagent-sigkill-fallback-");
+    const pidFile = path.join(dir, "grandchild.pid");
+    // The direct child ignores SIGTERM (so cancel escalates to SIGKILL after graceMs) and a
+    // setsid()'d grandchild escapes the process-group kill while keeping the pipes open.
+    const bin = await writeFakeAgentBin(
+      dir,
+      "ignore-sigterm",
+      [
+        `trap '' TERM`,
+        `perl -e 'use POSIX (); POSIX::setsid(); exec @ARGV' /bin/sleep 3 &`,
+        `echo $! > ${JSON.stringify(pidFile)}`,
+        `echo "ready"`,
+        `while true; do /bin/sleep 1; done`,
+      ].join("\n"),
+    );
+    t.after(() => killRecordedPid(pidFile));
+
+    await withEnv(
+      {
+        W9_SUBAGENT_CODEX_BIN: bin,
+        W9_SUBAGENT_CODEX_MODEL: "gpt-6.3-astra",
+        W9_SUBAGENT_SSH_MAP: undefined,
+      },
+      async () => {
+        const manager = createSubagentManager({ exitFallbackMs: 60, timeoutGraceMs: 60 });
+        try {
+          const spawned = manager.spawn({
+            title: "sigkill",
+            brief: "b",
+            agent: "codex",
+            model: "gpt-6.3-astra",
+            cwd: dir,
+            timeoutSec: 30,
+          });
+          // Give the child a moment to install its SIGTERM trap and spawn the grandchild.
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          const cancelAt = Date.now();
+          const cancelled = manager.cancel(spawned.subagentId);
+          assert.equal(cancelled.cancelled, true);
+          const record = await spawned.promise;
+          const elapsed = Date.now() - cancelAt;
+          assert.equal(record.status, "cancelled");
+          assert.ok(
+            elapsed < 1500,
+            `SIGKILL exit fallback must reclaim the slot promptly (took ${elapsed}ms)`,
+          );
+          assert.equal(
+            manager.activeCount,
+            0,
+            "slot must be released after SIGKILL + exit fallback",
+          );
+          assert.equal(manager.has(spawned.subagentId), false);
+          assert.equal(activeSubagentIds.has(spawned.subagentId), false);
+        } finally {
+          manager.dispose();
+        }
+      },
+    );
+  });
 });

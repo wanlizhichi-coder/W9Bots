@@ -963,7 +963,13 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
     };
   }, [sessionKey]);
 
-  const hasRawPending = cards.some((card) => card.status === "pending");
+  // [B02-001] Only tick while some raw-pending card carries a finite deadline:
+  // cards inside the 6s grace window still need ticks to prune + notify, while
+  // deadline-less cards have nothing to count down (the old timer keyed off
+  // `hasRawPending` alone and spun forever when no deadline was finite).
+  const hasTickingDeadline = cards.some(
+    (card) => card.status === "pending" && Number.isFinite(card.expiresAtMs),
+  );
   const soonestPendingExpiryMs = (() => {
     let soonest = Number.POSITIVE_INFINITY;
     for (const card of cards) {
@@ -981,7 +987,7 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
   // —— 自适应心跳：最近到期 >120s 放宽至 10s，进入最后 120s 切回 1s 读秒；隐藏标签页暂停并在切回可见时立刻对齐 Date.now() ——
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- runs 1s countdown timer while approval cards have ticking deadlines
   useEffect(() => {
-    if (!hasRawPending) return;
+    if (!hasTickingDeadline) return;
     let disposed = false;
     let timerId: number | null = null;
 
@@ -1061,12 +1067,24 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
         document.removeEventListener("visibilitychange", handleVisibilityChange);
       }
     };
-  }, [hasRawPending, soonestPendingExpiryMs]);
+  }, [hasTickingDeadline, soonestPendingExpiryMs]);
 
-  const visibleCards = sortApprovalCards(cards.filter((card) => card.status === "pending"));
+  // [B02-001] Keep rendering through the 6s "已过期" grace window: cards whose raw
+  // status is still `pending` but whose effective status is `expired` stay in the
+  const visibleCards = sortApprovalCards(
+    cards.filter(
+      (card) =>
+        card.status === "pending" &&
+        !(Number.isFinite(card.expiresAtMs) && nowMs >= card.expiresAtMs + LOCAL_EXPIRY_GRACE_MS),
+    ),
+  );
 
   const pendingCards = visibleCards.filter(
     (card) => getEffectiveApprovalStatus(card, nowMs) === "pending",
+  );
+
+  const graceCards = visibleCards.filter(
+    (card) => getEffectiveApprovalStatus(card, nowMs) !== "pending",
   );
 
   const handleDecide = (card: V3ApprovalCard, decision: string) => {
@@ -1129,7 +1147,10 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
   };
 
   const pendingCount = pendingCards.length;
-  if (pendingCount === 0 || visibleCards.length === 0) return null;
+  const graceCount = graceCards.length;
+  // [B02-001] Stay mounted while cards are pending OR inside the 6s expired grace
+  // window; only unmount once pruneStaleCards has emptied the queue.
+  if (visibleCards.length === 0) return null;
 
   const soonestPending = pendingCards[0];
   const collapsedTtl = soonestPending ? formatRemainingTtl(soonestPending.expiresAtMs, nowMs) : "";
@@ -1164,7 +1185,9 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
             <span aria-hidden="true" className="text-warning-foreground/70 ">
               ·
             </span>
-            <span className="text-warning-foreground/90 text-xs ">{pendingCount} 项待确认</span>
+            <span className="text-warning-foreground/90 text-xs ">
+              {pendingCount > 0 ? `${pendingCount} 项待确认` : `${graceCount} 项已过期`}
+            </span>
           </span>
           <span className="ml-auto flex shrink-0 items-center gap-2">
             {!expanded && soonestPending ? (

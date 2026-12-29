@@ -1100,7 +1100,7 @@ test("unfreeze rejects allowed approvals of another kind (403 APPROVAL_KIND_MISM
 test("group room @Bot mentions auto-register the bot and drain real replies back into the room (incl. multi-hop LoopGuard)", async () => {
   const executed = [];
   const { rt } = createRuntime({
-    executeRoomWakeup: async ({ member, message, contextText, model: _model }) => {
+    executeRoomWakeup: async ({ member, message, contextText }) => {
       executed.push({
         memberId: member.memberId,
         botId: member.botId,
@@ -3299,6 +3299,485 @@ test("CW-06 router: listRoomMessages short-circuits SQLite query when afterSeq >
       messageSelectCount,
       1,
       "should query group_room_messages when afterSeq < room.lastSeq",
+    );
+  } finally {
+    rt.close();
+  }
+});
+
+test("B11-003 restricted operator-ui reaches in-scope approvals, rooms, kanban, tasks, bots, routines and reservations while out-of-scope resources stay 403", async () => {
+  const { rt } = createRuntime();
+  const remoteIp = "100.64.0.5";
+  try {
+    const restricted = seedDevice(rt, {
+      token: "tok-b11-003-restricted",
+      role: "operator-ui",
+      allowedBots: ["kckj:*"],
+      label: "restricted-op",
+    });
+    const wildcard = seedDevice(rt, {
+      token: "tok-b11-003-wildcard",
+      role: "operator-ui",
+      allowedBots: ["*"],
+      label: "wildcard-op",
+    });
+    const authHeaders = (token) => ({
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    });
+    const asRestricted = (method, url, body) =>
+      call(rt, {
+        method,
+        url,
+        remoteAddress: remoteIp,
+        headers: authHeaders(restricted.token),
+        ...(body !== undefined ? { body } : {}),
+      });
+    const asWildcard = (method, url, body) =>
+      call(rt, {
+        method,
+        url,
+        remoteAddress: remoteIp,
+        headers: authHeaders(wildcard.token),
+        ...(body !== undefined ? { body } : {}),
+      });
+    const asLoopback = (method, url, body) =>
+      call(rt, {
+        method,
+        url,
+        remoteAddress: "127.0.0.1",
+        ...(body !== undefined ? { body } : {}),
+      });
+
+    for (const roomId of ["room-kckj", "room-other", "room-mixed", "room-empty"]) {
+      const created = await asLoopback("POST", "/api/v3/rooms", { roomId, title: roomId });
+      assert.equal(created.state.status, 201, created.state.body);
+    }
+    const addMember = (roomId, memberId, botId) =>
+      asLoopback("POST", `/api/v3/rooms/${roomId}/members`, {
+        memberId,
+        threadId: `thr-${memberId}`,
+        botId,
+        displayName: memberId,
+      });
+    assert.equal((await addMember("room-kckj", "m-kckj", "kckj:alpha")).state.status, 201);
+    assert.equal((await addMember("room-other", "m-other", "other:beta")).state.status, 201);
+    assert.equal((await addMember("room-mixed", "m-kckj-mix", "kckj:alpha")).state.status, 201);
+    assert.equal((await addMember("room-mixed", "m-other-mix", "other:beta")).state.status, 201);
+
+    const createTask = (taskId, extra = {}) =>
+      asLoopback("POST", "/api/v3/tasks", { taskId, title: taskId, ...extra });
+    assert.equal((await createTask("t-kckj", { assignee: "kckj:alpha" })).state.status, 201);
+    assert.equal((await createTask("t-other", { assignee: "other:beta" })).state.status, 201);
+    assert.equal((await createTask("t-room-kckj", { roomId: "room-kckj" })).state.status, 201);
+    assert.equal((await createTask("t-room-other", { roomId: "room-other" })).state.status, 201);
+    assert.equal((await createTask("t-unassigned")).state.status, 201);
+
+    const approvalKckj = rt.approvals.createApproval({
+      kind: "deploy",
+      botKey: "kckj:alpha",
+      sourceSessionKey: "sess:shared",
+      actionPayload: {},
+      presentation: { title: "kckj?" },
+    });
+    const approvalOther = rt.approvals.createApproval({
+      kind: "deploy",
+      botKey: "other:beta",
+      sourceSessionKey: "sess:shared",
+      actionPayload: {},
+      presentation: { title: "other?" },
+    });
+
+    const routineKckj = await asLoopback("POST", "/api/v3/routines", {
+      botId: "kckj:alpha",
+      title: "kckj routine",
+      prompt: "p",
+      scheduleKind: "interval",
+      scheduleExpr: "60000",
+    });
+    assert.equal(routineKckj.state.status, 201, routineKckj.state.body);
+    const routineOther = await asLoopback("POST", "/api/v3/routines", {
+      botId: "other:beta",
+      title: "other routine",
+      prompt: "p",
+      scheduleKind: "interval",
+      scheduleExpr: "60000",
+    });
+    assert.equal(routineOther.state.status, 201, routineOther.state.body);
+
+    const resKckj = await asLoopback("POST", "/api/v3/reservations", {
+      holderId: "kckj:alpha",
+      pathPattern: "apps/a/*",
+    });
+    const resOther = await asLoopback("POST", "/api/v3/reservations", {
+      holderId: "other:beta",
+      pathPattern: "apps/b/*",
+    });
+    assert.equal(resKckj.state.status, 201, resKckj.state.body);
+    assert.equal(resOther.state.status, 201, resOther.state.body);
+
+    const pendingRestricted = await asRestricted("GET", "/api/v3/approvals?status=pending");
+    assert.equal(pendingRestricted.state.status, 200, pendingRestricted.state.body);
+    assert.deepEqual(
+      pendingRestricted.json().approvals.map((a) => a.approvalId),
+      [approvalKckj.approvalId],
+      "restricted operator only lists in-scope approvals",
+    );
+    const sessionPendingRestricted = await asRestricted(
+      "GET",
+      "/api/v3/approvals/pending?sessionKey=sess:shared",
+    );
+    assert.equal(sessionPendingRestricted.state.status, 200, sessionPendingRestricted.state.body);
+    assert.deepEqual(
+      sessionPendingRestricted.json().approvals.map((a) => a.approvalId),
+      [approvalKckj.approvalId],
+    );
+    const decideKckj = await asRestricted(
+      "POST",
+      `/api/v3/approvals/${encodeURIComponent(approvalKckj.approvalId)}/decide`,
+      { decision: "allow-once" },
+    );
+    assert.equal(decideKckj.state.status, 200, decideKckj.state.body);
+    const decideOther = await asRestricted(
+      "POST",
+      `/api/v3/approvals/${encodeURIComponent(approvalOther.approvalId)}/decide`,
+      { decision: "allow-once" },
+    );
+    assert.equal(decideOther.state.status, 403);
+    assert.equal(decideOther.json().code, "BOT_FORBIDDEN");
+    assert.equal(rt.approvals.getApproval(approvalOther.approvalId).status, "pending");
+
+    const roomsRestricted = await asRestricted("GET", "/api/v3/rooms");
+    assert.equal(roomsRestricted.state.status, 200, roomsRestricted.state.body);
+    assert.deepEqual(
+      roomsRestricted
+        .json()
+        .rooms.map((r) => r.roomId)
+        .sort(),
+      ["room-empty", "room-kckj"],
+      "mixed/out-of-scope rooms must be filtered out",
+    );
+    assert.equal((await asRestricted("GET", "/api/v3/rooms/room-kckj")).state.status, 200);
+    assert.equal((await asRestricted("GET", "/api/v3/rooms/room-empty")).state.status, 200);
+    for (const deniedRoom of ["room-other", "room-mixed"]) {
+      const denied = await asRestricted("GET", `/api/v3/rooms/${deniedRoom}`);
+      assert.equal(denied.state.status, 403, `${deniedRoom}: ${denied.state.body}`);
+      assert.equal(denied.json().code, "BOT_FORBIDDEN");
+    }
+    const patchKckj = await asRestricted("PATCH", "/api/v3/rooms/room-kckj", { title: "renamed" });
+    assert.equal(patchKckj.state.status, 200, patchKckj.state.body);
+    assert.equal(
+      (await asRestricted("PATCH", "/api/v3/rooms/room-other", { title: "hack" })).state.status,
+      403,
+    );
+    const postKckj = await asRestricted("POST", "/api/v3/rooms/room-kckj/messages", {
+      senderType: "human",
+      content: "hello in-scope room",
+    });
+    assert.equal(postKckj.state.status, 201, postKckj.state.body);
+    const postOther = await asRestricted("POST", "/api/v3/rooms/room-other/messages", {
+      senderType: "human",
+      content: "should be denied",
+    });
+    assert.equal(postOther.state.status, 403);
+    const inviteOther = await asRestricted("POST", "/api/v3/rooms/room-kckj/members", {
+      memberId: "m-other-invite",
+      threadId: "thr-other-invite",
+      botId: "other:beta",
+      displayName: "other",
+    });
+    assert.equal(
+      inviteOther.state.status,
+      403,
+      "restricted operator cannot invite an out-of-scope bot",
+    );
+    const inviteKckj = await asRestricted("POST", "/api/v3/rooms/room-kckj/members", {
+      memberId: "m-kckj-beta",
+      threadId: "thr-kckj-beta",
+      botId: "kckj:beta",
+      displayName: "kckj-beta",
+    });
+    assert.equal(inviteKckj.state.status, 201, inviteKckj.state.body);
+    const createRoom = await asRestricted("POST", "/api/v3/rooms", {
+      roomId: "room-created-by-restricted",
+      title: "new",
+    });
+    assert.equal(createRoom.state.status, 201, createRoom.state.body);
+    assert.equal((await asRestricted("DELETE", "/api/v3/rooms/room-other")).state.status, 403);
+
+    const kanbanRestricted = await asRestricted("GET", "/api/v3/kanban");
+    assert.equal(kanbanRestricted.state.status, 200, kanbanRestricted.state.body);
+    const restrictedBoard = kanbanRestricted.json();
+    assert.ok(findTask(restrictedBoard, "t-kckj"), "in-scope assignee task is visible");
+    assert.ok(findTask(restrictedBoard, "t-room-kckj"), "in-scope room task is visible");
+    assert.ok(findTask(restrictedBoard, "t-unassigned"), "unassociated task is visible");
+    assert.equal(
+      findTask(restrictedBoard, "t-other"),
+      null,
+      "out-of-scope assignee task must be hidden",
+    );
+    assert.equal(
+      findTask(restrictedBoard, "t-room-other"),
+      null,
+      "out-of-scope room task must be hidden",
+    );
+    const boardAlias = await asRestricted("GET", "/api/v3/board/kanban");
+    assert.equal(boardAlias.state.status, 200);
+    assert.equal(findTask(boardAlias.json(), "t-other"), null);
+
+    const readyRestricted = await asRestricted("GET", "/api/v3/tasks/ready");
+    assert.equal(readyRestricted.state.status, 200, readyRestricted.state.body);
+    const readyIds = readyRestricted.json().tasks.map((t) => t.task_id);
+    assert.ok(readyIds.includes("t-kckj"));
+    assert.ok(readyIds.includes("t-room-kckj"));
+    assert.equal(readyIds.includes("t-other"), false);
+    assert.equal(readyIds.includes("t-room-other"), false);
+    assert.equal(
+      (await asRestricted("GET", "/api/v3/tasks/ready?assignee=other:beta")).state.status,
+      403,
+    );
+    const readyKckj = await asRestricted("GET", "/api/v3/tasks/ready?assignee=kckj:alpha");
+    assert.equal(readyKckj.state.status, 200, readyKckj.state.body);
+    assert.deepEqual(
+      readyKckj.json().tasks.map((t) => t.task_id),
+      ["t-kckj"],
+    );
+
+    assert.equal(
+      (
+        await asRestricted("POST", "/api/v3/tasks", {
+          taskId: "t-new-other",
+          title: "x",
+          assignee: "other:beta",
+        })
+      ).state.status,
+      403,
+    );
+    assert.equal(
+      (
+        await asRestricted("POST", "/api/v3/tasks", {
+          taskId: "t-new-kckj",
+          title: "x",
+          assignee: "kckj:alpha",
+        })
+      ).state.status,
+      201,
+    );
+    assert.equal(
+      (await asRestricted("PATCH", "/api/v3/tasks/t-kckj", { title: "renamed" })).state.status,
+      200,
+    );
+    assert.equal(
+      (await asRestricted("PATCH", "/api/v3/tasks/t-kckj", { assignee: "other:beta" })).state
+        .status,
+      403,
+      "restricted operator cannot reassign a task to an out-of-scope bot",
+    );
+    assert.equal(
+      (await asRestricted("PATCH", "/api/v3/tasks/t-other", { title: "hack" })).state.status,
+      403,
+    );
+    assert.equal((await asRestricted("DELETE", "/api/v3/tasks/t-other")).state.status, 403);
+    assert.equal((await asRestricted("DELETE", "/api/v3/tasks/t-room-kckj")).state.status, 200);
+    assert.equal(
+      (await asRestricted("POST", "/api/v3/tasks/t-kckj/dependencies", { dependsOnId: "t-other" }))
+        .state.status,
+      403,
+      "cannot depend on an out-of-scope task",
+    );
+    assert.equal(
+      (
+        await asRestricted("POST", "/api/v3/tasks/t-kckj/dependencies", {
+          dependsOnId: "t-new-kckj",
+        })
+      ).state.status,
+      201,
+    );
+
+    const botsRestricted = await asRestricted("GET", "/api/v3/bots");
+    assert.equal(botsRestricted.state.status, 200, botsRestricted.state.body);
+    const restrictedBotIds = botsRestricted.json().bots.map((b) => b.botId);
+    assert.ok(restrictedBotIds.includes("kckj:alpha"));
+    assert.equal(
+      restrictedBotIds.includes("other:beta"),
+      false,
+      "out-of-scope bot must be filtered out",
+    );
+    assert.equal(
+      restrictedBotIds.every((id) => id.startsWith("kckj:")),
+      true,
+    );
+    assert.equal(
+      (await asRestricted("POST", "/api/v3/bots", { botId: "other:gamma", name: "Gamma" })).state
+        .status,
+      403,
+    );
+    assert.equal(
+      (await asRestricted("POST", "/api/v3/bots", { botId: "kckj:gamma", name: "Gamma" })).state
+        .status,
+      201,
+    );
+
+    const routinesRestricted = await asRestricted("GET", "/api/v3/routines");
+    assert.equal(routinesRestricted.state.status, 200, routinesRestricted.state.body);
+    assert.deepEqual(
+      routinesRestricted.json().routines.map((r) => r.bot_id ?? r.botId),
+      ["kckj:alpha"],
+    );
+    assert.equal(
+      (await asRestricted("GET", "/api/v3/routines?botId=other:beta")).state.status,
+      403,
+    );
+    assert.equal(
+      (
+        await asRestricted("POST", "/api/v3/routines", {
+          botId: "other:beta",
+          title: "r",
+          prompt: "p",
+          scheduleKind: "interval",
+          scheduleExpr: "60000",
+        })
+      ).state.status,
+      403,
+    );
+    assert.equal(
+      (
+        await asRestricted("POST", "/api/v3/routines", {
+          botId: "kckj:alpha",
+          title: "r2",
+          prompt: "p",
+          scheduleKind: "interval",
+          scheduleExpr: "60000",
+        })
+      ).state.status,
+      201,
+    );
+
+    const reservationsRestricted = await asRestricted("GET", "/api/v3/reservations");
+    assert.equal(reservationsRestricted.state.status, 200, reservationsRestricted.state.body);
+    assert.deepEqual(
+      reservationsRestricted.json().reservations.map((r) => r.holderId),
+      ["kckj:alpha"],
+    );
+    assert.equal(
+      (
+        await asRestricted("POST", "/api/v3/reservations", {
+          holderId: "other:beta",
+          pathPattern: "apps/c/*",
+        })
+      ).state.status,
+      403,
+    );
+    assert.equal(
+      (
+        await asRestricted(
+          "DELETE",
+          `/api/v3/file-reservations/${resOther.json().reservationId}`,
+          {},
+        )
+      ).state.status,
+      403,
+    );
+    assert.equal(
+      (
+        await asRestricted("DELETE", `/api/v3/file-reservations/${resKckj.json().reservationId}`, {
+          holderId: "kckj:alpha",
+        })
+      ).state.status,
+      200,
+    );
+
+    assert.equal((await asRestricted("GET", "/api/v3/status")).state.status, 403);
+    assert.equal((await asRestricted("GET", "/api/v3/metrics")).state.status, 403);
+    assert.equal((await asRestricted("POST", "/api/v3/routines/tick", {})).state.status, 403);
+
+    const roomsWildcard = await asWildcard("GET", "/api/v3/rooms");
+    assert.equal(roomsWildcard.state.status, 200);
+    assert.deepEqual(
+      roomsWildcard
+        .json()
+        .rooms.map((r) => r.roomId)
+        .sort(),
+      ["room-created-by-restricted", "room-empty", "room-kckj", "room-mixed", "room-other"],
+    );
+    const kanbanWildcard = await asWildcard("GET", "/api/v3/kanban");
+    assert.ok(
+      findTask(kanbanWildcard.json(), "t-other"),
+      "wildcard operator still sees out-of-scope tasks",
+    );
+    const approvalsWildcard = await asWildcard("GET", "/api/v3/approvals?status=pending");
+    assert.deepEqual(
+      approvalsWildcard.json().approvals.map((a) => a.approvalId),
+      [approvalOther.approvalId],
+    );
+    const botsWildcard = await asWildcard("GET", "/api/v3/bots");
+    assert.ok(botsWildcard.json().bots.some((b) => b.botId === "other:beta"));
+    const routinesWildcard = await asWildcard("GET", "/api/v3/routines");
+    assert.ok(routinesWildcard.json().routines.some((r) => (r.bot_id ?? r.botId) === "other:beta"));
+  } finally {
+    rt.close();
+  }
+});
+
+test("B11-001 restricted operator-ui revoke uses scope coverage (kckj:* covers narrower kckj:foo device)", async () => {
+  const { rt } = createRuntime();
+  const remoteIp = "100.64.0.8";
+  try {
+    const restricted = seedDevice(rt, {
+      token: "tok-b11-001-restricted",
+      role: "operator-ui",
+      allowedBots: ["kckj:*"],
+      label: "restricted",
+    });
+    const narrower = seedDevice(rt, {
+      token: "tok-b11-001-narrower",
+      role: "operator-ui",
+      allowedBots: ["kckj:foo"],
+      label: "narrower-in-scope",
+    });
+    const outsider = seedDevice(rt, {
+      token: "tok-b11-001-outsider",
+      role: "operator-ui",
+      allowedBots: ["other:bar"],
+      label: "outsider",
+    });
+    const wildcard = seedDevice(rt, {
+      token: "tok-b11-001-wildcard",
+      role: "operator-ui",
+      allowedBots: ["*"],
+      label: "wildcard",
+    });
+    const revoke = (body) =>
+      call(rt, {
+        method: "POST",
+        url: "/api/v3/auth/revoke",
+        remoteAddress: remoteIp,
+        headers: {
+          authorization: `Bearer ${restricted.token}`,
+          "content-type": "application/json",
+        },
+        body,
+      });
+
+    // Out-of-scope and wildcard devices remain refused.
+    assert.equal((await revoke({ deviceId: outsider.deviceId })).state.status, 403);
+    assert.equal((await revoke({ deviceId: wildcard.deviceId })).state.status, 403);
+    assert.equal(
+      rt.store.db
+        .prepare("SELECT revoked_at_ms FROM auth_devices WHERE device_id = ?")
+        .get(outsider.deviceId).revoked_at_ms,
+      null,
+    );
+
+    // A narrower device fully covered by `kckj:*` can now be revoked.
+    const covered = await revoke({ deviceId: narrower.deviceId });
+    assert.equal(covered.state.status, 200, covered.state.body);
+    assert.equal(covered.json().revoked, true);
+    assert.notEqual(
+      rt.store.db
+        .prepare("SELECT revoked_at_ms FROM auth_devices WHERE device_id = ?")
+        .get(narrower.deviceId).revoked_at_ms,
+      null,
     );
   } finally {
     rt.close();

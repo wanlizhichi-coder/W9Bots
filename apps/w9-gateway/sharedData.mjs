@@ -8,7 +8,6 @@ import {
 } from "./backgroundRuntime.mjs";
 
 const { randomBytes } = NodeCrypto;
-const { mkdir, readFile, rename, unlink, writeFile, stat } = NodeFSP;
 const path = NodePath;
 
 /**
@@ -319,7 +318,7 @@ export function createSharedDataStore(options = {}) {
 
   async function readFileSignature() {
     try {
-      const info = await stat(filePath);
+      const info = await NodeFSP.stat(filePath);
       return `${info.mtimeMs}:${info.size}`;
     } catch (error) {
       if (error?.code === "ENOENT") return "MISSING";
@@ -328,9 +327,12 @@ export function createSharedDataStore(options = {}) {
   }
 
   let queue = Promise.resolve();
+  // Number of queued/in-flight locked operations (writes mutate `tables` in memory
+  // before `persistTables()` commits or rolls back, so readers must wait for them).
+  let pendingLocks = 0;
   async function acquireFileLock() {
     try {
-      await mkdir(resolvedDir, { recursive: true });
+      await NodeFSP.mkdir(resolvedDir, { recursive: true });
     } catch (error) {
       throw new Error(
         `Failed to access shared data directory ${resolvedDir}: ${error?.message ?? String(error)}`,
@@ -347,14 +349,34 @@ export function createSharedDataStore(options = {}) {
     }
   }
   function withLock(task, createDir = true) {
+    pendingLocks += 1;
     const run = queue.then(async () => {
       if (!createDir) {
+        let dirInfo = null;
         try {
-          const info = await stat(resolvedDir);
-          if (!info.isDirectory()) return task();
+          dirInfo = await NodeFSP.stat(resolvedDir);
         } catch (error) {
-          if (error?.code === "ENOENT") return task();
-          throw error;
+          if (error?.code !== "ENOENT") {
+            throw new Error(
+              `Failed to read shared data store at ${filePath}: ${error?.message ?? String(error)}`,
+              { cause: error },
+            );
+          }
+        }
+        if (!dirInfo || !dirInfo.isDirectory()) {
+          if (dirInfo) {
+            // [B07-003] The store directory was replaced by a non-directory (e.g. a
+            // regular file): surface the failure instead of serving stale memory.
+            throw new Error(
+              `Failed to read shared data store at ${filePath}: ${resolvedDir} is not a directory`,
+            );
+          }
+          // Missing directory/file is an empty store; never serve stale in-memory rows.
+          if (loaded) {
+            tables = new Map();
+            loadedSignature = "MISSING";
+          }
+          return await task();
         }
       }
       const release = await acquireFileLock();
@@ -369,21 +391,39 @@ export function createSharedDataStore(options = {}) {
         await release();
       }
     });
-    queue = run.then(
-      () => undefined,
-      () => undefined,
+    const settled = run.then(
+      () => {
+        pendingLocks -= 1;
+      },
+      () => {
+        pendingLocks -= 1;
+      },
     );
+    queue = settled.then(() => undefined);
     return run;
   }
 
   async function withReadSnapshot(task) {
+    // [B07-003] Wait for every queued/in-flight write to commit or roll back before
+    // consulting in-memory state; otherwise a concurrent write's uncommitted rows
+    // (which may still roll back on persist failure) would leak into reads.
+    while (pendingLocks > 0) {
+      await queue;
+    }
     if (loaded && loadedSignature !== null) {
+      let signature;
       try {
-        const signature = await readFileSignature();
-        if (signature === loadedSignature) return await task();
-      } catch {
-        // Stat failures fall through to the locked reload path below.
+        signature = await readFileSignature();
+      } catch (error) {
+        // Stat failures other than a missing file (e.g. ENOTDIR/EACCES) must be
+        // surfaced, never silently masked by serving stale in-memory state.
+        throw new Error(
+          `Failed to read shared data store at ${filePath}: ${error?.message ?? String(error)}`,
+          { cause: error },
+        );
       }
+      // Re-check after the async stat: a write may have started while it was in flight.
+      if (pendingLocks === 0 && signature === loadedSignature) return await task();
     }
     return withLock(task, false);
   }
@@ -407,7 +447,7 @@ export function createSharedDataStore(options = {}) {
   async function loadTablesFromDisk() {
     let raw;
     try {
-      raw = await readFile(filePath, "utf8");
+      raw = await NodeFSP.readFile(filePath, "utf8");
     } catch (error) {
       if (error && error.code === "ENOENT") {
         return new Map();
@@ -556,17 +596,17 @@ export function createSharedDataStore(options = {}) {
         null,
         2,
       );
-      await mkdir(resolvedDir, { recursive: true });
+      await NodeFSP.mkdir(resolvedDir, { recursive: true });
       tempPath = `${filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-      await writeFile(tempPath, payload, { encoding: "utf8", mode: 0o600 });
-      await rename(tempPath, filePath);
+      await NodeFSP.writeFile(tempPath, payload, { encoding: "utf8", mode: 0o600 });
+      await NodeFSP.rename(tempPath, filePath);
       tempPath = null;
       loaded = true;
       loadedSignature = await readFileSignature().catch(() => null);
     } catch (error) {
       if (tempPath) {
         try {
-          await unlink(tempPath);
+          await NodeFSP.unlink(tempPath);
         } catch {
           // Best-effort cleanup; the original store file is untouched.
         }

@@ -824,6 +824,351 @@ export function createV3Runtime({
     return undefined;
   }
 
+  /** Restricted bot patterns for an authenticated non-wildcard operator-ui device, else null. */
+  function restrictedOperatorScope(principal) {
+    if (
+      !principal ||
+      principal.authenticated !== true ||
+      principal.role !== PRINCIPAL_ROLES.OPERATOR_UI
+    ) {
+      return null;
+    }
+    const bots = Array.isArray(principal.allowedBots) ? principal.allowedBots.map(String) : [];
+    if (bots.includes("*")) return null;
+    return bots;
+  }
+
+  function scopeCoversBot(scope, botKey) {
+    if (!Array.isArray(scope)) return true;
+    const key = typeof botKey === "string" ? botKey.trim() : "";
+    if (!key) return false;
+    return scope.some((pattern) => botScopeCovers(pattern, key));
+  }
+
+  function scopeCoversAllBots(scope, botKeys) {
+    if (!Array.isArray(scope)) return true;
+    return botKeys.every((key) => scopeCoversBot(scope, key));
+  }
+
+  function resolveStreamBotKey(pathname) {
+    const streamMatch = String(pathname || "").match(
+      /^\/api\/v3\/streams\/([^/]+)\/(?:events|close)$/,
+    );
+    if (!streamMatch) return undefined;
+    try {
+      const stream = streams.getStream(safeDecode(streamMatch[1]));
+      return stream?.botKey || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Bot key for ACL purposes: path/query/body first, then the stream's owning botKey. */
+  function resolveAuthBotKey(method, pathname, url, body) {
+    return extractAuthBotKey(method, pathname, url, body) || resolveStreamBotKey(pathname);
+  }
+
+  function approvalBotKeyById(approvalId) {
+    const id = typeof approvalId === "string" ? approvalId.trim() : "";
+    if (!id) return null;
+    try {
+      const row = store.db.prepare("SELECT bot_key FROM approvals WHERE approval_id = ?").get(id);
+      if (row && typeof row.bot_key === "string" && row.bot_key.trim()) return row.bot_key.trim();
+    } catch {
+      // fall through to the approvals engine
+    }
+    try {
+      const approval = approvals.getApproval(id);
+      if (approval && typeof approval.botKey === "string" && approval.botKey.trim())
+        return approval.botKey.trim();
+    } catch {
+      // unknown approval
+    }
+    return null;
+  }
+
+  /** Every bot id that ever belonged to a room (active, muted or removed). */
+  function roomMemberBotIds(roomId) {
+    try {
+      return store.db
+        .prepare("SELECT DISTINCT bot_id FROM group_room_members WHERE room_id = ?")
+        .all(String(roomId ?? ""))
+        .map((row) => (typeof row?.bot_id === "string" ? row.bot_id.trim() : ""))
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * A room is in scope only when every bot that belongs (or belonged) to it is
+   * covered by the caller's scope; a memberless room holds no other bot's data.
+   */
+  function roomAccessibleToScope(roomId, scope) {
+    if (!Array.isArray(scope)) return true;
+    if (!groupRooms.getRoom(roomId)) return false;
+    return scopeCoversAllBots(scope, roomMemberBotIds(roomId));
+  }
+
+  /** Bot ids a task is associated with: assignee, room members, routine owner and ancestors. */
+  function taskBotAssociations(task, depth = 0, seen = new Set()) {
+    if (!task || typeof task !== "object" || depth > 8) return [];
+    const taskId = task.task_id ?? task.taskId;
+    if (typeof taskId === "string" && taskId) {
+      if (seen.has(taskId)) return [];
+      seen.add(taskId);
+    }
+    const keys = [];
+    const assignee = typeof task.assignee === "string" ? task.assignee.trim() : "";
+    if (assignee) keys.push(assignee);
+    const roomId =
+      typeof task.room_id === "string"
+        ? task.room_id
+        : typeof task.roomId === "string"
+          ? task.roomId
+          : "";
+    if (roomId) keys.push(...roomMemberBotIds(roomId));
+    if (task.origin_kind === "routine" && typeof task.origin_id === "string" && task.origin_id) {
+      try {
+        const routine = store.db
+          .prepare("SELECT bot_id FROM v3_routines WHERE routine_id = ?")
+          .get(task.origin_id);
+        if (routine?.bot_id) keys.push(String(routine.bot_id));
+      } catch {
+        // routine may no longer exist
+      }
+    }
+    if (
+      task.origin_kind === "group_room" &&
+      typeof task.origin_id === "string" &&
+      task.origin_id &&
+      !roomId
+    ) {
+      keys.push(...roomMemberBotIds(task.origin_id));
+    }
+    const parentId = typeof task.parent_task_id === "string" ? task.parent_task_id : "";
+    if (parentId) {
+      try {
+        const parent = store.db.prepare("SELECT * FROM v3_tasks WHERE task_id = ?").get(parentId);
+        if (parent) keys.push(...taskBotAssociations(parent, depth + 1, seen));
+      } catch {
+        // ignore missing parent
+      }
+    }
+    return [...new Set(keys)];
+  }
+
+  function taskAccessibleToScope(task, scope) {
+    if (!Array.isArray(scope)) return true;
+    if (!task || typeof task !== "object") return false;
+    return scopeCoversAllBots(scope, taskBotAssociations(task));
+  }
+
+  function taskRowById(taskId) {
+    try {
+      return (
+        store.db.prepare("SELECT * FROM v3_tasks WHERE task_id = ?").get(String(taskId ?? "")) ??
+        null
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  function routineBotKey(routineId) {
+    if (typeof routineId !== "string" || !routineId.trim()) return null;
+    try {
+      const row = store.db
+        .prepare("SELECT bot_id FROM v3_routines WHERE routine_id = ?")
+        .get(routineId.trim());
+      return row?.bot_id ? String(row.bot_id) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function reservationHolderId(reservationId) {
+    try {
+      const row = store.db
+        .prepare("SELECT holder_id FROM file_reservations WHERE reservation_id = ?")
+        .get(String(reservationId ?? ""));
+      return row?.holder_id ? String(row.holder_id) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Route-level authorization for restricted operator-ui principals when the
+   * generic `authorizeAction` check had no top-level botKey to evaluate.
+   * Returns true only when the target resource(s) are provably inside scope.
+   */
+  function authorizeScopedOperatorRoute(principal, { method, pathname, url, body }) {
+    const scope = restrictedOperatorScope(principal);
+    if (scope === null) return false;
+    const m = String(method || "GET").toUpperCase();
+    const path = String(pathname || "/");
+    const bodyObj = isPlainObject(body) ? body : {};
+    const query = url && typeof url.searchParams?.get === "function" ? url.searchParams : null;
+
+    const approvalActionMatch = path.match(/^\/api\/v3\/approvals\/([^/]+)\/(?:decide|consume)$/);
+    if (approvalActionMatch) {
+      if (m !== "POST") return false;
+      const botKey = approvalBotKeyById(safeDecode(approvalActionMatch[1]));
+      return Boolean(botKey) && scopeCoversBot(scope, botKey);
+    }
+    if (
+      m === "GET" &&
+      (path === "/api/v3/approvals" ||
+        path === "/api/v3/approvals/pending" ||
+        path === "/api/v3/approvals/stream")
+    ) {
+      // Handlers filter lists / SSE snapshots to approvals whose botKey is in scope.
+      return true;
+    }
+
+    if (path === "/api/v3/rooms") {
+      if (m === "GET") return true; // list is filtered to rooms fully inside scope
+      if (m === "POST") return true; // creating an empty room associates no other bot
+      return false;
+    }
+    const roomMatch = path.match(/^\/api\/v3\/rooms\/([^/]+)(?:\/(.*))?$/);
+    if (roomMatch) {
+      const roomId = safeDecode(roomMatch[1]);
+      const rest = roomMatch[2] || "";
+      if (!roomAccessibleToScope(roomId, scope)) return false;
+      if (rest === "members" && m === "POST") {
+        // The invited bot itself must be inside the caller's scope.
+        const memberBotId = pick(bodyObj, "botId", "bot_id");
+        return typeof memberBotId === "string" && scopeCoversBot(scope, memberBotId);
+      }
+      if (rest.startsWith("members/") && m === "DELETE") {
+        const memberId = safeDecode(rest.slice("members/".length));
+        try {
+          const row = store.db
+            .prepare("SELECT bot_id FROM group_room_members WHERE room_id = ? AND member_id = ?")
+            .get(roomId, memberId);
+          if (row?.bot_id && !scopeCoversBot(scope, row.bot_id)) return false;
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    if ((path === "/api/v3/kanban" || path === "/api/v3/board/kanban") && m === "GET") {
+      return true; // handler filters tasks to in-scope associations
+    }
+    if (path === "/api/v3/tasks/ready" && m === "GET") {
+      const assignee = query?.get("assignee");
+      if (assignee && !scopeCoversBot(scope, assignee)) return false;
+      return true; // handler filters to in-scope assignees when no assignee is given
+    }
+    if (path === "/api/v3/tasks") {
+      if (m !== "POST") return false;
+      const assignee = pick(
+        bodyObj,
+        "assignee",
+        "assigneeBotId",
+        "assignee_bot_id",
+        "assignee_bot",
+      );
+      if (typeof assignee === "string" && assignee.trim() && !scopeCoversBot(scope, assignee))
+        return false;
+      const roomId = pick(bodyObj, "roomId", "room_id");
+      if (typeof roomId === "string" && roomId.trim() && !roomAccessibleToScope(roomId, scope))
+        return false;
+      if (pick(bodyObj, "originKind", "origin_kind") === "routine") {
+        const botKey = routineBotKey(pick(bodyObj, "originId", "origin_id"));
+        if (botKey && !scopeCoversBot(scope, botKey)) return false;
+      }
+      return true;
+    }
+    const taskMatch = path.match(/^\/api\/v3\/tasks\/([^/]+)(?:\/([^/]+))?$/);
+    if (taskMatch) {
+      const taskId = safeDecode(taskMatch[1]);
+      const action = taskMatch[2] || "";
+      const task = taskRowById(taskId);
+      if (!task || !taskAccessibleToScope(task, scope)) return false;
+      if (m === "PATCH" && !action) {
+        const hasAssignee =
+          Object.prototype.hasOwnProperty.call(bodyObj, "assignee") ||
+          Object.prototype.hasOwnProperty.call(bodyObj, "assigneeBotId") ||
+          Object.prototype.hasOwnProperty.call(bodyObj, "assignee_bot_id") ||
+          Object.prototype.hasOwnProperty.call(bodyObj, "assignee_bot");
+        if (hasAssignee) {
+          const assignee = pick(
+            bodyObj,
+            "assignee",
+            "assigneeBotId",
+            "assignee_bot_id",
+            "assignee_bot",
+          );
+          if (typeof assignee === "string" && assignee.trim() && !scopeCoversBot(scope, assignee))
+            return false;
+        }
+      }
+      if (action === "dependencies" && m === "POST") {
+        const depId = pick(
+          bodyObj,
+          "dependsOnId",
+          "depends_on_id",
+          "dependsOnTaskId",
+          "dependsOn",
+          "depends_on",
+        );
+        const depTask = depId ? taskRowById(String(depId)) : null;
+        if (depTask && !taskAccessibleToScope(depTask, scope)) return false;
+      }
+      if (action === "unfreeze" && m === "POST") {
+        const approvalId = pick(bodyObj, "approvalId", "approval_id");
+        if (typeof approvalId === "string" && approvalId.trim()) {
+          const botKey = approvalBotKeyById(approvalId.trim());
+          if (botKey && !scopeCoversBot(scope, botKey)) return false;
+        }
+      }
+      return true;
+    }
+
+    if (path === "/api/v3/bots") {
+      if (m === "GET") return true; // handler filters bots to in-scope bot ids
+      if (m === "POST") {
+        const botId = pick(bodyObj, "botId", "bot_id");
+        return typeof botId === "string" && scopeCoversBot(scope, botId);
+      }
+      return false;
+    }
+
+    if (path === "/api/v3/routines") {
+      if (m === "GET") {
+        const botId = query?.get("botId") || query?.get("bot_id");
+        if (botId) return scopeCoversBot(scope, botId);
+        return true; // handler filters routines to in-scope bots
+      }
+      if (m === "POST") {
+        const botId = pick(bodyObj, "botId", "bot_id");
+        return typeof botId === "string" && scopeCoversBot(scope, botId);
+      }
+      return false;
+    }
+
+    if (path === "/api/v3/reservations") {
+      if (m === "GET") return true; // handler filters reservations to in-scope holders
+      if (m === "POST") {
+        const holderId = pick(bodyObj, "holderId", "holder_id");
+        return typeof holderId === "string" && scopeCoversBot(scope, holderId);
+      }
+      return false;
+    }
+    const reservationMatch = path.match(/^\/api\/v3\/file-reservations\/([^/]+)$/);
+    if (reservationMatch && m === "DELETE") {
+      const holderId = reservationHolderId(safeDecode(reservationMatch[1]));
+      return Boolean(holderId) && scopeCoversBot(scope, holderId);
+    }
+
+    return false;
+  }
+
   function resolveActorIdentity(
     principal,
     body,
@@ -1020,11 +1365,14 @@ export function createV3Runtime({
       // non-operator devices and out-of-scope devices are all refused.
       const target = typeof security.getDevice === "function" ? security.getDevice(targetId) : null;
       const targetBots = Array.isArray(target?.allowedBots) ? target.allowedBots.map(String) : [];
-      const callerScope = new Set(callerBots);
+      // [B11-001] Use scope coverage (e.g. caller `kckj:*` covers target `kckj:foo`)
+      // instead of exact Set membership, while still refusing wildcard targets.
       const withinScope =
         Boolean(target) &&
         String(target.role) === PRINCIPAL_ROLES.OPERATOR_UI &&
-        targetBots.every((entry) => entry !== "*" && callerScope.has(entry));
+        targetBots.every(
+          (entry) => entry !== "*" && callerBots.some((granted) => botScopeCovers(granted, entry)),
+        );
       if (!withinScope) {
         throw new W9Error(
           "REVOKE_FORBIDDEN",
@@ -1227,7 +1575,10 @@ export function createV3Runtime({
   }
 
   async function handleListBots(ctx) {
-    sendJson(ctx.res, 200, { bots: listBots() });
+    // [B11-003] Restricted operator-ui only lists bots inside its scope.
+    const scope = restrictedOperatorScope(ctx.principal);
+    const bots = listBots().filter((bot) => scopeCoversBot(scope, bot?.botId));
+    sendJson(ctx.res, 200, { bots });
   }
 
   async function handleEnqueueWakeup(ctx) {
@@ -1284,7 +1635,12 @@ export function createV3Runtime({
       ctx.url.searchParams.get("enabledOnly") ?? ctx.url.searchParams.get("enabled_only"),
       false,
     );
-    sendJson(ctx.res, 200, { routines: routines.listRoutines({ botId, enabledOnly }) });
+    // [B11-003] Restricted operator-ui only lists routines owned by in-scope bots.
+    const scope = restrictedOperatorScope(ctx.principal);
+    const list = routines
+      .listRoutines({ botId, enabledOnly })
+      .filter((routine) => scopeCoversBot(scope, routine?.botId ?? routine?.bot_id));
+    sendJson(ctx.res, 200, { routines: list });
   }
 
   async function handleTickRoutines(ctx) {
@@ -1317,7 +1673,11 @@ export function createV3Runtime({
   async function handlePendingApprovals(ctx) {
     const sessionKey = approvalSessionKeyFromQuery(ctx.url);
     if (!sessionKey) throw new W9Error("INVALID_ARGUMENT", "sessionKey is required", 400);
-    const pending = approvals.listPendingForSession(sessionKey);
+    // [B11-003] Restricted operator-ui only sees approvals of bots inside its scope.
+    const scope = restrictedOperatorScope(ctx.principal);
+    const pending = approvals
+      .listPendingForSession(sessionKey)
+      .filter((approval) => scopeCoversBot(scope, approval?.botKey));
     sendJson(ctx.res, 200, { sessionKey, approvals: pending, count: pending.length });
   }
 
@@ -1328,9 +1688,13 @@ export function createV3Runtime({
    */
   async function handleListApprovals(ctx) {
     const APPROVALS_LIST_LIMIT = 200;
+    const scope = restrictedOperatorScope(ctx.principal);
     const sessionKey = approvalSessionKeyFromQuery(ctx.url);
     if (sessionKey) {
-      const pending = approvals.listPendingForSession(sessionKey).slice(0, APPROVALS_LIST_LIMIT);
+      const pending = approvals
+        .listPendingForSession(sessionKey)
+        .filter((approval) => scopeCoversBot(scope, approval?.botKey))
+        .slice(0, APPROVALS_LIST_LIMIT);
       sendJson(ctx.res, 200, { sessionKey, approvals: pending, count: pending.length });
       return;
     }
@@ -1353,7 +1717,7 @@ export function createV3Runtime({
       for (const id of ids) {
         try {
           const approval = approvals.getApproval(id);
-          if (approval) list.push(approval);
+          if (approval && scopeCoversBot(scope, approval.botKey)) list.push(approval);
         } catch {
           // skip
         }
@@ -1371,7 +1735,7 @@ export function createV3Runtime({
     for (const id of ids) {
       try {
         const approval = approvals.getApproval(id);
-        if (approval) list.push(approval);
+        if (approval && scopeCoversBot(scope, approval.botKey)) list.push(approval);
       } catch {
         // skip
       }
@@ -1388,7 +1752,6 @@ export function createV3Runtime({
         : null;
     // [P1 security] Only a human actor may decide approvals.
     //  - enforce mode: a strictly authenticated human-role principal is required.
-    //  - permissive mode: anonymous callers are only accepted from loopback or
     const principal = ctx.principal;
     const authenticated = principal?.authenticated === true;
     const principalRole = authenticated ? String(principal.role ?? "") : "";
@@ -1589,9 +1952,13 @@ export function createV3Runtime({
     // Always converge first: every new connection (initial or reconnect)
     // receives the authoritative pending-card snapshot as a `resync` event so
     // cards decided on another client while this one was offline disappear.
+    // [B11-003] Restricted operator-ui streams only approvals inside its scope.
+    const streamScope = restrictedOperatorScope(ctx.principal);
     let pendingSnapshot = [];
     try {
-      pendingSnapshot = approvals.listPendingForSession(sessionKey);
+      pendingSnapshot = approvals
+        .listPendingForSession(sessionKey)
+        .filter((approval) => scopeCoversBot(streamScope, approval?.botKey));
     } catch {
       pendingSnapshot = [];
     }
@@ -1670,6 +2037,8 @@ export function createV3Runtime({
       sessionKey,
       (event) => {
         if (closed || res.writableEnded || res.destroyed) return;
+        // [B11-003] Never leak live approval events for bots outside a restricted operator's scope.
+        if (!scopeCoversBot(streamScope, event?.approval?.botKey ?? event?.botKey)) return;
         try {
           const payload = redactValue(event);
           const idPart = `${event.approvalId ?? "approval"}:${event.revision ?? 0}`;
@@ -2244,8 +2613,14 @@ export function createV3Runtime({
       ctx.url.searchParams.get("includeArchived") ?? ctx.url.searchParams.get("include_archived"),
       false,
     );
+    // [B11-003] Restricted operator-ui only lists rooms whose member bots are all in scope.
+    const scope = restrictedOperatorScope(ctx.principal);
+    const rooms = groupRooms
+      .listRooms({ includeArchived })
+      .map(withRoomAliases)
+      .filter((room) => roomAccessibleToScope(room.roomId ?? room.room_id, scope));
     sendJson(ctx.res, 200, {
-      rooms: groupRooms.listRooms({ includeArchived }).map(withRoomAliases),
+      rooms,
       includeArchived,
     });
   }
@@ -2781,7 +3156,11 @@ export function createV3Runtime({
   async function handleReadyTasks(ctx) {
     const assignee = ctx.url.searchParams.get("assignee") || null;
     const limit = toInt(ctx.url.searchParams.get("limit"), 50);
-    const tasks = taskGraph.getReadyTasks({ assignee, limit });
+    // [B11-003] Restricted operator-ui only sees ready tasks assigned to in-scope bots.
+    const scope = restrictedOperatorScope(ctx.principal);
+    const tasks = taskGraph
+      .getReadyTasks({ assignee, limit })
+      .filter((task) => taskAccessibleToScope(task, scope));
     sendJson(ctx.res, 200, { tasks, count: tasks.length });
   }
 
@@ -2839,21 +3218,25 @@ export function createV3Runtime({
   async function handleKanban(ctx) {
     const board = taskGraph.getKanbanBoard();
     const { pendingByTask, allowedByTask } = buildTaskApprovalIndex();
+    // [B11-003] Restricted operator-ui only sees tasks whose bot associations are all in scope.
+    const scope = restrictedOperatorScope(ctx.principal);
     const withApprovals = {};
     for (const [column, tasks] of Object.entries(board)) {
       if (!Array.isArray(tasks)) {
         withApprovals[column] = tasks;
         continue;
       }
-      withApprovals[column] = tasks.map((task) => {
-        const taskId = task?.task_id ?? task?.taskId;
-        const gateable = isTaskApprovalGateable(task);
-        return {
-          ...task,
-          pendingApprovalId: gateable ? (pendingByTask.get(taskId) ?? null) : null,
-          allowedApprovalId: gateable ? (allowedByTask.get(taskId) ?? null) : null,
-        };
-      });
+      withApprovals[column] = tasks
+        .filter((task) => taskAccessibleToScope(task, scope))
+        .map((task) => {
+          const taskId = task?.task_id ?? task?.taskId;
+          const gateable = isTaskApprovalGateable(task);
+          return {
+            ...task,
+            pendingApprovalId: gateable ? (pendingByTask.get(taskId) ?? null) : null,
+            allowedApprovalId: gateable ? (allowedByTask.get(taskId) ?? null) : null,
+          };
+        });
     }
     sendJson(ctx.res, 200, withApprovals);
   }
@@ -3097,7 +3480,13 @@ export function createV3Runtime({
   async function handleListReservations(ctx) {
     const projectId =
       ctx.url.searchParams.get("projectId") || ctx.url.searchParams.get("project_id") || "default";
-    const active = fileReservations.listActive(projectId);
+    // [B11-003] Restricted operator-ui only lists reservations held by in-scope bots.
+    const scope = restrictedOperatorScope(ctx.principal);
+    const active = fileReservations
+      .listActive(projectId)
+      .filter((reservation) =>
+        scopeCoversBot(scope, reservation?.holderId ?? reservation?.holder_id),
+      );
     sendJson(ctx.res, 200, { projectId, reservations: active, count: active.length });
   }
 
@@ -4067,18 +4456,16 @@ export function createV3Runtime({
           }
         }
       }
-      const bodyDependentBotKeyRoute =
-        method === "POST" &&
-        !botKey &&
-        (pathname === "/api/v3/streams" ||
-          pathname === "/api/v3/wakeups" ||
-          pathname === "/api/v3/approvals");
       const auth = security.authenticateRequest(req, {
         clientIp: requestClientIp(req),
         pathname,
         method,
         botKey,
-        deferOperatorBotScope: bodyDependentBotKeyRoute,
+        // [B11-003] Always defer operator-ui bot-scope ACL to the post-body check
+        // below so restricted operators can be authorized against the resource's
+        // own botKey / membership (rooms, kanban, tasks, approvals, ...) instead
+        // of being blanket-denied whenever the route has no top-level botKey.
+        deferOperatorBotScope: true,
       });
       if (!auth.ok) {
         const status = Number.isInteger(auth.status) ? auth.status : 401;
@@ -4107,11 +4494,21 @@ export function createV3Runtime({
       return true;
     }
 
-    // Finish the operator-ui bot-scope ACL for routes whose botKey comes from
-    // the JSON body (deferred so oversized payloads are rejected before parsing).
+    // Finish the operator-ui bot-scope ACL after the body is available (deferred
+    // so oversized payloads are rejected before parsing). When the route carries
     if (authDeferredOperatorScope) {
-      const botKey = extractAuthBotKey(method, pathname, url, body);
-      const access = security.authorizeAction(principal, { method, pathname, botKey });
+      const botKey = resolveAuthBotKey(method, pathname, url, body);
+      let access = security.authorizeAction(principal, { method, pathname, botKey });
+      if (!access.ok && access.code === "BOT_FORBIDDEN" && principal?.role === "operator-ui") {
+        const scopedAllowed = authorizeScopedOperatorRoute(principal, {
+          method,
+          pathname,
+          url,
+          params,
+          body,
+        });
+        if (scopedAllowed) access = { ok: true, authorized: true, scoped: true };
+      }
       if (!access.ok) {
         const status = Number.isInteger(access.status) ? access.status : 403;
         const code = access.code || (status === 401 ? "AUTH_REQUIRED" : "FORBIDDEN");
