@@ -132,8 +132,15 @@ function centerOf(element: HTMLElement) {
 }
 
 async function waitFrame() {
-  // oxlint-disable-next-line t3code/no-frame-waits-in-browser-tests -- synthetic PointerEvent drag sequence requires browser animation frames between move steps
+  // oxlint-disable-next-line t3code/no-frame-waits-in-browser-tests -- synthetic KeyboardEvent non-reorder assertion waits one paint frame to confirm no state change
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+function hasNonZeroTranslate(transform: string): boolean {
+  const match =
+    /translate(?:3d)?\(\s*(-?\d+(?:\.\d+)?)(?:px)?\s*,\s*(-?\d+(?:\.\d+)?)(?:px)?/u.exec(transform);
+  if (!match) return false;
+  return Number(match[1]) !== 0 || Number(match[2]) !== 0;
 }
 
 async function pointerDrag(
@@ -158,16 +165,34 @@ async function pointerDrag(
   });
 
   source.dispatchEvent(new PointerEvent("pointerdown", init(start.x, start.y, 1)));
-  await waitFrame();
   // Cross the 6px activation threshold smoothly before gliding to the target tile.
   document.dispatchEvent(new PointerEvent("pointermove", init(start.x + 10, start.y, 1)));
-  await waitFrame();
+
+  await vi.waitFor(() => {
+    expect(document.querySelector("[data-bloom-bot-drag-overlay]")).not.toBeNull();
+    expect(document.querySelector("[data-bloom-bot-grid]")?.getAttribute("data-dragging")).toBe(
+      "true",
+    );
+    expect(document.documentElement.hasAttribute("data-bloom-bot-dragging")).toBe(true);
+  });
+
   document.dispatchEvent(
     new PointerEvent("pointermove", init((start.x + end.x) / 2, (start.y + end.y) / 2, 1)),
   );
-  await waitFrame();
   document.dispatchEvent(new PointerEvent("pointermove", init(end.x, end.y, 1)));
-  await waitFrame();
+
+  if (source !== target) {
+    const targetTile = target.closest<HTMLElement>("[data-bloom-bot-tile]");
+    if (!targetTile) throw new Error("Target bot tile container not found");
+    let nudge = 0;
+    await vi.waitFor(() => {
+      if (!hasNonZeroTranslate(targetTile.style.transform)) {
+        nudge = nudge === 0 ? 1 : 0;
+        document.dispatchEvent(new PointerEvent("pointermove", init(end.x + nudge, end.y, 1)));
+      }
+      expect(hasNonZeroTranslate(targetTile.style.transform)).toBe(true);
+    });
+  }
 
   const midDragState = {
     gridDragging:
@@ -189,11 +214,16 @@ async function pointerDrag(
         cancelable: true,
       }),
     );
-    await waitFrame();
   } else {
     document.dispatchEvent(new PointerEvent("pointerup", init(end.x, end.y, 0)));
-    await waitFrame();
   }
+
+  await vi.waitFor(() => {
+    expect(document.documentElement.hasAttribute("data-bloom-bot-dragging")).toBe(false);
+    expect(
+      document.querySelector("[data-bloom-bot-grid]")?.getAttribute("data-dragging"),
+    ).toBeNull();
+  });
 
   return midDragState;
 }
