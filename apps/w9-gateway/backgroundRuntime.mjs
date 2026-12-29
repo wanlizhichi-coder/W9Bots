@@ -3,25 +3,13 @@
  * Clean-room, dependency-free ESM implementation for low-cost background work.
  */
 
-import crypto from "node:crypto";
-import fsp from "node:fs/promises";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
+
+const crypto = NodeCrypto;
+const fsp = NodeFSP;
 
 export const DEFAULT_BACKGROUND_MODEL = "gpt-6.2-sol";
-
-// ---------------------------------------------------------------------------
-// Nonce-guarded lockfile (shared by sharedData.mjs and reportOutbox.mjs)
-// ---------------------------------------------------------------------------
-//
-// Lockfile payload: {"pid":<pid>,"nonce":"<16 hex>","acquiredAt":<epoch ms>}
-//
-// - Stale after 15s by default; callers wait up to 16s (> staleMs) so a lock
-//   abandoned by a crashed holder is reclaimed before the waiter gives up.
-// - Reclaiming a stale lock renames it to a unique tombstone first, then
-//   verifies the moved inode/contents still match what was inspected, so two
-//   waiters can never unlink each other's freshly created lock (TOCTOU).
-// - Releasing reads the lockfile and only removes it when the stored nonce
-//   equals this holder's nonce; an old holder whose lock was reclaimed can
-//   never delete the new holder's lock.
 
 export const DEFAULT_LOCK_STALE_MS = 15_000;
 export const DEFAULT_LOCK_TIMEOUT_MS = 16_000;
@@ -201,26 +189,21 @@ async function releaseNonceFileLock(lockPath, nonce) {
   return false;
 }
 
-/**
- * Acquire a lockfile guarded by a per-holder nonce.
- *
- * Options (all optional):
- *   - staleMs / timeoutMs: lock expiry and max wait (defaults 15000 / 16000)
- *   - pollMinMs / pollMaxMs: retry backoff window
- *   - nowFn: injectable clock
- *   - nonce: override nonce (tests only)
- *
- * Resolves to an idempotent async `release()` function. On timeout throws an
- * Error with `code === "ELOCKTIMEOUT"`.
- */
+/** Acquire a lockfile guarded by a per-holder nonce. */
 export async function acquireNonceFileLock(lockPath, options = {}) {
   const opts = options && typeof options === "object" ? options : {};
   const staleMs = positiveMs(opts.staleMs, DEFAULT_LOCK_STALE_MS);
   const timeoutMs = positiveMs(opts.timeoutMs, DEFAULT_LOCK_TIMEOUT_MS);
   const pollMinMs = Math.max(1, Math.floor(positiveMs(opts.pollMinMs, LOCK_POLL_MIN_MS)));
-  const pollMaxMs = Math.max(pollMinMs, Math.floor(positiveMs(opts.pollMaxMs, pollMinMs + LOCK_POLL_SPREAD_MS)));
+  const pollMaxMs = Math.max(
+    pollMinMs,
+    Math.floor(positiveMs(opts.pollMaxMs, pollMinMs + LOCK_POLL_SPREAD_MS)),
+  );
   const nowFn = typeof opts.nowFn === "function" ? opts.nowFn : () => Date.now();
-  const nonce = typeof opts.nonce === "string" && opts.nonce ? opts.nonce : crypto.randomBytes(LOCK_NONCE_BYTES).toString("hex");
+  const nonce =
+    typeof opts.nonce === "string" && opts.nonce
+      ? opts.nonce
+      : crypto.randomBytes(LOCK_NONCE_BYTES).toString("hex");
   const payload = JSON.stringify({ pid: process.pid, nonce, acquiredAt: nowFn() });
   const started = nowFn();
 
@@ -232,10 +215,15 @@ export async function acquireNonceFileLock(lockPath, options = {}) {
       if (error?.code !== "EEXIST") throw error;
       const reclaimed = await reclaimStaleLock(lockPath, staleMs, nowFn);
       if (nowFn() - started >= timeoutMs) {
-        throw lockError(`Timed out acquiring lock at ${lockPath} after ${timeoutMs}ms`, "ELOCKTIMEOUT");
+        throw lockError(
+          `Timed out acquiring lock at ${lockPath} after ${timeoutMs}ms`,
+          "ELOCKTIMEOUT",
+        );
       }
       if (!reclaimed) {
-        await new Promise((resolve) => setTimeout(resolve, pollMinMs + Math.floor(Math.random() * (pollMaxMs - pollMinMs + 1))));
+        await new Promise((resolve) =>
+          setTimeout(resolve, pollMinMs + Math.floor(Math.random() * (pollMaxMs - pollMinMs + 1))),
+        );
       }
       continue;
     }
@@ -276,10 +264,16 @@ function canonicalModelToken(value) {
 
 function parseModelListEnv(value) {
   if (Array.isArray(value)) {
-    return value.filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean);
+    return value
+      .filter((item) => typeof item === "string")
+      .map((item) => item.trim())
+      .filter(Boolean);
   }
   if (typeof value !== "string") return [];
-  return value.split(",").map((item) => item.trim()).filter(Boolean);
+  return value
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
 }
 
 /**
@@ -302,12 +296,15 @@ export function isDisallowedModel(model, opts = {}) {
     return true;
   }
   const env = opts && opts.env && typeof opts.env === "object" ? opts.env : process.env;
-  const extraRaw = env && Object.prototype.hasOwnProperty.call(env, DISALLOWED_MODELS_ENV)
-    ? env[DISALLOWED_MODELS_ENV]
-    : process.env[DISALLOWED_MODELS_ENV];
+  const extraRaw =
+    env && Object.prototype.hasOwnProperty.call(env, DISALLOWED_MODELS_ENV)
+      ? env[DISALLOWED_MODELS_ENV]
+      : process.env[DISALLOWED_MODELS_ENV];
   for (const entry of parseModelListEnv(extraRaw)) {
     const entryNormalized = entry.toLowerCase();
-    const entryBase = entryNormalized.includes("/") ? entryNormalized.split("/").at(-1) : entryNormalized;
+    const entryBase = entryNormalized.includes("/")
+      ? entryNormalized.split("/").at(-1)
+      : entryNormalized;
     const entryCanonical = canonicalModelToken(entryBase);
     if (!entryCanonical) continue;
     if (
@@ -334,7 +331,8 @@ export function resolveDefaultBackgroundModel(opts = {}) {
       ? envObject.W9_DEFAULT_BACKGROUND_MODEL
       : process.env.W9_DEFAULT_BACKGROUND_MODEL;
   const model = typeof candidate === "string" ? candidate.trim() : "";
-  if (!model || isDisallowedModel(model, { env: envObject || process.env })) return DEFAULT_BACKGROUND_MODEL;
+  if (!model || isDisallowedModel(model, { env: envObject || process.env }))
+    return DEFAULT_BACKGROUND_MODEL;
   return model;
 }
 
@@ -367,7 +365,9 @@ export function backgroundRequestOptions(model) {
 function looksLikePlaceholder(value) {
   const normalized = value.trim().toLowerCase();
   return (
-    /^(?:your|my|the|a|an|replace|insert|put|enter|example|sample|dummy|change)[_-]?(?:api[_-]?key|token|secret|password)?$/.test(normalized) ||
+    /^(?:your|my|the|a|an|replace|insert|put|enter|example|sample|dummy|change)[_-]?(?:api[_-]?key|token|secret|password)?$/.test(
+      normalized,
+    ) ||
     /^(?:redacted|removed|none|null|undefined|<[^>]+>|\*{3,}|x{3,})$/.test(normalized) ||
     /^(?:your_api_key|your-token|your-token-here|your-secret|your_password)$/.test(normalized)
   );
@@ -389,18 +389,39 @@ export function redactSecretsText(text) {
   output = output.replace(/\bBearer\s+([^\s,;)"'\]}]+)/gi, (match, token) => {
     return token.length >= 16 ? "Bearer [REDACTED]" : match;
   });
-  output = output.replace(/(?<![A-Za-z0-9_/:])(?:sk-proj-|sk-ant-|sk-)[A-Za-z0-9_-]{20,}(?=$|[^A-Za-z0-9_-])/g, "[REDACTED]");
-  output = output.replace(/(?<![A-Za-z0-9_/:])(?:ghp_|gho_|ghu_|ghs_|ghr_)[A-Za-z0-9_]{10,}(?=$|[^A-Za-z0-9_])/g, "[REDACTED]");
-  output = output.replace(/(?<![A-Za-z0-9_/:])github_pat_[A-Za-z0-9_]{20,}(?=$|[^A-Za-z0-9_])/g, "[REDACTED]");
-  output = output.replace(/(?<![A-Za-z0-9_/:])xox[baprs]-[A-Za-z0-9_-]{10,}(?=$|[^A-Za-z0-9_-])/g, "[REDACTED]");
-  output = output.replace(/(?<![A-Za-z0-9_/:])AIza[0-9A-Za-z_-]{20,}(?=$|[^0-9A-Za-z_-])/g, "[REDACTED]");
+  output = output.replace(
+    /(?<![A-Za-z0-9_/:])(?:sk-proj-|sk-ant-|sk-)[A-Za-z0-9_-]{20,}(?=$|[^A-Za-z0-9_-])/g,
+    "[REDACTED]",
+  );
+  output = output.replace(
+    /(?<![A-Za-z0-9_/:])(?:ghp_|gho_|ghu_|ghs_|ghr_)[A-Za-z0-9_]{10,}(?=$|[^A-Za-z0-9_])/g,
+    "[REDACTED]",
+  );
+  output = output.replace(
+    /(?<![A-Za-z0-9_/:])github_pat_[A-Za-z0-9_]{20,}(?=$|[^A-Za-z0-9_])/g,
+    "[REDACTED]",
+  );
+  output = output.replace(
+    /(?<![A-Za-z0-9_/:])xox[baprs]-[A-Za-z0-9_-]{10,}(?=$|[^A-Za-z0-9_-])/g,
+    "[REDACTED]",
+  );
+  output = output.replace(
+    /(?<![A-Za-z0-9_/:])AIza[0-9A-Za-z_-]{20,}(?=$|[^0-9A-Za-z_-])/g,
+    "[REDACTED]",
+  );
   output = output.replace(/(?<![A-Za-z0-9_/:])AKIA[0-9A-Z]{16}(?=$|[^0-9A-Za-z_])/g, "[REDACTED]");
   // Stripe-style live/test publishable, secret, and restricted keys.
   output = output.replace(/\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g, "[REDACTED]");
   // HTTP Basic credentials are opaque base64 blobs and should never reach memory/logs.
-  output = output.replace(/\bBasic\s+[A-Za-z0-9+/=]{16,}(?=$|[^A-Za-z0-9+/=])/gi, "Basic [REDACTED]");
+  output = output.replace(
+    /\bBasic\s+[A-Za-z0-9+/=]{16,}(?=$|[^A-Za-z0-9+/=])/gi,
+    "Basic [REDACTED]",
+  );
   // Credentials embedded in a URL, preserving the scheme and host delimiter.
-  output = output.replace(/\b([a-z][a-z0-9+.-]{1,15}:\/\/)([^\/\s:@]{1,64}):([^\/\s@]{1,128})@/gi, "$1[REDACTED]:[REDACTED]@");
+  output = output.replace(
+    /\b([a-z][a-z0-9+.-]{1,15}:\/\/)([^/\s:@]{1,64}):([^/\s@]{1,128})@/gi,
+    "$1[REDACTED]:[REDACTED]@",
+  );
 
   // Match env vars (OPENAI_API_KEY=..., W9_T3_MCP_TOKEN=...), JSON ("api_key": "..."),
   // YAML / headers (password: ..., X-Api-Key: ...), and query params while keeping
@@ -429,8 +450,10 @@ function stripOuterBackticks(value) {
 }
 
 const QUIET_MARKER_RE = /^(?:\[\[no-update\]\]|\[silent\]|no_reply|no response requested)$/i;
-const FIRST_LINE_SILENT_MARKER_RE = /^(?:\[\[no-update\]\]|\[silent\]|silent_ok|heartbeat_ok|no_reply|no response requested)$/i;
-const STRUCTURED_FAILURE_SIGNAL_RE = /(?:error|failed|failure|alert|exception|traceback|失败|报错|异常|告警|错误)/i;
+const FIRST_LINE_SILENT_MARKER_RE =
+  /^(?:\[\[no-update\]\]|\[silent\]|silent_ok|heartbeat_ok|no_reply|no response requested)$/i;
+const STRUCTURED_FAILURE_SIGNAL_RE =
+  /(?:error|failed|failure|alert|exception|traceback|失败|报错|异常|告警|错误)/i;
 const SILENT_STATUS_VALUES = new Set([
   "noop",
   "no-op",
@@ -503,8 +526,10 @@ function isSilentStructuredObject(value) {
   const explicitSilent = value.silent === true;
   if (hasStructuredFailureSignal(value) || hasStructuredContent(value)) return explicitSilent;
   if (explicitSilent) return true;
-  if (value.silent === false || value.suppress === false || value.suppressReport === false) return false;
-  if (value.suppress === true || value.suppressReport === true || value.report === false) return true;
+  if (value.silent === false || value.suppress === false || value.suppressReport === false)
+    return false;
+  if (value.suppress === true || value.suppressReport === true || value.report === false)
+    return true;
   const status = typeof value.status === "string" ? value.status.trim().toLowerCase() : "";
   const action = typeof value.action === "string" ? value.action.trim().toLowerCase() : "";
   return SILENT_STATUS_VALUES.has(status) || SILENT_ACTION_VALUES.has(action);
@@ -555,12 +580,16 @@ export function shouldSuppressSilentReport(text, options = {}) {
   }
 
   if (allowMarkers) {
-    const unwrapped = stripOuterBackticks(trimmed).replace(/[。.]+$/u, "").trim();
+    const unwrapped = stripOuterBackticks(trimmed)
+      .replace(/[。.]+$/u, "")
+      .trim();
     if (QUIET_MARKER_RE.test(unwrapped)) {
       return { suppress: true, reason: "quiet_marker", cleaned: "" };
     }
     const lines = trimmed.split(/\r?\n/);
-    const firstLine = stripOuterBackticks(lines[0]).replace(/[。.]+$/u, "").trim();
+    const firstLine = stripOuterBackticks(lines[0])
+      .replace(/[。.]+$/u, "")
+      .trim();
     if (FIRST_LINE_SILENT_MARKER_RE.test(firstLine)) {
       const rest = lines.slice(1).join("\n").trim();
       // Suppress only when nothing after the marker signals a failure.
@@ -655,7 +684,12 @@ export function parseMemoryReviewFacts(rawText) {
 
 function messageText(message) {
   if (!message || typeof message !== "object") return "";
-  const raw = typeof message.content === "string" ? message.content : typeof message.text === "string" ? message.text : "";
+  const raw =
+    typeof message.content === "string"
+      ? message.content
+      : typeof message.text === "string"
+        ? message.text
+        : "";
   return raw.trim();
 }
 
@@ -672,10 +706,19 @@ export function createIdleMemoryReviewer(options = {}) {
   // CW-05: raised idle threshold (120s) and minimum substantive turn count (8) so the legacy
   // reviewer only fires after a meaningful idle backlog; callers can still override via options.
   const idleMs = Number.isFinite(options.idleMs) ? Math.max(0, options.idleMs) : 120 * 1000;
-  const turnInterval = Number.isFinite(options.turnInterval) ? Math.max(1, options.turnInterval) : 12;
-  const minTurnsForIdle = Number.isFinite(options.minTurnsForIdle) ? Math.max(0, options.minTurnsForIdle) : 8;
-  const maxMemoryItems = Number.isFinite(options.maxMemoryItems) ? Math.max(0, options.maxMemoryItems) : 80;
-  let enabled = typeof options.enabled === "boolean" ? options.enabled : process.env.W9_DISABLE_BACKGROUND_LLM !== "1";
+  const turnInterval = Number.isFinite(options.turnInterval)
+    ? Math.max(1, options.turnInterval)
+    : 12;
+  const minTurnsForIdle = Number.isFinite(options.minTurnsForIdle)
+    ? Math.max(0, options.minTurnsForIdle)
+    : 8;
+  const maxMemoryItems = Number.isFinite(options.maxMemoryItems)
+    ? Math.max(0, options.maxMemoryItems)
+    : 80;
+  let enabled =
+    typeof options.enabled === "boolean"
+      ? options.enabled
+      : process.env.W9_DISABLE_BACKGROUND_LLM !== "1";
   const states = new Map();
   let disposed = false;
   const stats = { runs: 0, factsAdded: 0, errors: 0 };
@@ -695,7 +738,8 @@ export function createIdleMemoryReviewer(options = {}) {
   const logError = (error) => {
     stats.errors += 1;
     try {
-      if (typeof logger?.error === "function") logger.error("background memory review failed", error);
+      if (typeof logger?.error === "function")
+        logger.error("background memory review failed", error);
     } catch {
       // Logging must never affect the gateway.
     }
@@ -714,10 +758,12 @@ export function createIdleMemoryReviewer(options = {}) {
         const bot = await loadBot(botKey);
         const messages = Array.isArray(bot?.messages) ? bot.messages : [];
         const cursor = bot?.memoryCursorMsgId;
-        const cursorIndex = cursor == null ? -1 : messages.findIndex((message) => message?.id === cursor);
+        const cursorIndex =
+          cursor == null ? -1 : messages.findIndex((message) => message?.id === cursor);
         const candidates = cursorIndex >= 0 ? messages.slice(cursorIndex + 1) : messages.slice(-24);
-        const reviewable = candidates.filter((message) =>
-          (message?.role === "user" || message?.role === "assistant") && messageText(message),
+        const reviewable = candidates.filter(
+          (message) =>
+            (message?.role === "user" || message?.role === "assistant") && messageText(message),
         );
         if (fromIdle && reviewable.length < minTurnsForIdle) {
           // Leave timer unarmed until more turns arrive via notifyTurnEnded.
@@ -730,12 +776,18 @@ export function createIdleMemoryReviewer(options = {}) {
         }
 
         const lastReviewed = reviewable.at(-1);
-        const existingMemory = Array.isArray(bot?.memory) ? bot.memory.filter((item) => typeof item === "string") : [];
+        const existingMemory = Array.isArray(bot?.memory)
+          ? bot.memory.filter((item) => typeof item === "string")
+          : [];
         const safeExistingMemory = existingMemory.map((item) => redactSecretsText(item));
         const transcript = reviewable
-          .map((message) => `${message.role === "user" ? "用户" : "助手"}：${redactSecretsText(messageText(message).slice(0, 500))}`)
+          .map(
+            (message) =>
+              `${message.role === "user" ? "用户" : "助手"}：${redactSecretsText(messageText(message).slice(0, 500))}`,
+          )
           .join("\n");
-        const systemPrompt = "你是 W9Bots 的后台长期记忆整理器。只提取可长期复用的用户偏好、项目决策、环境事实或固定约定。忽略一次性闲聊、临时状态和推测。只返回 JSON：{\"facts\":[\"...\"]}，不要附加解释。";
+        const systemPrompt =
+          '你是 W9Bots 的后台长期记忆整理器。只提取可长期复用的用户偏好、项目决策、环境事实或固定约定。忽略一次性闲聊、临时状态和推测。只返回 JSON：{"facts":["..."]}，不要附加解释。';
         const userPrompt = `已有记忆（避免重复）：\n${safeExistingMemory.join("\n") || "（无）"}\n\n待审阅对话：\n${transcript}\n\n请提取值得长期保存的事实。`;
         if (typeof callLlm !== "function") throw new Error("callLlm is required");
         const model = selectBackgroundModel(bot?.model);
@@ -752,7 +804,9 @@ export function createIdleMemoryReviewer(options = {}) {
         const parsedFacts = parseMemoryReviewFacts(rawFacts);
         const saved = await withBotLock(botKey, async () => {
           const latest = await loadBot(botKey);
-          const latestMemory = Array.isArray(latest?.memory) ? latest.memory.filter((item) => typeof item === "string") : [];
+          const latestMemory = Array.isArray(latest?.memory)
+            ? latest.memory.filter((item) => typeof item === "string")
+            : [];
           const seen = new Set(latestMemory.map((item) => item.trim().toLocaleLowerCase()));
           const newFacts = [];
           for (const fact of parsedFacts) {
@@ -761,7 +815,8 @@ export function createIdleMemoryReviewer(options = {}) {
             seen.add(key);
             newFacts.push(fact);
           }
-          latest.memory = maxMemoryItems > 0 ? [...latestMemory, ...newFacts].slice(-maxMemoryItems) : [];
+          latest.memory =
+            maxMemoryItems > 0 ? [...latestMemory, ...newFacts].slice(-maxMemoryItems) : [];
           latest.memoryCursorMsgId = lastReviewed?.id;
           const savedBot = typeof saveBot === "function" ? await saveBot(latest) : latest;
           return { savedBot, newFacts, cursorMsgId: latest.memoryCursorMsgId };
@@ -769,13 +824,22 @@ export function createIdleMemoryReviewer(options = {}) {
         state.pendingTurns = Math.max(0, state.pendingTurns - reviewPendingTurns);
         shouldRearmAfterSuccess = true;
         stats.factsAdded += saved.newFacts.length;
-        return { ok: true, added: saved.newFacts.length, facts: saved.newFacts, cursorMsgId: saved.cursorMsgId };
+        return {
+          ok: true,
+          added: saved.newFacts.length,
+          facts: saved.newFacts,
+          cursorMsgId: saved.cursorMsgId,
+        };
       } catch (error) {
         // Consume the triggering batch so a failing upstream/disk never triggers a zero-delay retry spin.
         // The cursor is NOT advanced, so messages remain eligible once a future turn arrives.
         state.pendingTurns = Math.max(0, state.pendingTurns - reviewPendingTurns);
         logError(error);
-        return { ok: false, error: error instanceof Error ? error.message : String(error), added: 0 };
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+          added: 0,
+        };
       }
     })();
     state.inFlight = operation;
@@ -785,7 +849,9 @@ export function createIdleMemoryReviewer(options = {}) {
       if (state.inFlight === operation) state.inFlight = null;
       if (shouldRearmAfterSuccess && !disposed && enabled && !state.inFlight) {
         if (state.pendingTurns >= turnInterval) {
-          Promise.resolve().then(() => runReviewNow(botKey)).catch(logError);
+          Promise.resolve()
+            .then(() => runReviewNow(botKey))
+            .catch(logError);
         } else if (state.pendingTurns > 0 && !state.timer) {
           const timer = setTimeout(() => {
             state.timer = null;

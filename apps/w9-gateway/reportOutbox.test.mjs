@@ -1,10 +1,22 @@
-import assert from "node:assert/strict";
-import fsp from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import test from "node:test";
+/* oxlint-disable t3code/no-polling-loop-in-tests, t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeTest from "node:test";
 
-import { createReportOutbox, summarizeOpenWorkerWaits, STALE_WARN_AGE_MS, STALE_WARN_LABEL } from "./reportOutbox.mjs";
+import {
+  createReportOutbox,
+  summarizeOpenWorkerWaits,
+  STALE_WARN_AGE_MS,
+  STALE_WARN_LABEL,
+} from "./reportOutbox.mjs";
+
+const assert = NodeAssert.default;
+const fsp = NodeFSP;
+const os = NodeOS;
+const path = NodePath;
+const test = NodeTest.default;
 
 async function cleanupTempDir(dir) {
   // Outbox instances may still have a 0ms retry timer armed while after-hooks run (e.g. enqueue arms an
@@ -164,7 +176,11 @@ test("restore({ autoProcess: true }) preserves future backoff and delivers once 
   await outbox1.enqueue(makeSampleEntry({ reportId: "rep-auto-1" }));
   await outbox1.markFailed("rep-auto-1", "temporary network outage");
   const expectedNext = now + 2000;
-  assert.deepEqual(timers1.pendingDelays(), [2000], "markFailed schedules a single future retry timer");
+  assert.deepEqual(
+    timers1.pendingDelays(),
+    [2000],
+    "markFailed schedules a single future retry timer",
+  );
   outbox1.dispose();
   assert.deepEqual(timers1.pendingDelays(), [], "dispose() clears the scheduled retry timer");
 
@@ -184,7 +200,11 @@ test("restore({ autoProcess: true }) preserves future backoff and delivers once 
 
   const restored = await outbox2.restore({ autoProcess: true });
   assert.deepEqual(restored, { restoredCount: 1, droppedCount: 0 });
-  assert.deepEqual(deliveredIds, [], "future nextAttemptAt must survive restore without a retry storm");
+  assert.deepEqual(
+    deliveredIds,
+    [],
+    "future nextAttemptAt must survive restore without a retry storm",
+  );
   assert.equal(outbox2.status().pendingCount, 1);
   assert.equal(outbox2.status().entries[0].nextAttemptAt, expectedNext);
   // autoProcess must NOT schedule an immediate (0ms) retry: only the future backoff timer remains.
@@ -810,13 +830,19 @@ test("outbox respects { skipped: true } sentinel, rewrites legacy unredacted fil
   assert.equal(deliverCalls, 1);
   // The 0ms timer was replaced by a deferred timer (>= 250ms floor) — no hot-spin.
   assert.equal(timers.pendingDelays().length, 1);
-  assert.ok(timers.pendingDelays()[0] >= 250, `skipped entry must be deferred, got ${timers.pendingDelays()[0]}ms`);
+  assert.ok(
+    timers.pendingDelays()[0] >= 250,
+    `skipped entry must be deferred, got ${timers.pendingDelays()[0]}ms`,
+  );
   // Once the entry is no longer skipped and the deferral window has elapsed, firing the deferred
   // timer delivers it exactly once more.
   skipMode = false;
   fakeNow += timers.pendingDelays()[0];
   timers.fireNext();
-  assert.ok(await waitUntil(() => outbox.status().pendingCount === 0), "deferred timer must deliver the entry");
+  assert.ok(
+    await waitUntil(() => outbox.status().pendingCount === 0),
+    "deferred timer must deliver the entry",
+  );
   assert.equal(deliverCalls, 2);
   assert.deepEqual(timers.pendingDelays(), []);
 
@@ -830,7 +856,11 @@ test("outbox respects { skipped: true } sentinel, rewrites legacy unredacted fil
   });
   t.after(() => failingOutbox.dispose());
   await assert.rejects(
-    failingOutbox.enqueue({ reportId: "rep-cant-persist", botKey: "env-1:b1", eventKind: "completed" }),
+    failingOutbox.enqueue({
+      reportId: "rep-cant-persist",
+      botKey: "env-1:b1",
+      eventKind: "completed",
+    }),
   );
   assert.equal(failingOutbox.status().pendingCount, 0);
 });
@@ -896,11 +926,23 @@ test("summarizeOpenWorkerWaits flags dispatched workers silent beyond STALE_WARN
 
   const lines = summary.promptBlock.split("\n");
   const lineFor = (id) => lines.find((l) => l.includes(id)) || "";
-  assert.ok(lineFor("t-zombie-10h").includes(STALE_WARN_LABEL), "10h silent dispatched worker must carry stale label");
-  assert.ok(lineFor("t-zombie-3h").includes("【疑似失联/超2小时未回传】"), "3h silent dispatched worker must carry stale label");
+  assert.ok(
+    lineFor("t-zombie-10h").includes(STALE_WARN_LABEL),
+    "10h silent dispatched worker must carry stale label",
+  );
+  assert.ok(
+    lineFor("t-zombie-3h").includes("【疑似失联/超2小时未回传】"),
+    "3h silent dispatched worker must carry stale label",
+  );
   assert.ok(!lineFor("t-fresh").includes("疑似失联"), "fresh worker must not be flagged stale");
-  assert.ok(!lineFor("t-boundary").includes("疑似失联"), "exact 2h boundary must not be flagged stale");
-  assert.ok(!summary.promptBlock.includes("t-attn-old）【疑似失联"), "attention entries must not get dispatched stale label");
+  assert.ok(
+    !lineFor("t-boundary").includes("疑似失联"),
+    "exact 2h boundary must not be flagged stale",
+  );
+  assert.ok(
+    !summary.promptBlock.includes("t-attn-old）【疑似失联"),
+    "attention entries must not get dispatched stale label",
+  );
 
   // Default nowMs path works without throwing
   const live = summarizeOpenWorkerWaits(workers);
@@ -909,17 +951,36 @@ test("summarizeOpenWorkerWaits flags dispatched workers silent beyond STALE_WARN
 
 test("summarizeOpenWorkerWaits honors maxRunningAgeMs and environment override", () => {
   const now = Date.parse("2026-12-24T12:00:00.000Z");
-  const workers = [{ threadId: "old", status: "dispatched", updatedAt: new Date(now - 7 * 60 * 60 * 1000).toISOString() }];
+  const workers = [
+    {
+      threadId: "old",
+      status: "dispatched",
+      updatedAt: new Date(now - 7 * 60 * 60 * 1000).toISOString(),
+    },
+  ];
   assert.equal(summarizeOpenWorkerWaits(workers, now, 6 * 60 * 60 * 1000).runningCount, 0);
   const previous = process.env.W9_WORKER_POLL_MAX_AGE_MS;
   process.env.W9_WORKER_POLL_MAX_AGE_MS = String(8 * 60 * 60 * 1000);
-  try { assert.equal(summarizeOpenWorkerWaits(workers, now).runningCount, 1); } finally { if (previous === undefined) delete process.env.W9_WORKER_POLL_MAX_AGE_MS; else process.env.W9_WORKER_POLL_MAX_AGE_MS = previous; }
+  try {
+    assert.equal(summarizeOpenWorkerWaits(workers, now).runningCount, 1);
+  } finally {
+    if (previous === undefined) delete process.env.W9_WORKER_POLL_MAX_AGE_MS;
+    else process.env.W9_WORKER_POLL_MAX_AGE_MS = previous;
+  }
 });
 
 test("two report outbox instances merge concurrent enqueues", async (t) => {
   const dataDir = await makeTempDir();
-  const first = createReportOutbox({ dataDir, deliver: async () => ({ ok: true }), firstRetryMs: 60000 });
-  const second = createReportOutbox({ dataDir, deliver: async () => ({ ok: true }), firstRetryMs: 60000 });
+  const first = createReportOutbox({
+    dataDir,
+    deliver: async () => ({ ok: true }),
+    firstRetryMs: 60000,
+  });
+  const second = createReportOutbox({
+    dataDir,
+    deliver: async () => ({ ok: true }),
+    firstRetryMs: 60000,
+  });
   const restored = createReportOutbox({ dataDir, deliver: async () => ({ ok: true }) });
   // Dispose timers before removing the directory: enqueue() arms immediate retry timers.
   t.after(async () => {
@@ -928,13 +989,13 @@ test("two report outbox instances merge concurrent enqueues", async (t) => {
     restored.dispose();
     await cleanupTempDir(dataDir);
   });
-  await Promise.all(Array.from({ length: 20 }, (_, index) => (index % 2 ? first : second).enqueue({ reportId: `cross-${index}`, botKey: "Tibo" })));
+  await Promise.all(
+    Array.from({ length: 20 }, (_, index) =>
+      (index % 2 ? first : second).enqueue({ reportId: `cross-${index}`, botKey: "Tibo" }),
+    ),
+  );
   assert.equal((await restored.restore()).restoredCount, 20);
 });
-
-// ---------------------------------------------------------------------------
-// Nonce-guarded lockfile
-// ---------------------------------------------------------------------------
 
 test("outbox lock: stale foreign lock is reclaimed and released cleanly", async (t) => {
   const dataDir = await makeTempDir();
@@ -990,10 +1051,6 @@ test("outbox lock: a fresh foreign lock makes enqueue time out and is never dele
   assert.equal(await fsp.readFile(lockPath, "utf8"), foreign, "foreign lock must be preserved");
   assert.equal(outbox.status().pendingCount, 0, "failed enqueue must roll back in-memory state");
 });
-
-// ---------------------------------------------------------------------------
-// Structured silent report helpers (re-exported from reportOutbox.mjs)
-// ---------------------------------------------------------------------------
 
 test("reportOutbox re-exports structured silent report helpers", async () => {
   const mod = await import("./reportOutbox.mjs");

@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { resolveThreadListStatus } from "@t3tools/client-runtime/state/thread-status";
@@ -8,7 +9,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { create } from "zustand";
 
 import { appAtomRegistry } from "../../rpc/atomRegistry";
@@ -160,13 +161,17 @@ export function normalizeWorkerStatus(thread: Thread): NormalizedWorkerStatus {
   return "idle";
 }
 
-export function hasRunningChildSubagents(thread: Thread, allThreads: ReadonlyArray<Thread>): boolean {
-  return allThreads.some((child) =>
-    child.id !== thread.id &&
-    child.archivedAt === null &&
-    child.deletedAt === null &&
-    child.lineage?.parentThreadId === thread.id &&
-    normalizeWorkerStatus(child) === "working",
+export function hasRunningChildSubagents(
+  thread: Thread,
+  allThreads: ReadonlyArray<Thread>,
+): boolean {
+  return allThreads.some(
+    (child) =>
+      child.id !== thread.id &&
+      child.archivedAt === null &&
+      child.deletedAt === null &&
+      child.lineage?.parentThreadId === thread.id &&
+      normalizeWorkerStatus(child) === "working",
   );
 }
 
@@ -298,10 +303,7 @@ function storeDigest(key: string, digest: WorkerDigest): void {
  * momentarily to `environmentThreadDetails.stateAtom(ref)` and immediately unsubscribing
  * once live projection data arrives. Falls back gracefully to shell summary on timeout.
  */
-export async function fetchWorkerThreadDigest(
-  thread: Thread,
-  timeoutMs = 4500,
-): Promise<WorkerDigest> {
+async function fetchWorkerThreadDigest(thread: Thread, timeoutMs = 4500): Promise<WorkerDigest> {
   const key = cacheKeyFor(thread);
   const cached = workerDigestCache.get(key);
   if (cached) return cached;
@@ -413,10 +415,7 @@ const sseUnreadTouchedAtByBotKey = new Map<string, number>();
 const sseStreamingTouchedAtByBotKey = new Map<string, number>();
 const remoteStreamingTtlTimers = new Map<string, ReturnType<typeof globalThis.setTimeout>>();
 
-function omitRecordKey<T>(
-  record: Readonly<Record<string, T>>,
-  key: string,
-): Record<string, T> {
+function omitRecordKey<T>(record: Readonly<Record<string, T>>, key: string): Record<string, T> {
   if (!(key in record)) return { ...record };
   const next: Record<string, T> = {};
   for (const [k, v] of Object.entries(record)) {
@@ -444,19 +443,21 @@ function scheduleRemoteStreamingExpiry(botKey: string, sinceMs: number, nowMs: n
 }
 
 /** Extracts a concise single-line preview from a single fast-chat message. */
-export function extractBotMessagePreview(message: BotChatMessage | null | undefined): string | null {
+export function extractBotMessagePreview(
+  message: BotChatMessage | null | undefined,
+): string | null {
   if (!message) return null;
   if (message.meta?.quiet === true) return null;
-  const cleaned = previewText(message.content ?? "").slice(0, LATEST_PREVIEW_MAX_CHARS).trim();
+  const cleaned = previewText(message.content ?? "")
+    .slice(0, LATEST_PREVIEW_MAX_CHARS)
+    .trim();
   if (cleaned) return cleaned;
   if (message.images && message.images.length > 0) return "[图片]";
   return null;
 }
 
 /** Picks the newest non-empty fast-chat message preview for a Bot (for CaptainCard hover). */
-export function extractBotLatestPreview(
-  messages: ReadonlyArray<BotChatMessage>,
-): string | null {
+export function extractBotLatestPreview(messages: ReadonlyArray<BotChatMessage>): string | null {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const candidate = extractBotMessagePreview(messages[i]);
     if (candidate) return candidate;
@@ -472,9 +473,7 @@ interface BotOrchestratorState {
   readonly latestPreviewByBotKey: Readonly<Record<string, string>>;
   readonly incomingByBotKey: Readonly<Record<string, ReadonlyArray<BotChatMessage>>>;
   readonly revisionByBotKey: Readonly<Record<string, number>>;
-  readonly actionPatchesByBotKey: Readonly<
-    Record<string, ReadonlyArray<BotChatActionPatchEvent>>
-  >;
+  readonly actionPatchesByBotKey: Readonly<Record<string, ReadonlyArray<BotChatActionPatchEvent>>>;
   readonly subagentsByBotKey: Readonly<Record<string, ReadonlyArray<BotSubagentRecord>>>;
   readonly markBotUnread: (botKey: string) => void;
   readonly markBotRead: (botKey: string) => void;
@@ -492,10 +491,7 @@ interface BotOrchestratorState {
   readonly applyActionPatch: (botKey: string, patch: BotChatActionPatchEvent) => void;
   readonly clearActionPatches: (botKey: string) => void;
   readonly mergeSubagent: (botKey: string, subagent: BotSubagentRecord) => void;
-  readonly setSubagents: (
-    botKey: string,
-    subagents: ReadonlyArray<BotSubagentRecord>,
-  ) => void;
+  readonly setSubagents: (botKey: string, subagents: ReadonlyArray<BotSubagentRecord>) => void;
 }
 
 export const useBotOrchestratorStore = create<BotOrchestratorState>((set) => ({
@@ -728,7 +724,7 @@ export const useBotOrchestratorStore = create<BotOrchestratorState>((set) => ({
       }
 
       // Cancel timers for any bot no longer actively streaming.
-      for (const key of [...remoteStreamingTtlTimers.keys()]) {
+      for (const key of Array.from(remoteStreamingTtlTimers.keys())) {
         if (nextRemoteStreaming[key] !== true) {
           clearRemoteStreamingTimer(key);
         }
@@ -737,10 +733,7 @@ export const useBotOrchestratorStore = create<BotOrchestratorState>((set) => ({
       const unreadSame =
         nextUnread.length === state.unreadBotKeys.length &&
         nextUnread.every((k, idx) => state.unreadBotKeys[idx] === k);
-      const streamingSame = shallowEqualRecord(
-        state.remoteStreamingByBotKey,
-        nextRemoteStreaming,
-      );
+      const streamingSame = shallowEqualRecord(state.remoteStreamingByBotKey, nextRemoteStreaming);
       const sinceSame = shallowEqualRecord(
         state.remoteStreamingSinceByBotKey,
         nextRemoteStreamingSince,
@@ -780,9 +773,7 @@ export const useBotOrchestratorStore = create<BotOrchestratorState>((set) => ({
         typeof message.meta?.reportId === "string" ? message.meta.reportId : undefined;
       if (
         prev.some(
-          (m) =>
-            m.id === message.id ||
-            (reportId !== undefined && m.meta?.reportId === reportId),
+          (m) => m.id === message.id || (reportId !== undefined && m.meta?.reportId === reportId),
         )
       ) {
         return state;
@@ -832,10 +823,7 @@ export const useBotOrchestratorStore = create<BotOrchestratorState>((set) => ({
       );
       if (idx >= 0) {
         const existing = prev[idx]!;
-        const mergedPatch = mergePartialActionMonotonic(
-          existing.patch ?? {},
-          patch.patch ?? {},
-        );
+        const mergedPatch = mergePartialActionMonotonic(existing.patch ?? {}, patch.patch ?? {});
         if (shallowEqualRecord(existing.patch ?? {}, mergedPatch)) return state;
         const nextList = [
           ...prev.slice(0, idx),
@@ -912,24 +900,42 @@ export function classifyProactiveGatewayEvent(
   // It must never push a chat bubble, mark a Bot unread, or raise a toast; the global
   // orchestrator handles it separately by bumping revisions for every home Bot.
   if (ev.kind === "read") {
-    return { shouldPushMessage: false, shouldNotify: false, shouldBumpRevision: false, shouldMarkUnread: false };
+    return {
+      shouldPushMessage: false,
+      shouldNotify: false,
+      shouldBumpRevision: false,
+      shouldMarkUnread: false,
+    };
   }
   if (ev.kind === "stream-status") {
-    return { shouldPushMessage: false, shouldNotify: false, shouldBumpRevision: false, shouldMarkUnread: false };
+    return {
+      shouldPushMessage: false,
+      shouldNotify: false,
+      shouldBumpRevision: false,
+      shouldMarkUnread: false,
+    };
   }
   if (ev.kind === "reconnected") {
-    return { shouldPushMessage: false, shouldNotify: false, shouldBumpRevision: false, shouldMarkUnread: false };
+    return {
+      shouldPushMessage: false,
+      shouldNotify: false,
+      shouldBumpRevision: false,
+      shouldMarkUnread: false,
+    };
   }
   if (ev.quiet === true) {
-    return { shouldPushMessage: false, shouldNotify: false, shouldBumpRevision: true, shouldMarkUnread: false };
+    return {
+      shouldPushMessage: false,
+      shouldNotify: false,
+      shouldBumpRevision: true,
+      shouldMarkUnread: false,
+    };
   }
   const hasMessage = Boolean(ev.message);
   const shouldNotify = ev.kind === "proactive-report" && ev.botKey !== activeRouteKey;
   const shouldMarkUnread =
     shouldNotify ||
-    (ev.kind === "chat" &&
-      ev.message?.role === "assistant" &&
-      ev.botKey !== activeRouteKey);
+    (ev.kind === "chat" && ev.message?.role === "assistant" && ev.botKey !== activeRouteKey);
   return {
     shouldPushMessage: hasMessage,
     shouldNotify,
@@ -957,22 +963,7 @@ export interface CompensatablePendingAction {
   readonly action: BotChatAction;
 }
 
-/**
- * Pure filter selecting pending executable actions that are safe to compensate after
- * `reload()` (page refresh / SSE reconnect).
- *
- * Rules:
- * - Only `status === "pending"` actions whose name is in `EXECUTABLE_BOT_ACTION_NAMES`
- *   (skips `dispatched` / `running` / `done` / `error` / `timeout` / `cancelled`, and
- *   non-client actions such as `spawn_subagent`, `remember`, `search_history`, ...).
- * - Only messages created within `maxAgeMs` (default 5 minutes) before `nowMs`; stale
- *   history older than the window is skipped. Messages with an unparseable `createdAt`
- *   are skipped. Timestamps slightly in the future (clock skew) are treated as fresh.
- * - Skips action ids already present in `executedActionIds` and de-duplicates repeated
- *   action ids across messages.
- *
- * Results are ordered chronologically (oldest first) so earlier actions dispatch first.
- */
+/** Pure filter selecting pending executable actions that are safe to compensate after */
 export function pickCompensatablePendingActions(
   messages: ReadonlyArray<BotChatMessage>,
   executedActionIds: ReadonlySet<string>,
@@ -1059,13 +1050,9 @@ const ACTION_STATUS_RANK: Readonly<Record<string, number>> = {
   cancelled: 3,
 };
 
-export function actionStatusRank(status: string | undefined): number {
+function actionStatusRank(status: string | undefined): number {
   if (!status) return -1;
   return ACTION_STATUS_RANK[status] ?? -1;
-}
-
-export function isTerminalActionStatus(status: string | undefined): boolean {
-  return actionStatusRank(status) >= 3;
 }
 
 const TERMINAL_SUBAGENT_STATUSES: ReadonlySet<string> = new Set([
@@ -1078,7 +1065,7 @@ const TERMINAL_SUBAGENT_STATUSES: ReadonlySet<string> = new Set([
   "error",
 ]);
 
-export function isTerminalSubagentStatus(status: string | undefined): boolean {
+function isTerminalSubagentStatus(status: string | undefined): boolean {
   return status !== undefined && TERMINAL_SUBAGENT_STATUSES.has(status);
 }
 
@@ -1116,8 +1103,7 @@ function mergePartialActionMonotonic(
   const baseRecord: Record<string, unknown> = { ...base };
   const patchRecord: Record<string, unknown> = { ...cleanPartialAction(patch) };
   const keepBaseStatus =
-    patch.status === undefined ||
-    actionStatusRank(patch.status) < actionStatusRank(base.status);
+    patch.status === undefined || actionStatusRank(patch.status) < actionStatusRank(base.status);
   const nextStatus = keepBaseStatus ? base.status : patch.status;
   delete baseRecord.status;
   delete patchRecord.status;
@@ -1447,7 +1433,10 @@ export function buildAvailableProjectsPayload(
     const label = typeof env.label === "string" ? env.label.trim() : "";
     if (label) machineByEnvId.set(env.environmentId, label);
   }
-  const limit = Math.max(0, Math.floor(Number.isFinite(maxCount) ? maxCount : MAX_AVAILABLE_PROJECTS));
+  const limit = Math.max(
+    0,
+    Math.floor(Number.isFinite(maxCount) ? maxCount : MAX_AVAILABLE_PROJECTS),
+  );
   const out: AvailableProjectPayload[] = [];
   const seen = new Set<string>();
   for (const project of projects) {
@@ -1462,7 +1451,9 @@ export function buildAvailableProjectsPayload(
       typeof project.environmentId === "string" ? project.environmentId.trim() : "";
     if (!environmentId) continue;
     const title =
-      typeof project.title === "string" && project.title.trim() ? project.title.trim() : workspaceRoot;
+      typeof project.title === "string" && project.title.trim()
+        ? project.title.trim()
+        : workspaceRoot;
     const dedupeKey = `${environmentId}::${workspaceRoot}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
@@ -1569,9 +1560,7 @@ export function applyGatewayEventToOrchestrator(
   const toastType =
     ev.eventKind === "failed"
       ? "error"
-      : ev.eventKind === "attention" ||
-          ev.eventKind === "interrupted" ||
-          ev.eventKind === "timeout"
+      : ev.eventKind === "attention" || ev.eventKind === "interrupted" || ev.eventKind === "timeout"
         ? "warning"
         : ev.eventKind === "cancelled"
           ? "info"
@@ -1687,14 +1676,7 @@ export interface ClientSettleCommandResult {
   readonly _tag: "Success" | "Failure";
 }
 
-/**
- * Posts a proactive worker report to Gateway and, ONLY when Gateway confirms persistence
- * AND explicitly authorizes client-side fallback auto-settlement (for eligible completed
- * background workers when Gateway lacks server-side T3 MCP credentials), dispatches
- * T3 Code's `thread.settle` command routed to `worker.environmentId`.
- *
- * Fault-isolated: settlement failures log an error and never fail or roll back reporting.
- */
+/** Posts a proactive worker report to Gateway and, ONLY when Gateway confirms persistence */
 export async function reportAndAutoSettleWorker(input: {
   readonly botKey: string;
   readonly reportId: string;
@@ -1706,9 +1688,7 @@ export async function reportAndAutoSettleWorker(input: {
     botKey: string,
     payload: BotProactiveReportPayload,
   ) => Promise<BotProactiveReportResult | null>;
-  readonly settleThread?: (
-    target: ClientSettleCommandTarget,
-  ) => Promise<ClientSettleCommandResult>;
+  readonly settleThread?: (target: ClientSettleCommandTarget) => Promise<ClientSettleCommandResult>;
   readonly confirmSettled?: (
     botKey: string,
     payload: {
@@ -1799,17 +1779,7 @@ function stripMarkdownLinksForToast(text: string): string {
   return previewText(text.replace(/\[([^\]]+)\]\([^)]+\)/gu, "$1")).slice(0, 120);
 }
 
-/**
- * Global always-on Bot orchestrator mounted ONCE in BloomBotDock (which persists in the
- * sidebar regardless of which thread or Bot the user is currently viewing).
- *
- * Responsibilities:
- * 1. Watches ALL Bloom Bots' background worker threads across every connected Mac.
- * 2. On completion / failure / pending approval, fetches the worker's real final output
- *    on demand and POSTs to Gateway `/proactive-report` (deduplicated across all 3 Macs).
- * 3. Subscribes to Gateway `/api/events` SSE so proactive Bot replies appear live in open
- *    ChatViews without reload, and raises unread Dock badges + clickable toasts for off-screen Bots.
- */
+/** Global always-on Bot orchestrator mounted ONCE in BloomBotDock (which persists in the */
 export function useGlobalBotOrchestrator(params: {
   readonly threads: ReadonlyArray<Thread>;
   readonly routeThreadKey: string | null;
@@ -1817,31 +1787,37 @@ export function useGlobalBotOrchestrator(params: {
 }): void {
   const { threads, routeThreadKey, onOpen } = params;
   const routeKeyRef = useRef<string | null>(routeThreadKey);
-  routeKeyRef.current = routeThreadKey;
-
   const threadsRef = useRef<ReadonlyArray<Thread>>(threads);
-  threadsRef.current = threads;
-
   const onOpenRef = useRef(onOpen);
-  onOpenRef.current = onOpen;
 
   const initializedRef = useRef(false);
   const prevWorkerStatusRef = useRef<Map<string, NormalizedWorkerStatus>>(new Map());
   const settleThread = useOrchestrationCommand(threadEnvironment.settle, { reportFailure: false });
   const settleThreadRef = useRef(settleThread);
-  settleThreadRef.current = settleThread;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors latest orchestrator inputs into refs for SSE and focus listeners
+  useLayoutEffect(() => {
+    routeKeyRef.current = routeThreadKey;
+    threadsRef.current = threads;
+    onOpenRef.current = onOpen;
+    settleThreadRef.current = settleThread;
+  });
 
   // Clear unread indicator whenever user navigates to a Bot
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reports active bot read receipt to Gateway when route changes
   useEffect(() => {
     if (!routeThreadKey) return;
     const latest = useBotOrchestratorStore.getState().incomingByBotKey[routeThreadKey]?.at(-1)?.id;
     void reportBotChatReadIfNeeded(routeThreadKey, latest);
   }, [routeThreadKey]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to window focus and document visibilitychange to report Gateway read receipts
   useEffect(() => {
     const reportVisibleBot = () => {
       if (!routeKeyRef.current) return;
-      const latest = useBotOrchestratorStore.getState().incomingByBotKey[routeKeyRef.current]?.at(-1)?.id;
+      const latest = useBotOrchestratorStore
+        .getState()
+        .incomingByBotKey[routeKeyRef.current]?.at(-1)?.id;
       void reportBotChatReadIfNeeded(routeKeyRef.current, latest);
     };
     const onVisibility = () => {
@@ -1857,6 +1833,7 @@ export function useGlobalBotOrchestrator(params: {
 
   // Subscribe to global Gateway SSE push bus FIRST (so no SSE frame is missed before snapshot)
   // and then hydrate off-screen unread badges + cross-Mac streaming state with race protection.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to Gateway SSE stream and polls unread summary while mounted
   useEffect(() => {
     let disposed = false;
     const syncSummary = () => {
@@ -1892,6 +1869,7 @@ export function useGlobalBotOrchestrator(params: {
   }, []);
 
   // Watch all Bots' worker transitions across all environments
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reconciles external Zustand orchestrator store with live sidebar thread list
   useEffect(() => {
     const botByGroupId = new Map<string, Thread>();
     for (const t of threads) {
@@ -1912,7 +1890,7 @@ export function useGlobalBotOrchestrator(params: {
       const botKey = threadKeyOf(bot);
       const role = bot.group ? parseCaptainGroupName(bot.group.name).role : "";
 
-      try {
+      await (async () => {
         // Brief settle beat on completion so live projection catches the final assistant message
         if (eventKind === "completed") {
           await new Promise<void>((r) => window.setTimeout(r, 260));
@@ -1936,9 +1914,9 @@ export function useGlobalBotOrchestrator(params: {
             useBotOrchestratorStore.getState().pushIncomingMessage(botKey, result.message);
           }
         }
-      } finally {
+      })().finally(() => {
         inFlightLocalReports.delete(reportId);
-      }
+      });
     };
 
     const prevMap = prevWorkerStatusRef.current;
@@ -1955,7 +1933,8 @@ export function useGlobalBotOrchestrator(params: {
 
       const wKey = threadKeyOf(candidate);
       const currStatus =
-        normalizeWorkerStatus(candidate) === "completed" && hasRunningChildSubagents(candidate, threads)
+        normalizeWorkerStatus(candidate) === "completed" &&
+        hasRunningChildSubagents(candidate, threads)
           ? "working"
           : normalizeWorkerStatus(candidate);
       nextMap.set(wKey, currStatus);

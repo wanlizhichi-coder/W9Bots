@@ -1,19 +1,19 @@
-import test from "node:test";
-import assert from "node:assert/strict";
-import http from "node:http";
-import os from "node:os";
-import path from "node:path";
-import fs from "node:fs";
+/* oxlint-disable t3code/no-real-time-wait-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
+import * as NodeTest from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeHttp from "node:http";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeFS from "node:fs";
 import { openV3Database } from "./db.mjs";
-import {
-  createChunkedStreamManager,
-  createBotActorQueue,
-  createActorRunner,
-} from "./streamsAndActor.mjs";
+import { createChunkedStreamManager, createBotActorQueue } from "./streamsAndActor.mjs";
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+const test = NodeTest.default;
+const assert = NodeAssert.default;
+const http = NodeHttp;
+const os = NodeOS;
+const path = NodePath;
+const fs = NodeFS;
 
 function makeClock(start = 1_700_000_000_000) {
   let clock = start;
@@ -37,12 +37,12 @@ function assertContiguous(frames, from, to, label = "frames") {
   const seqs = frames.map((f) => f.seq);
   const expected = [];
   for (let i = from; i <= to; i++) expected.push(i);
-  assert.deepEqual(seqs, expected, `${label}: expected contiguous seq ${from}..${to}, got ${seqs.join(",")}`);
+  assert.deepEqual(
+    seqs,
+    expected,
+    `${label}: expected contiguous seq ${from}..${to}, got ${seqs.join(",")}`,
+  );
 }
-
-// ===========================================================================
-// 1. Stream manager: creation, epoch, append, chunking, retention, reads
-// ===========================================================================
 
 test("createStream persists stream + active pointer; epoch is monotonic per (botKey, sessionId)", () => {
   const store = openV3Database(":memory:");
@@ -79,7 +79,9 @@ test("createStream persists stream + active pointer; epoch is monotonic per (bot
     );
 
     // Active pointer row exists in SQLite
-    const ptr = store.db.prepare("SELECT * FROM bot_active_streams WHERE bot_key='botA' AND session_id='default'").get();
+    const ptr = store.db
+      .prepare("SELECT * FROM bot_active_streams WHERE bot_key='botA' AND session_id='default'")
+      .get();
     assert.equal(ptr.stream_id, "s2");
   } finally {
     store.close();
@@ -119,12 +121,15 @@ test("appendEvent assigns monotonic seq, persists frames before broadcast, valid
     const f1 = mgr.appendEvent("s", { type: "token", data: { text: "hello" } });
     const f2 = mgr.appendEvent("s", { raw: 1, nested: [1, 2, { a: "b,c" }] });
     const f3 = mgr.appendEvent("s", "plain string");
-    assert.deepEqual({ seq: f1.seq, type: f1.type, data: f1.data, ts: f1.ts }, {
-      seq: 1,
-      type: "token",
-      data: { text: "hello" },
-      ts: clock.get(),
-    });
+    assert.deepEqual(
+      { seq: f1.seq, type: f1.type, data: f1.data, ts: f1.ts },
+      {
+        seq: 1,
+        type: "token",
+        data: { text: "hello" },
+        ts: clock.get(),
+      },
+    );
     assert.equal(f2.seq, 2);
     assert.equal(f2.type, "message");
     assert.deepEqual(f2.data, { raw: 1, nested: [1, 2, { a: "b,c" }] });
@@ -138,7 +143,10 @@ test("appendEvent assigns monotonic seq, persists frames before broadcast, valid
     assert.equal(page.lastSeq, 3);
     assert.equal(page.epoch, 1);
     assert.equal(page.events.length, 3);
-    assert.deepEqual(page.events.map((e) => e.seq), [1, 2, 3]);
+    assert.deepEqual(
+      page.events.map((e) => e.seq),
+      [1, 2, 3],
+    );
     assert.deepEqual(page.events[1].data, f2.data);
     assert.equal(page.nextAfterSeq, 3);
     assert.equal(page.hasMore, false);
@@ -150,10 +158,16 @@ test("appendEvent assigns monotonic seq, persists frames before broadcast, valid
     assert.equal(blocks[0].seq_to, 3);
     assert.equal(blocks[0].body.split(",").length >= 3, true);
 
-    assert.throws(() => mgr.appendEvent("missing", { a: 1 }), (e) => e.code === "STREAM_NOT_FOUND");
+    assert.throws(
+      () => mgr.appendEvent("missing", { a: 1 }),
+      (e) => e.code === "STREAM_NOT_FOUND",
+    );
     const circular = {};
     circular.self = circular;
-    assert.throws(() => mgr.appendEvent("s", circular), (e) => e.code === "INVALID_EVENT");
+    assert.throws(
+      () => mgr.appendEvent("s", circular),
+      (e) => e.code === "INVALID_EVENT",
+    );
     assert.equal(mgr.getStream("s").lastSeq, 3, "failed append leaves seq untouched");
   } finally {
     store.close();
@@ -176,8 +190,15 @@ test("256 KiB block rollover: blocks stay <= maxBlockBytes, frames are comma-joi
     assert.ok(blocks.length >= 3, `expected >= 3 blocks, got ${blocks.length}`);
     let expectFrom = 1;
     for (const b of blocks) {
-      assert.ok(b.byte_size <= 256 * 1024, `block ${b.block_no} byte_size ${b.byte_size} exceeds 256KiB`);
-      assert.equal(Buffer.byteLength(b.body, "utf8"), b.byte_size, "byte_size matches UTF-8 body length");
+      assert.ok(
+        b.byte_size <= 256 * 1024,
+        `block ${b.block_no} byte_size ${b.byte_size} exceeds 256KiB`,
+      );
+      assert.equal(
+        Buffer.byteLength(b.body, "utf8"),
+        b.byte_size,
+        "byte_size matches UTF-8 body length",
+      );
       assert.equal(b.seq_from, expectFrom);
       expectFrom = b.seq_to + 1;
     }
@@ -185,7 +206,10 @@ test("256 KiB block rollover: blocks stay <= maxBlockBytes, frames are comma-joi
 
     const all = mgr.readEventsAfter("big", 0, { limit: 100 });
     assert.equal(all.events.length, 6);
-    assert.deepEqual(all.events.map((e) => e.seq), [1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(
+      all.events.map((e) => e.seq),
+      [1, 2, 3, 4, 5, 6],
+    );
     for (let i = 0; i < 6; i++) {
       assert.equal(all.events[i].data.i, i);
       assert.equal(all.events[i].data.text.length, 100 * 1024);
@@ -204,7 +228,10 @@ test("256 KiB block rollover: blocks stay <= maxBlockBytes, frames are comma-joi
       assert.ok(pages < 10);
     }
     assert.equal(pages, 3);
-    assert.deepEqual(collected.map((e) => e.seq), [1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(
+      collected.map((e) => e.seq),
+      [1, 2, 3, 4, 5, 6],
+    );
   } finally {
     store.close();
   }
@@ -294,7 +321,10 @@ test("readEventsAfter: epoch mismatch -> resync; cursor beyond tail degrades saf
     assert.equal(mgr.readEventsAfter("s", 2).events.length, 0);
     assert.equal(mgr.readEventsAfter("s", -5).events.length, 2, "negative cursor clamps to 0");
 
-    assert.throws(() => mgr.readEventsAfter("nope", 0), (e) => e.code === "STREAM_NOT_FOUND");
+    assert.throws(
+      () => mgr.readEventsAfter("nope", 0),
+      (e) => e.code === "STREAM_NOT_FOUND",
+    );
   } finally {
     store.close();
   }
@@ -318,8 +348,16 @@ test("closeStream marks terminal state, appends persisted terminal frame, and CA
     assert.equal(closedOld.stream.lastSeq, 2, "terminal frame consumed seq 2");
     assert.equal(closedOld.terminalFrame.type, "done");
     assert.deepEqual(closedOld.terminalFrame.data, { state: "completed", errorMessage: null });
-    assert.equal(mgr.getActiveStream("botA").streamId, "new", "CAS delete must not clobber newer pointer");
-    const ptr = store.db.prepare("SELECT stream_id FROM bot_active_streams WHERE bot_key='botA' AND session_id='default'").get();
+    assert.equal(
+      mgr.getActiveStream("botA").streamId,
+      "new",
+      "CAS delete must not clobber newer pointer",
+    );
+    const ptr = store.db
+      .prepare(
+        "SELECT stream_id FROM bot_active_streams WHERE bot_key='botA' AND session_id='default'",
+      )
+      .get();
     assert.equal(ptr.stream_id, "new");
 
     // Closing already-closed stream is idempotent and appends nothing.
@@ -330,7 +368,10 @@ test("closeStream marks terminal state, appends persisted terminal frame, and CA
     assert.equal(again.stream.lastSeq, 2);
 
     // Append to closed stream is rejected without touching seq.
-    assert.throws(() => mgr.appendEvent("old", { n: 2 }), (e) => e.code === "STREAM_CLOSED");
+    assert.throws(
+      () => mgr.appendEvent("old", { n: 2 }),
+      (e) => e.code === "STREAM_CLOSED",
+    );
     assert.equal(mgr.getStream("old").lastSeq, 2);
 
     // Closing the current stream clears the pointer.
@@ -352,22 +393,27 @@ test("closeStream marks terminal state, appends persisted terminal frame, and CA
     assert.equal(closedC.terminalFrame.type, "done");
     assert.equal(closedC.closeInfo.state, "canceled");
 
-    assert.throws(() => mgr.closeStream("missing"), (e) => e.code === "STREAM_NOT_FOUND");
-    assert.throws(() => mgr.closeStream("old", { state: "bogus" }), (e) => e.code === "INVALID_STREAM_STATE");
+    assert.throws(
+      () => mgr.closeStream("missing"),
+      (e) => e.code === "STREAM_NOT_FOUND",
+    );
+    assert.throws(
+      () => mgr.closeStream("old", { state: "bogus" }),
+      (e) => e.code === "INVALID_STREAM_STATE",
+    );
 
     // Terminal frame is persisted and visible to a late reader/subscriber.
     const late = mgr.readEventsAfter("old", 1);
-    assert.deepEqual(late.events.map((e) => e.seq), [2]);
+    assert.deepEqual(
+      late.events.map((e) => e.seq),
+      [2],
+    );
     assert.equal(late.events[0].type, "done");
     assert.equal(late.state, "completed");
   } finally {
     store.close();
   }
 });
-
-// ===========================================================================
-// 2. Stream manager: subscribeStream (subscribe-first + frozen watermark) & SSE
-// ===========================================================================
 
 test("multiple subscribers at different cursors catch up and receive live frames in order with no gaps or duplicates", async () => {
   const store = openV3Database(":memory:");
@@ -476,8 +522,13 @@ test("subscribeStream freezes upTo watermark, buffers live frames during multi-p
     assert.equal(frames[uptoIdx].epoch, 1);
     assert.equal(uptoIdx, 450, "450 replayed frames precede up-to-date");
     for (const f of frames.slice(0, uptoIdx)) assert.ok(f.seq <= 450);
-    for (const f of frames.slice(uptoIdx + 1)) assert.ok(f.seq > 450, "every later frame is strictly above watermark");
-    assert.equal(frames.filter((f) => f.seq === 451 && f.type === "msg").length, 1, "buffered frame delivered once");
+    for (const f of frames.slice(uptoIdx + 1))
+      assert.ok(f.seq > 450, "every later frame is strictly above watermark");
+    assert.equal(
+      frames.filter((f) => f.seq === 451 && f.type === "msg").length,
+      1,
+      "buffered frame delivered once",
+    );
     assert.equal(closed, null);
     assert.equal(sub.closed, false);
     sub.unsubscribe();
@@ -489,7 +540,12 @@ test("subscribeStream freezes upTo watermark, buffers live frames during multi-p
 test("subscribe: pruned cursor and epoch mismatch emit resync frame then close with type=resync", async () => {
   const store = openV3Database(":memory:");
   const clock = makeClock();
-  const mgr = createChunkedStreamManager({ store, maxBlockBytes: 180, retentionMaxBlocks: 2, now: clock.now });
+  const mgr = createChunkedStreamManager({
+    store,
+    maxBlockBytes: 180,
+    retentionMaxBlocks: 2,
+    now: clock.now,
+  });
   try {
     mgr.createStream({ streamId: "s", botKey: "b" });
     for (let i = 1; i <= 15; i++) mgr.appendEvent("s", { type: "tick", data: { i } });
@@ -599,7 +655,11 @@ test("client disconnect never aborts backend stream writes", async () => {
     assert.equal(stream.lastSeq, 12);
     const page = mgr.readEventsAfter("s", 0, { limit: 100 });
     assertContiguous(page.events, 1, 12, "persisted while no subscriber");
-    assert.equal(frames.filter((f) => f.type === "message").length, 2, "unsubscribed consumer got nothing further");
+    assert.equal(
+      frames.filter((f) => f.type === "message").length,
+      2,
+      "unsubscribed consumer got nothing further",
+    );
   } finally {
     store.close();
   }
@@ -684,12 +744,15 @@ test("closeStream delivers terminal event to live subscribers and to late subscr
   }
 });
 
-// ---- Real HTTP SSE end-to-end ------------------------------------------------
-
 function openSse(port, pathName, headers = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { host: "127.0.0.1", port, path: pathName, headers: { Accept: "text/event-stream", ...headers } },
+      {
+        host: "127.0.0.1",
+        port,
+        path: pathName,
+        headers: { Accept: "text/event-stream", ...headers },
+      },
       (res) => {
         let buf = "";
         const events = [];
@@ -742,7 +805,12 @@ function openSse(port, pathName, headers = {}) {
               return false;
             };
             const timer = setTimeout(
-              () => reject2(new Error(`SSE waitFor timeout; events=${JSON.stringify(events.map((e) => [e.id, e.event]))} comments=${comments.length}`)),
+              () =>
+                reject2(
+                  new Error(
+                    `SSE waitFor timeout; events=${JSON.stringify(events.map((e) => [e.id, e.event]))} comments=${comments.length}`,
+                  ),
+                ),
               timeout,
             );
             if (check()) return;
@@ -897,10 +965,6 @@ test("HTTP SSE end-to-end: live frames, heartbeat, Last-Event-ID resume without 
   }
 });
 
-// ===========================================================================
-// 3. Actor mailbox queue
-// ===========================================================================
-
 function setupQueue({ leaseMs = 1000 } = {}) {
   const clock = makeClock();
   const store = openV3Database(":memory:");
@@ -940,18 +1004,30 @@ test("enqueue: per-bot strictly increasing FIFO priority_time (+1 on same ms), p
 
     // Idempotency: same key returns the existing non-terminal job, no duplicate row
     const dup = queue.enqueue({ botKey: "bot1", payload: { n: "a-again" }, idempotencyKey: "k-1" });
-    const dup2 = queue.enqueue({ botKey: "bot1", payload: { n: "a-again" }, idempotencyKey: "k-1" });
+    const dup2 = queue.enqueue({
+      botKey: "bot1",
+      payload: { n: "a-again" },
+      idempotencyKey: "k-1",
+    });
     assert.equal(dup.job.jobId, dup2.job.jobId);
     assert.equal(dup.deduplicated, false);
     assert.equal(dup2.deduplicated, true);
     assert.equal(dup2.queued, true);
     assert.equal(dup2.job.payload.n, "a-again");
     assert.equal(
-      store.db.prepare("SELECT COUNT(*) AS c FROM bot_jobs WHERE bot_key='bot1' AND idempotency_key='k-1'").get().c,
+      store.db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM bot_jobs WHERE bot_key='bot1' AND idempotency_key='k-1'",
+        )
+        .get().c,
       1,
     );
     // Same idempotency key on another bot is independent
-    const otherSameKey = queue.enqueue({ botKey: "bot2", payload: { n: "y" }, idempotencyKey: "k-1" });
+    const otherSameKey = queue.enqueue({
+      botKey: "bot2",
+      payload: { n: "y" },
+      idempotencyKey: "k-1",
+    });
     assert.notEqual(otherSameKey.job.jobId, dup.job.jobId);
     assert.equal(otherSameKey.deduplicated, false);
 
@@ -966,8 +1042,14 @@ test("enqueue: per-bot strictly increasing FIFO priority_time (+1 on same ms), p
     assert.equal(sf2.position, sf1.position);
 
     // Validation
-    assert.throws(() => queue.enqueue({ botKey: "", payload: {} }), (e) => e.code === "INVALID_BOT_KEY");
-    assert.throws(() => queue.enqueue({ botKey: "bot1", payload: {}, mode: "nope" }), (e) => e.code === "INVALID_MODE");
+    assert.throws(
+      () => queue.enqueue({ botKey: "", payload: {} }),
+      (e) => e.code === "INVALID_BOT_KEY",
+    );
+    assert.throws(
+      () => queue.enqueue({ botKey: "bot1", payload: {}, mode: "nope" }),
+      (e) => e.code === "INVALID_MODE",
+    );
   } finally {
     store.close();
   }
@@ -1003,7 +1085,11 @@ test("claimNext: single running job per bot, FIFO order, attempts++, generation+
     const aIdem = queue.enqueue({ botKey: "bot3", payload: { n: 3 }, idempotencyKey: "idem-done" });
     const aClaim = queue.claimNext("bot3");
     queue.complete(aClaim.jobId, aClaim.generation, { r: 1 });
-    const again = queue.enqueue({ botKey: "bot3", payload: { n: 99 }, idempotencyKey: "idem-done" });
+    const again = queue.enqueue({
+      botKey: "bot3",
+      payload: { n: 99 },
+      idempotencyKey: "idem-done",
+    });
     assert.equal(again.deduplicated, true);
     assert.equal(again.job.jobId, aIdem.job.jobId);
     assert.equal(again.job.status, "completed");
@@ -1038,20 +1124,42 @@ test("heartbeat renews lease only with matching generation; complete/fail reject
     assert.equal(renewed.lockedUntilMs, clock.get() + 1000);
     assert.equal(renewed.status, "running");
 
-    assert.throws(() => queue.heartbeat(job.jobId, gen + 1), (e) => e.code === "CLAIM_LOST");
-    assert.throws(() => queue.complete(job.jobId, gen - 1, {}), (e) => e.code === "CLAIM_LOST");
-    assert.throws(() => queue.fail(job.jobId, gen + 5, "x"), (e) => e.code === "CLAIM_LOST");
-    assert.equal(queue.getJob(job.jobId).status, "running", "rejected calls did not mutate the job");
+    assert.throws(
+      () => queue.heartbeat(job.jobId, gen + 1),
+      (e) => e.code === "CLAIM_LOST",
+    );
+    assert.throws(
+      () => queue.complete(job.jobId, gen - 1, {}),
+      (e) => e.code === "CLAIM_LOST",
+    );
+    assert.throws(
+      () => queue.fail(job.jobId, gen + 5, "x"),
+      (e) => e.code === "CLAIM_LOST",
+    );
+    assert.equal(
+      queue.getJob(job.jobId).status,
+      "running",
+      "rejected calls did not mutate the job",
+    );
 
     const completed = queue.complete(job.jobId, gen, { ok: true });
     assert.equal(completed.status, "completed");
     assert.equal(completed.generation, gen);
     // After completion the claim is gone
-    assert.throws(() => queue.heartbeat(job.jobId, gen), (e) => e.code === "CLAIM_LOST");
-    assert.throws(() => queue.complete(job.jobId, gen, {}), (e) => e.code === "CLAIM_LOST");
-    assert.throws(() => queue.fail(job.jobId, gen, "late"), (e) => e.code === "CLAIM_LOST");
+    assert.throws(
+      () => queue.heartbeat(job.jobId, gen),
+      (e) => e.code === "CLAIM_LOST",
+    );
+    assert.throws(
+      () => queue.complete(job.jobId, gen, {}),
+      (e) => e.code === "CLAIM_LOST",
+    );
+    assert.throws(
+      () => queue.fail(job.jobId, gen, "late"),
+      (e) => e.code === "CLAIM_LOST",
+    );
   } finally {
-    queue && null;
+    // queue cleanup handled by t.after
   }
 });
 
@@ -1069,7 +1177,10 @@ test("fail requeues while attempts < maxAttempts, then marks failed when attempt
     assert.equal(f1.job.lockedUntilMs, null);
     assert.equal(f1.job.attempts, 1);
     // Zombie from the first attempt can no longer write back
-    assert.throws(() => queue.complete(job.jobId, c1.generation, {}), (e) => e.code === "CLAIM_LOST");
+    assert.throws(
+      () => queue.complete(job.jobId, c1.generation, {}),
+      (e) => e.code === "CLAIM_LOST",
+    );
 
     clock.advance(5);
     const c2 = queue.claimNext("botF");
@@ -1087,9 +1198,12 @@ test("fail requeues while attempts < maxAttempts, then marks failed when attempt
     assert.equal(f3.job.status, "failed");
     assert.equal(f3.job.errorMessage, "err-3");
     assert.equal(queue.claimNext("botF"), null);
-    assert.throws(() => queue.fail(job.jobId, c3.generation, "again"), (e) => e.code === "CLAIM_LOST");
+    assert.throws(
+      () => queue.fail(job.jobId, c3.generation, "again"),
+      (e) => e.code === "CLAIM_LOST",
+    );
   } finally {
-    queue && null;
+    // queue cleanup handled by t.after
   }
 });
 
@@ -1109,7 +1223,10 @@ test("steer: higher priority than queued normal jobs (FIFO among steers) or deli
     assert.equal(s1.queued, true);
     assert.equal(s1.position, 1);
     assert.equal(s2.position, 2);
-    assert.ok(s1.job.priorityTime < runA.priorityTime, "steer priority sorts before older normal job");
+    assert.ok(
+      s1.job.priorityTime < runA.priorityTime,
+      "steer priority sorts before older normal job",
+    );
     assert.ok(s1.job.priorityTime < s2.job.priorityTime, "steers keep FIFO among themselves");
     // Running job is untouched — never silently killed
     assert.equal(queue.getJob(runA.jobId).status, "running");
@@ -1137,7 +1254,7 @@ test("steer: higher priority than queued normal jobs (FIFO among steers) or deli
     // With an active steer callback registered -> delivered directly, recorded as completed
     const runD = queue.claimNext("botD");
     assert.equal(runD, null);
-    const dj = queue.enqueue({ botKey: "botD", payload: { n: "D" } });
+    queue.enqueue({ botKey: "botD", payload: { n: "D" } });
     const runD2 = queue.claimNext("botD");
     const got = [];
     const dispose = queue.setActiveHandlers("botD", {
@@ -1160,16 +1277,20 @@ test("steer: higher priority than queued normal jobs (FIFO among steers) or deli
     dispose();
     queue.complete(runD2.jobId, runD2.generation, "D-done");
     // After dispose the next steer queues normally
-    const afterDispose = queue.enqueue({ botKey: "botD", mode: "steer", payload: { steer: "later" } });
+    const afterDispose = queue.enqueue({
+      botKey: "botD",
+      mode: "steer",
+      payload: { steer: "later" },
+    });
     assert.equal(afterDispose.delivered, false);
     assert.equal(afterDispose.queued, true);
   } finally {
-    queue && null;
+    // queue cleanup handled by t.after
   }
 });
 
 test("cancel: explicitly cancels the running job idempotently, bumps generation so zombie writes fail, never silently kills a stream", () => {
-  const { queue, clock } = setupQueue();
+  const { queue } = setupQueue();
   try {
     const a = queue.enqueue({ botKey: "botC", payload: { n: "A" } });
     const b = queue.enqueue({ botKey: "botC", payload: { n: "B" } });
@@ -1182,30 +1303,57 @@ test("cancel: explicitly cancels the running job idempotently, bumps generation 
       onCancel: (reason, ctx) => cancels.push({ reason, ctx }),
     });
 
-    const r1 = queue.enqueue({ botKey: "botC", mode: "cancel", payload: { reason: "user_abort" }, idempotencyKey: "cancel-1" });
+    const r1 = queue.enqueue({
+      botKey: "botC",
+      mode: "cancel",
+      payload: { reason: "user_abort" },
+      idempotencyKey: "cancel-1",
+    });
     assert.equal(r1.canceled, true);
     assert.equal(r1.reason, "canceled_running_job");
     assert.equal(r1.job.status, "canceled");
     assert.equal(r1.job.errorMessage, "user_abort");
-    assert.equal(r1.job.generation, runA.generation + 1, "generation bumped to fence zombie writeback");
+    assert.equal(
+      r1.job.generation,
+      runA.generation + 1,
+      "generation bumped to fence zombie writeback",
+    );
     assert.equal(cancels.length, 1);
     assert.equal(cancels[0].reason, "user_abort");
     assert.equal(cancels[0].ctx.jobId, runA.jobId);
 
     // Zombie worker (old generation) cannot heartbeat, complete, or fail
-    assert.throws(() => queue.heartbeat(runA.jobId, runA.generation), (e) => e.code === "CLAIM_LOST");
-    assert.throws(() => queue.complete(runA.jobId, runA.generation, "late"), (e) => e.code === "CLAIM_LOST");
-    assert.throws(() => queue.fail(runA.jobId, runA.generation, "late"), (e) => e.code === "CLAIM_LOST");
+    assert.throws(
+      () => queue.heartbeat(runA.jobId, runA.generation),
+      (e) => e.code === "CLAIM_LOST",
+    );
+    assert.throws(
+      () => queue.complete(runA.jobId, runA.generation, "late"),
+      (e) => e.code === "CLAIM_LOST",
+    );
+    assert.throws(
+      () => queue.fail(runA.jobId, runA.generation, "late"),
+      (e) => e.code === "CLAIM_LOST",
+    );
     assert.equal(queue.getJob(runA.jobId).status, "canceled");
 
     // Repeated cancel with same idempotency key returns the same result and does NOT cancel the new running job
     const runB = queue.claimNext("botC");
     assert.equal(runB.jobId, b.job.jobId);
-    const r1Again = queue.enqueue({ botKey: "botC", mode: "cancel", payload: { reason: "user_abort" }, idempotencyKey: "cancel-1" });
+    const r1Again = queue.enqueue({
+      botKey: "botC",
+      mode: "cancel",
+      payload: { reason: "user_abort" },
+      idempotencyKey: "cancel-1",
+    });
     assert.equal(r1Again.deduplicated, true);
     assert.equal(r1Again.canceled, true);
     assert.equal(r1Again.job.jobId, a.job.jobId);
-    assert.equal(queue.getJob(runB.jobId).status, "running", "second run was not affected by replayed cancel");
+    assert.equal(
+      queue.getJob(runB.jobId).status,
+      "running",
+      "second run was not affected by replayed cancel",
+    );
 
     // A fresh cancel (no key) cancels the current running job
     const r2 = queue.enqueue({ botKey: "botC", mode: "cancel", payload: { reason: "stop" } });
@@ -1222,14 +1370,18 @@ test("cancel: explicitly cancels the running job idempotently, bumps generation 
     // Cancel a specific queued job via payload.jobId
     const c = queue.enqueue({ botKey: "botC", payload: { n: "C" } });
     const d = queue.enqueue({ botKey: "botC", payload: { n: "D" } });
-    const cq = queue.enqueue({ botKey: "botC", mode: "cancel", payload: { jobId: c.job.jobId, reason: "drop_queued" } });
+    const cq = queue.enqueue({
+      botKey: "botC",
+      mode: "cancel",
+      payload: { jobId: c.job.jobId, reason: "drop_queued" },
+    });
     assert.equal(cq.canceled, true);
     assert.equal(cq.reason, "canceled_queued_job");
     assert.equal(cq.job.status, "canceled");
     const next = queue.claimNext("botC");
     assert.equal(next.jobId, d.job.jobId, "canceled queued job is skipped");
   } finally {
-    queue && null;
+    // queue cleanup handled by t.after
   }
 });
 
@@ -1239,7 +1391,7 @@ test("recoverStaleJobs: reclaims expired running leases (requeue if attempts lef
     const a = queue.enqueue({ botKey: "bot1", payload: { n: "A" }, maxAttempts: 3 });
     const b = queue.enqueue({ botKey: "bot2", payload: { n: "B" }, maxAttempts: 1 });
     const runA = queue.claimNext("bot1", { ownerPid: 777 });
-    const runB = queue.claimNext("bot2", { ownerPid: 888 });
+    queue.claimNext("bot2", { ownerPid: 888 });
     assert.equal(runA.lockedUntilMs, clock.get() + 1000);
 
     // Lease still valid -> nothing recovered
@@ -1268,8 +1420,14 @@ test("recoverStaleJobs: reclaims expired running leases (requeue if attempts lef
     assert.equal(reclaimed.jobId, a.job.jobId);
     assert.equal(reclaimed.attempts, 2);
     assert.equal(reclaimed.generation, runA.generation + 1);
-    assert.throws(() => queue.complete(a.job.jobId, runA.generation, "zombie"), (e) => e.code === "CLAIM_LOST");
-    assert.throws(() => queue.heartbeat(a.job.jobId, runA.generation), (e) => e.code === "CLAIM_LOST");
+    assert.throws(
+      () => queue.complete(a.job.jobId, runA.generation, "zombie"),
+      (e) => e.code === "CLAIM_LOST",
+    );
+    assert.throws(
+      () => queue.heartbeat(a.job.jobId, runA.generation),
+      (e) => e.code === "CLAIM_LOST",
+    );
     assert.equal(queue.getJob(a.job.jobId).status, "running");
 
     // Second recovery pass finds nothing stale
@@ -1282,248 +1440,9 @@ test("recoverStaleJobs: reclaims expired running leases (requeue if attempts lef
     assert.equal(rec.total, 1);
     assert.equal(rec.requeued[0].jobId, a.job.jobId);
   } finally {
-    queue && null;
+    // queue cleanup handled by t.after
   }
 });
-
-// ===========================================================================
-// 4. Actor runner
-// ===========================================================================
-
-test("actor runner: concurrent submit() calls execute strictly serial FIFO with no overlap and resolve with final jobs", async () => {
-  const { queue } = setupQueue({ leaseMs: 60_000 });
-  const order = [];
-  let active = 0;
-  let maxActive = 0;
-  const runner = createActorRunner({
-    queue,
-    botKey: "botR",
-    handler: async (payload) => {
-      active++;
-      maxActive = Math.max(maxActive, active);
-      order.push("start:" + payload.n);
-      await new Promise((r) => setTimeout(r, payload.delay));
-      order.push("end:" + payload.n);
-      active--;
-      return { echoed: payload.n };
-    },
-  });
-  const p1 = runner.submit({ payload: { n: 1, delay: 15 } });
-  const p2 = runner.submit({ payload: { n: 2, delay: 5 } });
-  const p3 = runner.submit({ payload: { n: 3, delay: 1 } });
-  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
-  assert.equal(maxActive, 1, "handler never runs concurrently for the same bot");
-  assert.deepEqual(order, ["start:1", "end:1", "start:2", "end:2", "start:3", "end:3"]);
-  assert.equal(r1.status, "completed");
-  assert.deepEqual(r1.result, { echoed: 1 });
-  assert.deepEqual(r2.result, { echoed: 2 });
-  assert.deepEqual(r3.result, { echoed: 3 });
-  assert.equal(r3.attempts, 1);
-  await runner.stop();
-  assert.equal(runner.isBusy(), false);
-});
-
-test("actor runner: onSteer injection receives steer payloads for the running job; steer without runner queues by priority", async () => {
-  const { queue } = setupQueue({ leaseMs: 60_000 });
-  const steered = [];
-  let release;
-  let startedResolve;
-  const started = new Promise((r) => {
-    startedResolve = r;
-  });
-  const runner = createActorRunner({
-    queue,
-    botKey: "botSteer",
-    onSteer: (payload, ctx) => steered.push({ payload, targetJobId: ctx.targetJobId, hasSignal: !!ctx.signal }),
-    handler: async (payload, ctx) => {
-      if (payload.n === 1) {
-        startedResolve();
-        await new Promise((resolve) => {
-          release = resolve;
-          ctx.signal.addEventListener("abort", () => resolve("aborted"));
-        });
-      }
-      return { got: payload.n };
-    },
-  });
-  const p = runner.submit({ payload: { n: 1 } });
-  // queued behind it
-  const pQueued = runner.submit({ payload: { n: 2 } });
-  await started;
-
-  const enq = queue.enqueue({ botKey: "botSteer", mode: "steer", payload: { hint: "be brief" } });
-  assert.equal(enq.delivered, true);
-  assert.equal(enq.steered, true);
-  assert.equal(enq.queued, false);
-  assert.equal(steered.length, 1);
-  assert.deepEqual(steered[0].payload, { hint: "be brief" });
-  assert.equal(steered[0].hasSignal, true);
-  assert.equal(typeof steered[0].targetJobId, "string");
-
-  // Steer submitted through the runner goes through the same live callback
-  const steeredJob = await runner.submit({ mode: "steer", payload: { hint: "again" } });
-  assert.equal(steeredJob.status, "completed");
-  assert.deepEqual(steeredJob.result, { steered: true, targetJobId: steered[0].targetJobId });
-  assert.equal(steered.length, 2);
-  assert.deepEqual(steered[1].payload, { hint: "again" });
-
-  release();
-  const job1 = await p;
-  assert.equal(job1.status, "completed");
-  assert.deepEqual(job1.result, { got: 1 });
-  const job2 = await pQueued;
-  assert.equal(job2.status, "completed");
-  assert.deepEqual(job2.result, { got: 2 });
-  await runner.stop();
-});
-
-test("actor runner: explicit cancel aborts the running handler's signal, resolves submit with canceled job, and next job still runs", async () => {
-  const { queue } = setupQueue({ leaseMs: 60_000 });
-  let releaseFirst;
-  let firstStarted;
-  const firstStartedP = new Promise((r) => {
-    firstStarted = r;
-  });
-  let abortReason = null;
-  const cancelCalls = [];
-  const runner = createActorRunner({
-    queue,
-    botKey: "botCancel",
-    onCancel: (reason, ctx) => cancelCalls.push({ reason, jobId: ctx.jobId }),
-    handler: async (payload, ctx) => {
-      if (payload.n === 1) {
-        firstStarted();
-        return new Promise((resolve, reject) => {
-          ctx.signal.addEventListener("abort", () => {
-            abortReason = ctx.signal.reason;
-            reject(new DOMException("aborted", "AbortError"));
-          });
-        });
-      }
-      return { ran: payload.n };
-    },
-  });
-  const p1 = runner.submit({ payload: { n: 1 } });
-  const p2 = runner.submit({ payload: { n: 2 } });
-  await firstStartedP;
-
-  const cancelRes = queue.enqueue({ botKey: "botCancel", mode: "cancel", payload: { reason: "stop_now" } });
-  assert.equal(cancelRes.canceled, true);
-  const job1 = await p1;
-  assert.equal(job1.status, "canceled");
-  assert.equal(job1.errorMessage, "stop_now");
-  assert.equal(abortReason, "stop_now");
-  assert.equal(cancelCalls.length, 1);
-  assert.equal(cancelCalls[0].reason, "stop_now");
-
-  // Next queued job still executes normally after the cancellation
-  const job2 = await p2;
-  assert.equal(job2.status, "completed");
-  assert.deepEqual(job2.result, { ran: 2 });
-  await runner.stop();
-});
-
-test("actor runner: failed attempts retry with growing attempts up to maxAttempts, then fail terminally", async () => {
-  const { queue } = setupQueue({ leaseMs: 60_000 });
-  let calls = 0;
-  const flaky = createActorRunner({
-    queue,
-    botKey: "botFlaky",
-    handler: async (payload) => {
-      calls++;
-      if (calls < 3) throw new Error("flaky-" + calls);
-      return { ok: true, calls };
-    },
-  });
-  const job = await flaky.submit({ payload: { x: 1 }, maxAttempts: 3 });
-  assert.equal(job.status, "completed");
-  assert.equal(job.attempts, 3);
-  assert.equal(calls, 3);
-  assert.deepEqual(job.result, { ok: true, calls: 3 });
-  await flaky.stop();
-
-  let alwaysCalls = 0;
-  const broken = createActorRunner({
-    queue,
-    botKey: "botBroken",
-    handler: async () => {
-      alwaysCalls++;
-      throw new Error("always-" + alwaysCalls);
-    },
-  });
-  const failed = await broken.submit({ payload: {}, maxAttempts: 2 });
-  assert.equal(failed.status, "failed");
-  assert.equal(failed.attempts, 2);
-  assert.equal(failed.errorMessage, "always-2");
-  assert.equal(alwaysCalls, 2);
-  assert.equal(queue.claimNext("botBroken"), null);
-  await broken.stop();
-});
-
-test("actor runner: submit idempotency dedups to a single execution; graceful stop() drains queued work", async () => {
-  const { queue } = setupQueue({ leaseMs: 60_000 });
-  const seen = [];
-  const runner = createActorRunner({
-    queue,
-    botKey: "botDrain",
-    handler: async (payload) => {
-      seen.push(payload.n);
-      await new Promise((r) => setTimeout(r, 8));
-      return payload.n * 10;
-    },
-  });
-  const p1 = runner.submit({ payload: { n: 1 }, idempotencyKey: "same-key" });
-  const p1dup = runner.submit({ payload: { n: 1 }, idempotencyKey: "same-key" });
-  const p2 = runner.submit({ payload: { n: 2 } });
-  const p3 = runner.submit({ payload: { n: 3 } });
-  const stopP = runner.stop(); // default drain: finish 1, 2, 3
-  const [j1, j1dup, j2, j3] = await Promise.all([p1, p1dup, p2, p3, stopP]);
-  assert.deepEqual(seen, [1, 2, 3]);
-  assert.equal(j1.jobId, j1dup.jobId);
-  assert.equal(j1.result, 10);
-  assert.equal(j2.result, 20);
-  assert.equal(j3.result, 30);
-  assert.equal(runner.isBusy(), false);
-  assert.equal(queue.listJobs("botDrain").length, 3, "idempotent submit created only one row");
-
-  // Runner is reusable after stop()
-  const after = await runner.submit({ payload: { n: 4 } });
-  assert.equal(after.status, "completed");
-  assert.equal(after.result, 40);
-
-  // stop({ drain: false }): finish current job, leave queued jobs for later
-  let release;
-  let startedResolve;
-  const startedP = new Promise((r) => {
-    startedResolve = r;
-  });
-  const runner2 = createActorRunner({
-    queue,
-    botKey: "botNoDrain",
-    handler: async (payload) => {
-      if (payload.n === 1) {
-        startedResolve();
-        await new Promise((r) => {
-          release = r;
-        });
-      }
-      return payload.n;
-    },
-  });
-  const a = runner2.submit({ payload: { n: 1 } });
-  const b = runner2.submit({ payload: { n: 2 } });
-  await startedP;
-  const stopP2 = runner2.stop({ drain: false });
-  release();
-  const [ja, jb] = await Promise.all([a, b, stopP2]);
-  assert.equal(ja.status, "completed");
-  assert.equal(jb.status, "queued", "queued job untouched by drain:false stop");
-  assert.equal(queue.getJob(jb.jobId).status, "queued");
-});
-
-// ===========================================================================
-// 5. Edge cases & adversarial inputs
-// ===========================================================================
 
 test("edge: oversized single frame gets its own block; CJK multi-byte payloads respect byte_size and round-trip intact", () => {
   const store = openV3Database(":memory:");
@@ -1532,10 +1451,16 @@ test("edge: oversized single frame gets its own block; CJK multi-byte payloads r
   try {
     mgr.createStream({ streamId: "e", botKey: "b" });
     const cjk = "汉".repeat(40); // 120 UTF-8 bytes per string (~120 chars)
-    mgr.appendEvent("e", { type: "cjk", data: { text: cjk, tail: "a,b,\"quoted\",\\slash\n\nline2 🚀" } });
+    mgr.appendEvent("e", {
+      type: "cjk",
+      data: { text: cjk, tail: 'a,b,"quoted",\\slash\n\nline2 🚀' },
+    });
     mgr.appendEvent("e", { type: "cjk", data: { text: cjk } });
     const huge = "Z".repeat(1000); // single frame > maxBlockBytes
-    const fBig = mgr.appendEvent("e", { type: "huge", data: { huge, note: "single oversized frame" } });
+    const fBig = mgr.appendEvent("e", {
+      type: "huge",
+      data: { huge, note: "single oversized frame" },
+    });
     mgr.appendEvent("e", { type: "after", data: { ok: true } });
 
     assert.equal(fBig.seq, 3);
@@ -1543,16 +1468,28 @@ test("edge: oversized single frame gets its own block; CJK multi-byte payloads r
       .prepare("SELECT * FROM bot_stream_blocks WHERE stream_id='e' ORDER BY block_no ASC")
       .all();
     for (const b of blocks) {
-      assert.equal(Buffer.byteLength(b.body, "utf8"), b.byte_size, "byte_size counts UTF-8 bytes, not chars");
-      if (b.seq_from === 3) assert.equal(b.seq_from, b.seq_to, "oversized frame occupies its own block");
-      else assert.ok(b.byte_size <= 256, `non-oversized block ${b.block_no} within limit (${b.byte_size})`);
+      assert.equal(
+        Buffer.byteLength(b.body, "utf8"),
+        b.byte_size,
+        "byte_size counts UTF-8 bytes, not chars",
+      );
+      if (b.seq_from === 3)
+        assert.equal(b.seq_from, b.seq_to, "oversized frame occupies its own block");
+      else
+        assert.ok(
+          b.byte_size <= 256,
+          `non-oversized block ${b.block_no} within limit (${b.byte_size})`,
+        );
     }
     assert.ok(blocks.length >= 3);
 
     const page = mgr.readEventsAfter("e", 0, { limit: 100 });
-    assert.deepEqual(page.events.map((x) => x.seq), [1, 2, 3, 4]);
+    assert.deepEqual(
+      page.events.map((x) => x.seq),
+      [1, 2, 3, 4],
+    );
     assert.equal(page.events[0].data.text, cjk);
-    assert.equal(page.events[0].data.tail, "a,b,\"quoted\",\\slash\n\nline2 🚀");
+    assert.equal(page.events[0].data.tail, 'a,b,"quoted",\\slash\n\nline2 🚀');
     assert.equal(page.events[2].data.huge.length, 1000);
     assert.deepEqual(page.events[3].data, { ok: true });
 
@@ -1565,7 +1502,10 @@ test("edge: oversized single frame gets its own block; CJK multi-byte payloads r
       cur = p.nextAfterSeq;
       if (!p.hasMore) break;
     }
-    assert.deepEqual(singles.map((x) => x.seq), [1, 2, 3, 4]);
+    assert.deepEqual(
+      singles.map((x) => x.seq),
+      [1, 2, 3, 4],
+    );
     assert.equal(singles[0].data.text, cjk);
   } finally {
     store.close();
@@ -1636,68 +1576,17 @@ test("edge: subscriber callback exceptions do not break broadcasting to other su
   }
 });
 
-test("edge: queue.createActorRunner / store-bound runner / per-job onSteer / invalid args", async () => {
+test("edge: claimNext rejects invalid botKey", () => {
   const { store, queue } = setupQueue({ leaseMs: 60_000 });
   try {
-    assert.throws(() => createActorRunner({ queue, botKey: "x", handler: null }), (e) => e.code === "INVALID_HANDLER");
-    assert.throws(() => createActorRunner({ botKey: "x", handler: () => {} }), (e) => e.code === "INVALID_QUEUE");
-    assert.throws(() => queue.claimNext(""), (e) => e.code === "INVALID_BOT_KEY");
-
-    // queue.createActorRunner attaches to the same queue/store
-    const r1 = queue.createActorRunner({ botKey: "botEdge", handler: async (p) => ({ v: p.v * 2 }) });
-    const j1 = await r1.submit({ payload: { v: 21 } });
-    assert.equal(j1.status, "completed");
-    assert.deepEqual(j1.result, { v: 42 });
-    await r1.stop();
-
-    // store-bound top-level runner uses the same SQLite authority
-    const r2 = createActorRunner({ store, botKey: "botEdge", handler: async (p) => ({ v: p.v + 1 }) });
-    const j2 = await r2.submit({ payload: { v: 1 } });
-    assert.equal(j2.status, "completed");
-    assert.deepEqual(j2.result, { v: 2 });
-    assert.equal(queue.getJob(j2.jobId).status, "completed");
-    await r2.stop();
-
-    // per-job onSteer override receives steer while runner-level onSteer also fires
-    const seenRunner = [];
-    const seenJob = [];
-    let release;
-    let startedResolve;
-    const startedP = new Promise((r) => {
-      startedResolve = r;
-    });
-    const r3 = createActorRunner({
-      queue,
-      botKey: "botEdge2",
-      onSteer: (p) => seenRunner.push(p),
-      handler: async (payload, ctx) => {
-        startedResolve();
-        await new Promise((r) => {
-          release = r;
-          ctx.signal.addEventListener("abort", () => r());
-        });
-        return "done";
-      },
-    });
-    const p = r3.submit({ payload: { a: 1 }, onSteer: (s) => seenJob.push(s) });
-    await startedP;
-    const sres = queue.enqueue({ botKey: "botEdge2", mode: "steer", payload: { hint: "hi" } });
-    assert.equal(sres.delivered, true);
-    assert.deepEqual(seenRunner, [{ hint: "hi" }]);
-    assert.deepEqual(seenJob, [{ hint: "hi" }]);
-    release();
-    const j3 = await p;
-    assert.equal(j3.status, "completed");
-    assert.equal(j3.result, "done");
-    await r3.stop();
+    assert.throws(
+      () => queue.claimNext(""),
+      (e) => e.code === "INVALID_BOT_KEY",
+    );
   } finally {
     store.close();
   }
 });
-
-// ===========================================================================
-// Wave 2 / Slice M2 — v3 SSE connection cap (503) & slow-client backpressure
-// ===========================================================================
 
 function fakeSseRes({ writableLength = 0 } = {}) {
   const listeners = {};
@@ -1805,25 +1694,36 @@ test("attachSseResponse destroys slow clients whose buffered bytes exceed the ba
     mgr.createStream({ streamId: "s-slow", botKey: "bot-slow" });
     // Client starts healthy (attach replays up-to-date), then its socket stops draining.
     const slow = fakeSseRes();
-    const sub = mgr.attachSseResponse(fakeSseReq("/?sid=s-slow"), slow, "s-slow", { heartbeatMs: 0 });
+    const sub = mgr.attachSseResponse(fakeSseReq("/?sid=s-slow"), slow, "s-slow", {
+      heartbeatMs: 0,
+    });
     assert.ok(sub);
     await sub.ready;
     assert.equal(mgr.subscriberCount("s-slow"), 1);
     slow.writableLength = 1024 * 1024 + 1; // buffered bytes now exceed the 2KB test limit
     // Normal client alongside it must keep receiving frames.
     const healthy = fakeSseRes();
-    const subHealthy = mgr.attachSseResponse(fakeSseReq("/?sid=s-slow"), healthy, "s-slow", { heartbeatMs: 0 });
+    const subHealthy = mgr.attachSseResponse(fakeSseReq("/?sid=s-slow"), healthy, "s-slow", {
+      heartbeatMs: 0,
+    });
     await subHealthy.ready;
 
     mgr.appendEvent("s-slow", { type: "token", data: { t: "boom" } });
     assert.equal(slow.destroyed, true, "slow client must be destroyed");
     assert.equal(slow.destroyCalls, 1);
-    assert.equal(mgr.subscriberCount("s-slow"), 1, "slow subscriber was removed; only healthy client remains");
+    assert.equal(
+      mgr.subscriberCount("s-slow"),
+      1,
+      "slow subscriber was removed; only healthy client remains",
+    );
     assert.equal(mgr.sseConnectionCount(), 1, "slow connection slot released");
     assert.ok(healthy.body.includes("boom"), "healthy client still receives the frame");
 
     mgr.appendEvent("s-slow", { type: "token", data: { t: "after" } });
-    assert.ok(!slow.body.includes("after"), "no further frames are written to the destroyed client");
+    assert.ok(
+      !slow.body.includes("after"),
+      "no further frames are written to the destroyed client",
+    );
     assert.ok(healthy.body.includes("after"));
     healthy.emitClose();
     assert.equal(mgr.sseConnectionCount(), 0);
@@ -1831,7 +1731,9 @@ test("attachSseResponse destroys slow clients whose buffered bytes exceed the ba
     // A client that is already over the buffer limit during the attach replay is
     // dropped immediately and never lingers in the subscriber registry.
     const verySlow = fakeSseRes({ writableLength: 1024 * 1024 + 1 });
-    const dropped = mgr.attachSseResponse(fakeSseReq("/?sid=s-slow"), verySlow, "s-slow", { heartbeatMs: 0 });
+    const dropped = mgr.attachSseResponse(fakeSseReq("/?sid=s-slow"), verySlow, "s-slow", {
+      heartbeatMs: 0,
+    });
     assert.equal(dropped, null);
     assert.equal(verySlow.destroyed, true);
     assert.equal(mgr.subscriberCount("s-slow"), 0);

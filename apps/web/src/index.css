@@ -2916,3 +2916,190 @@ code {
 .messages-timeline-scroll:focus-visible {
   outline: none;
 }
+
+@utility w9-typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.125rem;
+}
+
+/* W9 Captains custom CSS hook classes registered for Tailwind v4 / @shadcn/lint */
+@utility activity-heatmap {
+  --w9-hook: 1;
+}
+@utility ah-body {
+  --w9-hook: 1;
+}
+@utility ah-card {
+  --w9-hook: 1;
+}
+@utility ah-card--carousel {
+  --w9-hook: 1;
+}
+@utility ah-carousel-frame {
+  --w9-hook: 1;
+}
+@utility ah-carousel-sizer {
+  --w9-hook: 1;
+}
+@utility ah-carousel-slide {
+  --w9-hook: 1;
+}
+@utility ah-carousel-track {
+  --w9-hook: 1;
+}
+@utility ah-carousel-viewport {
+  --w9-hook: 1;
+}
+@utility ah-cell {
+  --w9-hook: 1;
+}
+@utility ah-cell--future {
+  --w9-hook: 1;
+}
+@utility ah-dot {
+  --w9-hook: 1;
+}
+@utility ah-dot-btn {
+  --w9-hook: 1;
+}
+@utility ah-dots {
+  --w9-hook: 1;
+}
+@utility ah-gh-cancel {
+  --w9-hook: 1;
+}
+@utility ah-gh-form {
+  --w9-hook: 1;
+}
+@utility ah-gh-handle {
+  --w9-hook: 1;
+}
+@utility ah-gh-input {
+  --w9-hook: 1;
+}
+@utility ah-gh-link {
+  --w9-hook: 1;
+}
+@utility ah-gh-setup {
+  --w9-hook: 1;
+}
+@utility ah-gh-status {
+  --w9-hook: 1;
+}
+@utility ah-gh-status--error {
+  --w9-hook: 1;
+}
+@utility ah-gh-submit {
+  --w9-hook: 1;
+}
+@utility ah-grid {
+  --w9-hook: 1;
+}
+@utility ah-header {
+  --w9-hook: 1;
+}
+@utility ah-header-action {
+  --w9-hook: 1;
+}
+@utility ah-header-bar {
+  --w9-hook: 1;
+}
+@utility ah-header-meta {
+  --w9-hook: 1;
+}
+@utility ah-legend-label {
+  --w9-hook: 1;
+}
+@utility ah-legend-leading {
+  --w9-hook: 1;
+}
+@utility ah-legend-row {
+  --w9-hook: 1;
+}
+@utility ah-meta {
+  --w9-hook: 1;
+}
+@utility ah-stage {
+  --w9-hook: 1;
+}
+@utility ah-sync {
+  --w9-hook: 1;
+}
+@utility ah-title {
+  --w9-hook: 1;
+}
+@utility ah-tooltip {
+  --w9-hook: 1;
+}
+@utility ah-usage {
+  --w9-hook: 1;
+}
+@utility ah-usage-area {
+  --w9-hook: 1;
+}
+@utility ah-usage-baseline {
+  --w9-hook: 1;
+}
+@utility ah-usage-crosshair {
+  --w9-hook: 1;
+}
+@utility ah-usage-dot {
+  --w9-hook: 1;
+}
+@utility ah-usage-empty {
+  --w9-hook: 1;
+}
+@utility ah-usage-footer {
+  --w9-hook: 1;
+}
+@utility ah-usage-guide {
+  --w9-hook: 1;
+}
+@utility ah-usage-line {
+  --w9-hook: 1;
+}
+@utility ah-usage-plot {
+  --w9-hook: 1;
+}
+@utility ah-usage-svg {
+  --w9-hook: 1;
+}
+@utility ah-usage-toggle {
+  --w9-hook: 1;
+}
+@utility ah-usage-toggle-btn {
+  --w9-hook: 1;
+}
+@utility bloom-avatar {
+  --w9-hook: 1;
+}
+@utility bloom-bot-overlay-card {
+  --w9-hook: 1;
+}
+@utility bloom-bot-placeholder {
+  --w9-hook: 1;
+}
+@utility captain-glow {
+  --w9-hook: 1;
+}
+@utility bloom-avatar-shadow {
+  filter: drop-shadow(0 1.5px 3.5px rgba(0, 0, 0, 0.18));
+}
+@utility bloom-avatar-shadow-dark {
+  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.55));
+}
+@utility bloom-bot-active-tile {
+  border-color: color-mix(in srgb, var(--captain-hue) 50%, transparent);
+  background-color: color-mix(in srgb, var(--captain-hue) 16%, transparent);
+  &:hover {
+    background-color: color-mix(in srgb, var(--captain-hue) 20%, transparent);
+  }
+}
+@utility bloom-bot-tile-glow {
+  background: radial-gradient(
+    circle at 50% 38%,
+    color-mix(in srgb, var(--captain-hue) 28%, transparent),
+    transparent 68%
+  );
+}

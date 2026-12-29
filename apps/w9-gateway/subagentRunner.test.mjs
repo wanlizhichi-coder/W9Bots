@@ -1,9 +1,9 @@
-import test from "node:test";
-import assert from "node:assert/strict";
-import fs from "node:fs";
-import fsp from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import * as NodeTest from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import {
   buildSshControlMasterArgs,
   buildSubagentCommandSpec,
@@ -17,6 +17,13 @@ import {
   resolveSubagentAgentAndModel,
   truncateUtf8Tail,
 } from "./subagentRunner.mjs";
+
+const test = NodeTest.default;
+const assert = NodeAssert.default;
+const fs = NodeFS;
+const fsp = NodeFSP;
+const os = NodeOS;
+const path = NodePath;
 
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
 
@@ -141,24 +148,48 @@ test("SSH ControlMaster args inject short isolated ControlPath <= 96 bytes by de
   assert.equal(isSshControlMasterEnabled({}), true);
   assert.equal(isSshControlMasterEnabled({ W9_SSH_CONTROL_MASTER: "1" }), true);
   for (const off of ["0", "false", "FALSE", "off", "no", "disabled"]) {
-    assert.equal(isSshControlMasterEnabled({ W9_SSH_CONTROL_MASTER: off }), false, `expected ${off} to disable`);
+    assert.equal(
+      isSshControlMasterEnabled({ W9_SSH_CONTROL_MASTER: off }),
+      false,
+      `expected ${off} to disable`,
+    );
   }
 
-  const pathA1 = resolveSshControlPath("worker@198.51.100.10", { tmpDir: customTmp, pid: 12345, uid: 501 });
-  const pathA2 = resolveSshControlPath("worker@198.51.100.10", { tmpDir: customTmp, pid: 12345, uid: 501 });
-  const pathOtherHost = resolveSshControlPath("worker@198.51.100.11", { tmpDir: customTmp, pid: 12345, uid: 501 });
-  const pathOtherPid = resolveSshControlPath("worker@198.51.100.10", { tmpDir: customTmp, pid: 54321, uid: 501 });
+  const pathA1 = resolveSshControlPath("worker@198.51.100.10", {
+    tmpDir: customTmp,
+    pid: 12345,
+    uid: 501,
+  });
+  const pathA2 = resolveSshControlPath("worker@198.51.100.10", {
+    tmpDir: customTmp,
+    pid: 12345,
+    uid: 501,
+  });
+  const pathOtherHost = resolveSshControlPath("worker@198.51.100.11", {
+    tmpDir: customTmp,
+    pid: 12345,
+    uid: 501,
+  });
+  const pathOtherPid = resolveSshControlPath("worker@198.51.100.10", {
+    tmpDir: customTmp,
+    pid: 54321,
+    uid: 501,
+  });
 
   assert.equal(pathA1, pathA2, "same (uid, pid, host) must reuse identical ControlPath");
   assert.notEqual(pathA1, pathOtherHost, "different SSH hosts must not share ControlPath");
   assert.notEqual(pathA1, pathOtherPid, "different gateway PIDs must isolate ControlPath");
-  assert.ok(pathA1.startsWith(path.resolve(customTmp)), `ControlPath must live under tmpDir: ${pathA1}`);
+  assert.ok(
+    pathA1.startsWith(path.resolve(customTmp)),
+    `ControlPath must live under tmpDir: ${pathA1}`,
+  );
   assert.ok(
     Buffer.byteLength(pathA1, "utf8") <= 96,
     `ControlPath must be <= 96 bytes (got ${Buffer.byteLength(pathA1, "utf8")}: ${pathA1})`,
   );
   const muxParentStat = fs.lstatSync(path.dirname(pathA1));
   assert.equal(muxParentStat.isDirectory(), true);
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- standalone node:test suite outside Effect
   if (process.platform !== "win32") {
     assert.equal(muxParentStat.mode & 0o777, 0o700, "ControlMaster socket directory must be 0700");
   }
@@ -173,13 +204,20 @@ test("SSH ControlMaster args inject short isolated ControlPath <= 96 bytes by de
 
   // Pathologically long TMPDIR still stays <= 96 bytes via fallback.
   const veryLongTmp = path.join(customTmp, "x".repeat(90));
-  const fallbackPath = resolveSshControlPath("remote-worker-1", { tmpDir: veryLongTmp, pid: 99, uid: 501 });
+  const fallbackPath = resolveSshControlPath("remote-worker-1", {
+    tmpDir: veryLongTmp,
+    pid: 99,
+    uid: 501,
+  });
   assert.ok(
     Buffer.byteLength(fallbackPath, "utf8") <= 96,
     `fallback ControlPath must still be <= 96 bytes (got ${Buffer.byteLength(fallbackPath, "utf8")}: ${fallbackPath})`,
   );
 
-  assert.deepEqual(buildSshControlMasterArgs("remote-worker-1", { env: { W9_SSH_CONTROL_MASTER: "0" } }), []);
+  assert.deepEqual(
+    buildSshControlMasterArgs("remote-worker-1", { env: { W9_SSH_CONTROL_MASTER: "0" } }),
+    [],
+  );
 
   // Integration with buildSubagentCommandSpec (both codex & claude) and reapOrphanedSubagentProcess.
   const savedRoutes = process.env.W9_SUBAGENT_SSH_MAP;
@@ -204,8 +242,14 @@ test("SSH ControlMaster args inject short isolated ControlPath <= 96 bytes by de
         cwd: "/home/dev",
       });
       assert.equal(spec.command, "ssh");
-      assert.ok(spec.args.includes("ControlMaster=auto"), `${agent} ssh args must include ControlMaster=auto`);
-      assert.ok(spec.args.includes("ControlPersist=120s"), `${agent} ssh args must include ControlPersist=120s`);
+      assert.ok(
+        spec.args.includes("ControlMaster=auto"),
+        `${agent} ssh args must include ControlMaster=auto`,
+      );
+      assert.ok(
+        spec.args.includes("ControlPersist=120s"),
+        `${agent} ssh args must include ControlPersist=120s`,
+      );
       const cpOpt = spec.args.find((a) => a.startsWith("ControlPath="));
       assert.ok(cpOpt, `${agent} ssh args must include ControlPath=...`);
       const cpVal = cpOpt.slice("ControlPath=".length);
@@ -214,7 +258,11 @@ test("SSH ControlMaster args inject short isolated ControlPath <= 96 bytes by de
 
     const reapCallsOn = [];
     await reapOrphanedSubagentProcess(
-      { expectedCmd: "codex", remotePidFile: "/tmp/w9_subagent_mux_1.pid", sshTarget: "worker@198.51.100.20" },
+      {
+        expectedCmd: "codex",
+        remotePidFile: "/tmp/w9_subagent_mux_1.pid",
+        sshTarget: "worker@198.51.100.20",
+      },
       {
         execFileFn: async (file, args) => {
           reapCallsOn.push({ file, args });
@@ -250,7 +298,11 @@ test("SSH ControlMaster args inject short isolated ControlPath <= 96 bytes by de
 
     const reapCallsOff = [];
     await reapOrphanedSubagentProcess(
-      { expectedCmd: "codex", remotePidFile: "/tmp/w9_subagent_mux_2.pid", sshTarget: "worker@198.51.100.20" },
+      {
+        expectedCmd: "codex",
+        remotePidFile: "/tmp/w9_subagent_mux_2.pid",
+        sshTarget: "worker@198.51.100.20",
+      },
       {
         execFileFn: async (file, args) => {
           reapCallsOff.push({ file, args });

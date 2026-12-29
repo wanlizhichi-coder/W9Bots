@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 /**
  * Pure logic for the sidebar vertical insight carousel (Activity / GitHub / Usage).
  *
@@ -50,8 +51,8 @@ export const GITHUB_CACHE_TTL_MS = 60 * 60 * 1000;
 export const WHEEL_STEP_THRESHOLD_PX = 36;
 export const WHEEL_COOLDOWN_MS = 320;
 export const WHEEL_IDLE_RESET_MS = 180;
-export const SWIPE_MIN_DISTANCE_PX = 28;
-export const SWIPE_VERTICAL_RATIO = 1.2;
+const SWIPE_MIN_DISTANCE_PX = 28;
+const SWIPE_VERTICAL_RATIO = 1.2;
 
 const VALID_SLIDE_IDS = new Set<string>(SIDEBAR_INSIGHT_SLIDES.map((slide) => slide.id));
 const GITHUB_USERNAME_PATTERN = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/;
@@ -276,10 +277,6 @@ export function clampDragPreviewOffset(
   return Math.max(-maxOffsetPx, Math.min(maxOffsetPx, damped));
 }
 
-// ---------------------------------------------------------------------------
-// GitHub 20-week contribution heatmap pure logic
-// ---------------------------------------------------------------------------
-
 export interface GitHubContributionEntry {
   readonly date: string;
   readonly count: number;
@@ -437,10 +434,6 @@ export function githubSummaryLabel(totalContributions: number): string {
   return `${contributionCountLabel(totalContributions)} · ${HEATMAP_WEEKS} weeks`;
 }
 
-// ---------------------------------------------------------------------------
-// Usage daily curve pure logic (mirrors T3 UsagePage / UsageProviderChart口径)
-// ---------------------------------------------------------------------------
-
 export interface CompactUsageDayPoint {
   readonly day: string;
   readonly totalTokens: number;
@@ -574,10 +567,7 @@ export function buildCompactUsageChartModel(
 
   const points: CompactUsageDayPoint[] = rawPoints.map((entry, index) => {
     const x = count === 1 ? CHART_VIEW_WIDTH / 2 : index * stepX;
-    const y =
-      peakValue <= 0
-        ? baselineY
-        : baselineY - (entry.value / peakValue) * usableHeight;
+    const y = peakValue <= 0 ? baselineY : baselineY - (entry.value / peakValue) * usableHeight;
     return {
       ...entry,
       x,

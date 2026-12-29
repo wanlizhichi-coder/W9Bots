@@ -1,17 +1,25 @@
-import test from "node:test";
-import assert from "node:assert/strict";
+/* oxlint-disable t3code/no-polling-loop-in-tests, t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
+import * as NodeTest from "node:test";
+import * as NodeAssert from "node:assert/strict";
 import { createV3Runtime } from "./router.mjs";
 import { sha256Hex } from "./contracts.mjs";
 
-// ---------------------------------------------------------------------------
-// Minimal mock HTTP helpers (drive createV3Runtime().handleRequest() directly)
-// ---------------------------------------------------------------------------
+const test = NodeTest.default;
+const assert = NodeAssert.default;
 
-function mockReq({ method = "GET", url = "/", headers = {}, remoteAddress = "127.0.0.1", body = null } = {}) {
+function mockReq({
+  method = "GET",
+  url = "/",
+  headers = {},
+  remoteAddress = "127.0.0.1",
+  body = null,
+} = {}) {
   const req = {
     method,
     url,
-    headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [String(k).toLowerCase(), v])),
+    headers: Object.fromEntries(
+      Object.entries(headers).map(([k, v]) => [String(k).toLowerCase(), v]),
+    ),
     socket: { remoteAddress },
   };
   if (body !== null && body !== undefined) {
@@ -38,7 +46,8 @@ function mockRes() {
     },
     writeHead(status, headers = {}) {
       state.status = status;
-      for (const [k, v] of Object.entries(headers || {})) state.headers[String(k).toLowerCase()] = v;
+      for (const [k, v] of Object.entries(headers || {}))
+        state.headers[String(k).toLowerCase()] = v;
       this.headersSent = true;
     },
     end(chunk) {
@@ -81,7 +90,8 @@ function createRuntime(extra = {}) {
 /** Seed an auth_devices row directly (bypasses pairing) for token-based tests. */
 function seedDevice(rt, { token, role, allowedBots = ["*"], label = role, deviceId = null }) {
   const generation = Number(
-    rt.store.db.prepare("SELECT policy_generation FROM auth_meta WHERE id = 1").get()?.policy_generation || 1,
+    rt.store.db.prepare("SELECT policy_generation FROM auth_meta WHERE id = 1").get()
+      ?.policy_generation || 1,
   );
   const id = deviceId || `dev_${role}_${Math.random().toString(16).slice(2)}`;
   rt.store.db
@@ -137,10 +147,6 @@ function findTask(kanban, taskId) {
   return null;
 }
 
-// ---------------------------------------------------------------------------
-// P1-3: unfreeze approval gate
-// ---------------------------------------------------------------------------
-
 test("unfreeze rejects a missing approvalId and a non-existent approvalId (P1-3)", async () => {
   const { rt } = createRuntime();
   try {
@@ -161,7 +167,11 @@ test("unfreeze rejects a missing approvalId and a non-existent approvalId (P1-3)
     });
     assert.equal(bogus.state.status, 404);
     assert.equal(bogus.json().code, "APPROVAL_NOT_FOUND");
-    assert.equal(rt.taskGraph.getTask("t-missing").decision_status, "frozen", "task must stay frozen");
+    assert.equal(
+      rt.taskGraph.getTask("t-missing").decision_status,
+      "frozen",
+      "task must stay frozen",
+    );
   } finally {
     rt.close();
   }
@@ -205,7 +215,6 @@ test("unfreeze rejects pending/denied approvals with APPROVAL_NOT_ALLOWED (P1-3)
 test("unfreeze rejects expired, cross-task, already-consumed approvals and clears kanban allowedApprovalId (P1-3)", async () => {
   const { rt, advance } = createRuntime();
   try {
-    // --- expired -----------------------------------------------------------
     await createFrozenTask(rt, "t-exp");
     const expiring = createTaskApproval(rt, "t-exp", { ttlMs: 1_000 });
     allowOnce(rt, expiring.approvalId);
@@ -218,12 +227,15 @@ test("unfreeze rejects expired, cross-task, already-consumed approvals and clear
     assert.equal(expiredRes.state.status, 409);
     assert.equal(expiredRes.json().code, "APPROVAL_EXPIRED");
     assert.equal(rt.taskGraph.getTask("t-exp").decision_status, "frozen");
-    assert.equal(rt.approvals.getApproval(expiring.approvalId).consumedAtMs, null, "expired approval not consumed");
+    assert.equal(
+      rt.approvals.getApproval(expiring.approvalId).consumedAtMs,
+      null,
+      "expired approval not consumed",
+    );
     // Expired approval must not be advertised on the board either.
     const kanbanExpired = (await call(rt, { method: "GET", url: "/api/v3/kanban" })).json();
     assert.equal(findTask(kanbanExpired, "t-exp").task.allowedApprovalId, null);
 
-    // --- cross-task mismatch ----------------------------------------------
     await createFrozenTask(rt, "t-owner");
     await createFrozenTask(rt, "t-other");
     const ownerApproval = createTaskApproval(rt, "t-owner");
@@ -236,9 +248,12 @@ test("unfreeze rejects expired, cross-task, already-consumed approvals and clear
     assert.equal(mismatch.state.status, 403);
     assert.equal(mismatch.json().code, "APPROVAL_TASK_MISMATCH");
     assert.equal(rt.taskGraph.getTask("t-other").decision_status, "frozen");
-    assert.equal(rt.approvals.getApproval(ownerApproval.approvalId).consumedAtMs, null, "cross-task attempt must not consume");
+    assert.equal(
+      rt.approvals.getApproval(ownerApproval.approvalId).consumedAtMs,
+      null,
+      "cross-task attempt must not consume",
+    );
 
-    // --- board shows allowedApprovalId only while frozen & unconsumed -----
     const before = (await call(rt, { method: "GET", url: "/api/v3/kanban" })).json();
     const beforeOwner = findTask(before, "t-owner").task;
     assert.equal(beforeOwner.allowedApprovalId, ownerApproval.approvalId);
@@ -246,7 +261,6 @@ test("unfreeze rejects expired, cross-task, already-consumed approvals and clear
     // t-other is frozen too, but has no approval for it.
     assert.equal(findTask(before, "t-other").task.allowedApprovalId, null);
 
-    // --- happy path consumes the approval atomically ----------------------
     const ok = await call(rt, {
       method: "POST",
       url: "/api/v3/tasks/t-owner/unfreeze",
@@ -258,7 +272,6 @@ test("unfreeze rejects expired, cross-task, already-consumed approvals and clear
     assert.notEqual(consumed.consumedAtMs, null);
     assert.equal(consumed.consumedBy, "h");
 
-    // --- reuse after unfreeze is rejected ----------------------------------
     const reuse = await call(rt, {
       method: "POST",
       url: "/api/v3/tasks/t-owner/unfreeze",
@@ -267,7 +280,6 @@ test("unfreeze rejects expired, cross-task, already-consumed approvals and clear
     assert.equal(reuse.state.status, 409);
     assert.equal(reuse.json().code, "APPROVAL_ALREADY_CONSUMED");
 
-    // --- kanban allowedApprovalId is cleared after consumption ------------
     const after = (await call(rt, { method: "GET", url: "/api/v3/kanban" })).json();
     const afterOwner = findTask(after, "t-owner").task;
     assert.equal(afterOwner.decision_status, "open");
@@ -295,7 +307,11 @@ test("unfreeze failure rolls back approval consumption and board hides approvals
     const boardOpen = (await call(rt, { method: "GET", url: "/api/v3/kanban" })).json();
     const openEntry = findTask(boardOpen, "t-open");
     assert.ok(openEntry);
-    assert.equal(openEntry.task.allowedApprovalId, null, "open task must not expose allowedApprovalId");
+    assert.equal(
+      openEntry.task.allowedApprovalId,
+      null,
+      "open task must not expose allowedApprovalId",
+    );
     assert.equal(openEntry.task.pendingApprovalId, null);
 
     const notFrozen = await call(rt, {
@@ -351,7 +367,12 @@ test("unfreeze rejects anonymous body-spoofed humanActor in enforce mode and non
     assert.equal(rt.approvals.getApproval(approval.approvalId).consumedAtMs, null);
 
     // Paired env-worker token cannot spoof humanActor.role=human either.
-    const worker = seedDevice(rt, { token: "tok-worker-enf", role: "env-worker", allowedBots: ["*"], label: "worker" });
+    const worker = seedDevice(rt, {
+      token: "tok-worker-enf",
+      role: "env-worker",
+      allowedBots: ["*"],
+      label: "worker",
+    });
     const workerRes = await call(rt, {
       method: "POST",
       url: "/api/v3/tasks/t-enf/unfreeze",
@@ -364,7 +385,12 @@ test("unfreeze rejects anonymous body-spoofed humanActor in enforce mode and non
     assert.equal(rt.approvals.getApproval(approval.approvalId).consumedAtMs, null);
 
     // Authenticated operator-ui's role wins over body humanActor.role.
-    const operator = seedDevice(rt, { token: "tok-op-enf", role: "operator-ui", allowedBots: ["*"], label: "real-op" });
+    const operator = seedDevice(rt, {
+      token: "tok-op-enf",
+      role: "operator-ui",
+      allowedBots: ["*"],
+      label: "real-op",
+    });
     const ok = await call(rt, {
       method: "POST",
       url: "/api/v3/tasks/t-enf/unfreeze",
@@ -379,10 +405,6 @@ test("unfreeze rejects anonymous body-spoofed humanActor in enforce mode and non
     rt.close();
   }
 });
-
-// ---------------------------------------------------------------------------
-// P1-5: pair-code scope restrictions + revoke guard
-// ---------------------------------------------------------------------------
 
 test("restricted operator-ui cannot mint wildcard/out-of-scope or machine-role pair codes (P1-5)", async () => {
   const { rt } = createRuntime();
@@ -551,7 +573,9 @@ test("auth revoke requires loopback or authenticated operator, and all:true requ
     assert.equal(restrictedAll.state.status, 403);
     assert.equal(restrictedAll.json().code, "REVOKE_FORBIDDEN");
     assert.equal(
-      rt.store.db.prepare("SELECT revoked_at_ms FROM auth_devices WHERE device_id = ?").get(victim.deviceId).revoked_at_ms,
+      rt.store.db
+        .prepare("SELECT revoked_at_ms FROM auth_devices WHERE device_id = ?")
+        .get(victim.deviceId).revoked_at_ms,
       null,
       "all:true must not revoke when denied",
     );
@@ -596,10 +620,6 @@ test("auth revoke requires loopback or authenticated operator, and all:true requ
   }
 });
 
-// ---------------------------------------------------------------------------
-// P2-6: decideApproval role spoofing + group-room validation
-// ---------------------------------------------------------------------------
-
 test("authenticated decideApproval ignores body resolvedRole/resolvedBy escalation (P2-6)", async () => {
   const { rt } = createRuntime();
   try {
@@ -624,8 +644,16 @@ test("authenticated decideApproval ignores body resolvedRole/resolvedBy escalati
     });
     assert.equal(res.state.status, 200, res.state.body);
     const decided = rt.approvals.getApproval(approval.approvalId);
-    assert.equal(decided.resolvedRole, "operator-ui", "authenticated role must not be overridden via body");
-    assert.equal(decided.resolvedBy, "real-op", "authenticated identity must not be overridden via body");
+    assert.equal(
+      decided.resolvedRole,
+      "operator-ui",
+      "authenticated role must not be overridden via body",
+    );
+    assert.equal(
+      decided.resolvedBy,
+      "real-op",
+      "authenticated identity must not be overridden via body",
+    );
 
     // Sanity: a restricted operator-ui token cannot reach an unrelated bot's approval.
     const restricted = seedDevice(rt, {
@@ -740,7 +768,12 @@ test("group room routes return 400 INVALID_INPUT for malformed fields and 404 fo
 
     // Authenticated machine principals cannot post as senderType human.
     for (const role of ["env-worker", "server-poller"]) {
-      const machine = seedDevice(rt, { token: `tok-machine-${role}`, role, allowedBots: ["*"], label: role });
+      const machine = seedDevice(rt, {
+        token: `tok-machine-${role}`,
+        role,
+        allowedBots: ["*"],
+        label: role,
+      });
       const res = await call(rt, {
         method: "POST",
         url: "/api/v3/rooms/room-validate/messages",
@@ -752,7 +785,9 @@ test("group room routes return 400 INVALID_INPUT for malformed fields and 404 fo
     }
     // No spoofed human message was persisted.
     const rows = rt.store.db
-      .prepare("SELECT COUNT(*) AS c FROM group_room_messages WHERE room_id = ? AND sender_name = 'Bob'")
+      .prepare(
+        "SELECT COUNT(*) AS c FROM group_room_messages WHERE room_id = ? AND sender_name = 'Bob'",
+      )
       .get("room-validate");
     assert.equal(Number(rows.c), 0);
   } finally {
@@ -787,7 +822,10 @@ test("delta route returns trimmedBeforeSeq/gapDetected, clamps limit and forward
     const body = res.json();
     assert.equal(body.trimmedBeforeSeq, 3);
     assert.equal(body.gapDetected, true);
-    assert.deepEqual(body.messages.map((m) => m.seq), [3, 4, 5]);
+    assert.deepEqual(
+      body.messages.map((m) => m.seq),
+      [3, 4, 5],
+    );
 
     // limit=0 clamps to 1 instead of returning an empty window.
     const clamped = await call(rt, {
@@ -803,32 +841,62 @@ test("delta route returns trimmedBeforeSeq/gapDetected, clamps limit and forward
       method: "GET",
       url: "/api/v3/bots/bot%3Adelta/messages/delta?afterSeq=5&updatedSinceMs=1500&updatedAfterSeq=3",
     });
-    assert.deepEqual(upAfter3.json().updatedMessages.map((m) => m.seq), []);
+    assert.deepEqual(
+      upAfter3.json().updatedMessages.map((m) => m.seq),
+      [],
+    );
     const upAfter2 = await call(rt, {
       method: "GET",
       url: "/api/v3/bots/bot%3Adelta/messages/delta?afterSeq=5&updatedSinceMs=1500&updatedAfterSeq=2",
     });
-    assert.deepEqual(upAfter2.json().updatedMessages.map((m) => m.seq), [3]);
+    assert.deepEqual(
+      upAfter2.json().updatedMessages.map((m) => m.seq),
+      [3],
+    );
   } finally {
     rt.close();
   }
 });
 
-// ---------------------------------------------------------------------------
-// P1-1: restricted operator-ui revoke scope + no fleet-wide generation bump
-// ---------------------------------------------------------------------------
-
 test("restricted operator-ui cannot revoke unknown, wildcard, or out-of-scope devices; single revoke never bumps policy_generation (P1-1)", async () => {
   const { rt } = createRuntime();
   const remoteIp = "100.64.0.7";
   try {
-    const restricted = seedDevice(rt, { token: "tok-restricted-p11", role: "operator-ui", allowedBots: ["kckj:*"], label: "restricted" });
-    const peer = seedDevice(rt, { token: "tok-peer-p11", role: "operator-ui", allowedBots: ["kckj:*"], label: "peer" });
-    const outsider = seedDevice(rt, { token: "tok-outsider-p11", role: "operator-ui", allowedBots: ["other:*"], label: "outsider" });
-    const wildcard = seedDevice(rt, { token: "tok-wildcard-p11", role: "operator-ui", allowedBots: ["*"], label: "wildcard" });
-    const machine = seedDevice(rt, { token: "tok-machine-p11", role: "env-worker", allowedBots: ["kckj:*"], label: "machine" });
+    const restricted = seedDevice(rt, {
+      token: "tok-restricted-p11",
+      role: "operator-ui",
+      allowedBots: ["kckj:*"],
+      label: "restricted",
+    });
+    const peer = seedDevice(rt, {
+      token: "tok-peer-p11",
+      role: "operator-ui",
+      allowedBots: ["kckj:*"],
+      label: "peer",
+    });
+    const outsider = seedDevice(rt, {
+      token: "tok-outsider-p11",
+      role: "operator-ui",
+      allowedBots: ["other:*"],
+      label: "outsider",
+    });
+    const wildcard = seedDevice(rt, {
+      token: "tok-wildcard-p11",
+      role: "operator-ui",
+      allowedBots: ["*"],
+      label: "wildcard",
+    });
+    const machine = seedDevice(rt, {
+      token: "tok-machine-p11",
+      role: "env-worker",
+      allowedBots: ["kckj:*"],
+      label: "machine",
+    });
     const generation = () =>
-      Number(rt.store.db.prepare("SELECT policy_generation FROM auth_meta WHERE id = 1").get().policy_generation);
+      Number(
+        rt.store.db.prepare("SELECT policy_generation FROM auth_meta WHERE id = 1").get()
+          .policy_generation,
+      );
     const tokenValid = (token) =>
       Boolean(
         rt.security.authenticateRequest(
@@ -865,7 +933,11 @@ test("restricted operator-ui cannot revoke unknown, wildcard, or out-of-scope de
       headers: { authorization: `Bearer ${wildcard.token}`, "content-type": "application/json" },
       body: { deviceId: machine.deviceId },
     });
-    assert.equal(wildOk.state.status, 200, "other wildcard device continues to work after denied attempt");
+    assert.equal(
+      wildOk.state.status,
+      200,
+      "other wildcard device continues to work after denied attempt",
+    );
 
     // Out-of-scope operator-ui device and non-operator-ui device → 403.
     const outScope = await revokeAs(restricted.token, { deviceId: outsider.deviceId });
@@ -877,7 +949,12 @@ test("restricted operator-ui cannot revoke unknown, wildcard, or out-of-scope de
     assert.equal(generation(), genBefore);
 
     // A machine (non-operator-ui) target in the same bot scope is also refused.
-    const machineTarget = seedDevice(rt, { token: "tok-machine2-p11", role: "server-poller", allowedBots: ["kckj:*"], label: "poller" });
+    const machineTarget = seedDevice(rt, {
+      token: "tok-machine2-p11",
+      role: "server-poller",
+      allowedBots: ["kckj:*"],
+      label: "poller",
+    });
     const machineDenied = await revokeAs(restricted.token, { deviceId: machineTarget.deviceId });
     assert.equal(machineDenied.state.status, 403);
     assert.equal(machineDenied.json().code, "REVOKE_FORBIDDEN");
@@ -912,10 +989,6 @@ test("restricted operator-ui cannot revoke unknown, wildcard, or out-of-scope de
     rt.close();
   }
 });
-
-// ---------------------------------------------------------------------------
-// P2-1: wildcard allowedOrigins aligns v3 with legacy W9_ALLOWED_ORIGINS="*"
-// ---------------------------------------------------------------------------
 
 test("allowedOrigins ['*'] permits legal cross-origin writes without credentials and default config still blocks evil origins (P2-1)", async () => {
   const strict = createRuntime();
@@ -973,21 +1046,25 @@ test("allowedOrigins ['*'] permits legal cross-origin writes without credentials
   }
 });
 
-// ---------------------------------------------------------------------------
-// P2-4: unfreeze approvals must carry kind === "task.unfreeze"
-// ---------------------------------------------------------------------------
-
 test("unfreeze rejects allowed approvals of another kind (403 APPROVAL_KIND_MISMATCH) and hides them from kanban (P2-4)", async () => {
   const { rt } = createRuntime();
   try {
     await createFrozenTask(rt, "t-kind");
     const wrongPending = createTaskApproval(rt, "t-kind", { kind: "some.other.kind" });
     const boardPending = (await call(rt, { method: "GET", url: "/api/v3/kanban" })).json();
-    assert.equal(findTask(boardPending, "t-kind").task.pendingApprovalId, null, "wrong-kind pending approval must not drive the board");
+    assert.equal(
+      findTask(boardPending, "t-kind").task.pendingApprovalId,
+      null,
+      "wrong-kind pending approval must not drive the board",
+    );
     allowOnce(rt, wrongPending.approvalId);
 
     const boardAllowed = (await call(rt, { method: "GET", url: "/api/v3/kanban" })).json();
-    assert.equal(findTask(boardAllowed, "t-kind").task.allowedApprovalId, null, "wrong-kind allowed approval must not appear on the board");
+    assert.equal(
+      findTask(boardAllowed, "t-kind").task.allowedApprovalId,
+      null,
+      "wrong-kind allowed approval must not appear on the board",
+    );
 
     const rejected = await call(rt, {
       method: "POST",
@@ -997,7 +1074,11 @@ test("unfreeze rejects allowed approvals of another kind (403 APPROVAL_KIND_MISM
     assert.equal(rejected.state.status, 403, rejected.state.body);
     assert.equal(rejected.json().code, "APPROVAL_KIND_MISMATCH");
     assert.equal(rt.taskGraph.getTask("t-kind").decision_status, "frozen");
-    assert.equal(rt.approvals.getApproval(wrongPending.approvalId).consumedAtMs, null, "wrong-kind approval must not be consumed");
+    assert.equal(
+      rt.approvals.getApproval(wrongPending.approvalId).consumedAtMs,
+      null,
+      "wrong-kind approval must not be consumed",
+    );
 
     // A proper task.unfreeze approval still drives the board and unfreezes.
     const good = createTaskApproval(rt, "t-kind", { kind: "task.unfreeze" });
@@ -1016,14 +1097,10 @@ test("unfreeze rejects allowed approvals of another kind (403 APPROVAL_KIND_MISM
   }
 });
 
-// ---------------------------------------------------------------------------
-// Slice K3: v3 multi-agent loop closure
-// ---------------------------------------------------------------------------
-
 test("group room @Bot mentions auto-register the bot and drain real replies back into the room (incl. multi-hop LoopGuard)", async () => {
   const executed = [];
   const { rt } = createRuntime({
-    executeRoomWakeup: async ({ member, message, contextText, model }) => {
+    executeRoomWakeup: async ({ member, message, contextText, model: _model }) => {
       executed.push({
         memberId: member.memberId,
         botId: member.botId,
@@ -1034,7 +1111,11 @@ test("group room @Bot mentions auto-register the bot and drain real replies back
       const builderTurns = executed.filter((e) => e.memberId === "m-builder").length;
       if (member.memberId === "m-captain") {
         return captainTurns === 1
-          ? { replyText: "@Builder start build", model: "test-model", usage: { costUsd: 0.05, inputTokens: 12, outputTokens: 8 } }
+          ? {
+              replyText: "@Builder start build",
+              model: "test-model",
+              usage: { costUsd: 0.05, inputTokens: 12, outputTokens: 8 },
+            }
           : { replyText: "@Builder step three" };
       }
       if (member.memberId === "m-builder") {
@@ -1112,22 +1193,34 @@ test("group room @Bot mentions auto-register the bot and drain real replies back
     // Room maxAgentHops=10 (no longer hard-capped at 4) allows Captain's 5th
     // turn; LoopGuard's duplicate detection then suppresses its repeated
     // "@Builder step three" mention, stopping the chain without a 6th wake.
-    assert.deepEqual(executed.map((e) => e.memberId), [
-      "m-captain",
-      "m-builder",
-      "m-captain",
-      "m-builder",
-      "m-captain",
-    ]);
+    assert.deepEqual(
+      executed.map((e) => e.memberId),
+      ["m-captain", "m-builder", "m-captain", "m-builder", "m-captain"],
+    );
     assert.match(executed[0].contextText, /Alice: @Captain please coordinate/);
-    assert.match(executed[1].contextText, /Captain: @Builder start build/, "next hop receives incremental context");
+    assert.match(
+      executed[1].contextText,
+      /Captain: @Builder start build/,
+      "next hop receives incremental context",
+    );
 
-    const msgs = (await call(rt, { method: "GET", url: "/api/v3/rooms/room-wake/messages" })).json().messages;
+    const msgs = (await call(rt, { method: "GET", url: "/api/v3/rooms/room-wake/messages" })).json()
+      .messages;
     const agentMsgs = msgs.filter((m) => m.senderType === "agent");
-    assert.equal(agentMsgs.length, 5, "each bot reply must be posted back into group_room_messages");
+    assert.equal(
+      agentMsgs.length,
+      5,
+      "each bot reply must be posted back into group_room_messages",
+    );
     assert.deepEqual(
       agentMsgs.map((m) => [m.senderName, m.hopCount]),
-      [["Captain", 1], ["Builder", 2], ["Captain", 3], ["Builder", 4], ["Captain", 5]],
+      [
+        ["Captain", 1],
+        ["Builder", 2],
+        ["Captain", 3],
+        ["Builder", 4],
+        ["Captain", 5],
+      ],
     );
     assert.equal(agentMsgs[0].senderMemberId, "m-captain");
     assert.equal(agentMsgs[0].content, "@Builder start build");
@@ -1135,12 +1228,21 @@ test("group room @Bot mentions auto-register the bot and drain real replies back
     assert.equal(agentMsgs[3].metadata.botId, "bot:builder");
 
     const wakeCount = Number(
-      rt.store.db.prepare("SELECT COUNT(*) AS c FROM wakeup_requests WHERE payload_json LIKE '%room-wake%'").get().c,
+      rt.store.db
+        .prepare("SELECT COUNT(*) AS c FROM wakeup_requests WHERE payload_json LIKE '%room-wake%'")
+        .get().c,
     );
-    assert.equal(wakeCount, 5, "LoopGuard duplicate detection intercepts the repeated 5th-hop mention");
+    assert.equal(
+      wakeCount,
+      5,
+      "LoopGuard duplicate detection intercepts the repeated 5th-hop mention",
+    );
     const runs = rt.store.db.prepare("SELECT status FROM bot_runs").all();
     assert.equal(runs.length, 5);
-    assert.ok(runs.every((r) => r.status === "succeeded"), JSON.stringify(runs));
+    assert.ok(
+      runs.every((r) => r.status === "succeeded"),
+      JSON.stringify(runs),
+    );
 
     // Usage from the executor is accounted against the bot budget ledger.
     const cost = rt.store.db
@@ -1177,7 +1279,11 @@ test("group room @Bot mentions auto-register the bot and drain real replies back
     });
     assert.equal(hop1Post.state.status, 201, hop1Post.state.body);
     await rt.whenIdle();
-    assert.equal(executed.length, beforeHop1 + 1, "relay pause at max_agent_hops must block the next hop");
+    assert.equal(
+      executed.length,
+      beforeHop1 + 1,
+      "relay pause at max_agent_hops must block the next hop",
+    );
     const hop1Room = (await call(rt, { method: "GET", url: "/api/v3/rooms/room-hop1" })).json();
     assert.equal(hop1Room.relayPaused, true);
     assert.equal(hop1Room.relayPauseReason, "max_agent_hops");
@@ -1221,7 +1327,11 @@ test("room wakeup executor stays silent on null reply and survives executor fail
     },
   });
   try {
-    await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "room-silent", maxAgentHops: 4 } });
+    await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms",
+      body: { roomId: "room-silent", maxAgentHops: 4 },
+    });
     for (const [memberId, threadId, botId, displayName] of [
       ["m-quiet", "t-q", "bot:quiet", "Quiet"],
       ["m-boom", "t-x", "bot:boom", "Boom"],
@@ -1246,9 +1356,17 @@ test("room wakeup executor stays silent on null reply and survives executor fail
     });
     assert.equal(boom.state.status, 201);
     await rt.whenIdle();
-    const msgs = (await call(rt, { method: "GET", url: "/api/v3/rooms/room-silent/messages" })).json().messages;
-    assert.equal(msgs.filter((m) => m.senderType === "agent").length, 0, "no reply posted when executor returns null or throws");
-    const runs = rt.store.db.prepare("SELECT bot_id, status FROM bot_runs ORDER BY bot_id ASC").all()
+    const msgs = (
+      await call(rt, { method: "GET", url: "/api/v3/rooms/room-silent/messages" })
+    ).json().messages;
+    assert.equal(
+      msgs.filter((m) => m.senderType === "agent").length,
+      0,
+      "no reply posted when executor returns null or throws",
+    );
+    const runs = rt.store.db
+      .prepare("SELECT bot_id, status FROM bot_runs ORDER BY bot_id ASC")
+      .all()
       .map((r) => ({ bot_id: r.bot_id, status: r.status }));
     assert.deepEqual(runs, [
       { bot_id: "bot:boom", status: "failed" },
@@ -1267,7 +1385,6 @@ test("enableBackgroundLoops reaps boot orphans, ticks maintenance each interval 
   const dbPath = path.join(dir, "v3.sqlite");
   let clock = 1_800_000_000_000;
   try {
-    // --- Phase 1: seed an orphan running run (dead PID) with loops disabled.
     const rt1 = createV3Runtime({ dbPath, authMode: "permissive", now: () => clock });
     try {
       rt1.ensureBotRegistered({ botId: "bot:bg", name: "BG", role: "worker" });
@@ -1281,7 +1398,6 @@ test("enableBackgroundLoops reaps boot orphans, ticks maintenance each interval 
       rt1.close();
     }
 
-    // --- Phase 2: reopen with loops enabled → boot reap happens immediately.
     const rt2 = createV3Runtime({
       dbPath,
       authMode: "permissive",
@@ -1326,21 +1442,34 @@ test("enableBackgroundLoops reaps boot orphans, ticks maintenance each interval 
       const deadline = Date.now() + 2_000;
       const done = () => {
         const task = rt2.taskGraph.getTask("t-lease");
-        const flagged = rt2.store.db.prepare("SELECT status FROM bot_runs WHERE run_id = 'run-flagged'").get();
-        const routine = rt2.store.db.prepare("SELECT next_run_at_ms FROM v3_routines WHERE routine_id = 'rt-bg'").get();
-        return task.status === "prepared" && flagged?.status === "cancelled" && Number(routine?.next_run_at_ms) > clock;
+        const flagged = rt2.store.db
+          .prepare("SELECT status FROM bot_runs WHERE run_id = 'run-flagged'")
+          .get();
+        const routine = rt2.store.db
+          .prepare("SELECT next_run_at_ms FROM v3_routines WHERE routine_id = 'rt-bg'")
+          .get();
+        return (
+          task.status === "prepared" &&
+          flagged?.status === "cancelled" &&
+          Number(routine?.next_run_at_ms) > clock
+        );
       };
       while (!done() && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 15));
       }
-      assert.ok(done(), "background loop must run watchdog/routines/lease/budget maintenance on its interval");
+      assert.ok(
+        done(),
+        "background loop must run watchdog/routines/lease/budget maintenance on its interval",
+      );
 
       const reclaimed = rt2.taskGraph.getTask("t-lease");
       assert.equal(reclaimed.status, "prepared");
       assert.equal(reclaimed.assignee, null);
       assert.equal(reclaimed.claim_epoch, 2, "reclaim fences zombies with a fresh claim epoch");
       const routineRuns = Number(
-        rt2.store.db.prepare("SELECT COUNT(*) AS c FROM v3_routine_runs WHERE routine_id = 'rt-bg'").get().c,
+        rt2.store.db
+          .prepare("SELECT COUNT(*) AS c FROM v3_routine_runs WHERE routine_id = 'rt-bg'")
+          .get().c,
       );
       assert.ok(routineRuns >= 1, "due routine must tick");
 
@@ -1405,7 +1534,6 @@ test("wiring status is honest: unwired by default, active when executors and loo
 test("POST /api/v3/memory/dream uses executeMemoryDream when wired and honestly skips when unwired", async () => {
   const { createIncrementalMessageStore } = await import("./syncAndPerf.mjs");
 
-  // --- Unwired: no plan, no hook → skipped, cursor untouched.
   const unwired = createRuntime();
   try {
     const before = unwired.rt.memory.getCursor("bot:dream");
@@ -1418,7 +1546,11 @@ test("POST /api/v3/memory/dream uses executeMemoryDream when wired and honestly 
     const json = res.json();
     assert.equal(json.skipped, true);
     assert.equal(json.reason, "dream_llm_unconfigured");
-    assert.deepEqual(unwired.rt.memory.getCursor("bot:dream"), before, "unwired dream must not move the cursor");
+    assert.deepEqual(
+      unwired.rt.memory.getCursor("bot:dream"),
+      before,
+      "unwired dream must not move the cursor",
+    );
     const runCount = Number(
       unwired.rt.store.db.prepare("SELECT COUNT(*) AS c FROM memory_consolidation_runs").get().c,
     );
@@ -1427,7 +1559,6 @@ test("POST /api/v3/memory/dream uses executeMemoryDream when wired and honestly 
     unwired.rt.close();
   }
 
-  // --- Wired: reads recent v3_bot_messages and applies the LLM-produced plan.
   const dreamCalls = [];
   let messageStore = null;
   const wired = createRuntime({
@@ -1453,8 +1584,18 @@ test("POST /api/v3/memory/dream uses executeMemoryDream when wired and honestly 
     },
   });
   try {
-    messageStore.appendMessage({ botKey: "bot:dream", messageId: "m1", role: "user", content: "I live in Shanghai" });
-    messageStore.appendMessage({ botKey: "bot:dream", messageId: "m2", role: "assistant", content: "Noted!" });
+    messageStore.appendMessage({
+      botKey: "bot:dream",
+      messageId: "m1",
+      role: "user",
+      content: "I live in Shanghai",
+    });
+    messageStore.appendMessage({
+      botKey: "bot:dream",
+      messageId: "m2",
+      role: "assistant",
+      content: "Noted!",
+    });
 
     const res = await call(wired.rt, {
       method: "POST",
@@ -1466,12 +1607,22 @@ test("POST /api/v3/memory/dream uses executeMemoryDream when wired and honestly 
     assert.notEqual(json.skipped, true);
     assert.equal(json.dreamLlm, "active");
     assert.equal(dreamCalls.length, 1);
-    assert.deepEqual(dreamCalls[0].messages.map((m) => m.content), ["I live in Shanghai", "Noted!"]);
-    assert.deepEqual(dreamCalls[0].messages.map((m) => m.messageId), ["m1", "m2"]);
+    assert.deepEqual(
+      dreamCalls[0].messages.map((m) => m.content),
+      ["I live in Shanghai", "Noted!"],
+    );
+    assert.deepEqual(
+      dreamCalls[0].messages.map((m) => m.messageId),
+      ["m1", "m2"],
+    );
     assert.equal(dreamCalls[0].namespace, "private:bot:dream");
     assert.equal(json.factsAdded, 1, `dream should land the planned fact: ${res.state.body}`);
 
-    const facts = wired.rt.memory.queryActiveFacts({ namespace: "private:bot:dream", query: "", limit: 10 });
+    const facts = wired.rt.memory.queryActiveFacts({
+      namespace: "private:bot:dream",
+      query: "",
+      limit: 10,
+    });
     assert.equal(facts.length, 1);
     assert.equal(facts[0].value, "Asia/Shanghai");
     const cursor = wired.rt.memory.getCursor("bot:dream");
@@ -1568,7 +1719,9 @@ test("task transition / heartbeat and file-reservation release routes are mounte
     assert.equal(released.json().released, true);
     assert.equal(released.json().reservation.reservationId, reservationId);
     assert.ok(released.json().reservation.releasedAtMs != null);
-    const active = (await call(rt, { method: "GET", url: "/api/v3/reservations?projectId=proj-1" })).json();
+    const active = (
+      await call(rt, { method: "GET", url: "/api/v3/reservations?projectId=proj-1" })
+    ).json();
     assert.equal(active.count, 0);
 
     // Unknown reservation → 404; wrong holder without force → 409.
@@ -1689,7 +1842,12 @@ test("permissive human-actor guard: external anonymous unfreeze/decide is 403, l
     assert.equal(rt.approvals.getApproval(decision1.approvalId).status, "allowed");
 
     // 7) Authenticated machine principals are refused on decide even from loopback.
-    const worker = seedDevice(rt, { token: "tok-decide-worker", role: "env-worker", allowedBots: ["*"], label: "worker" });
+    const worker = seedDevice(rt, {
+      token: "tok-decide-worker",
+      role: "env-worker",
+      allowedBots: ["*"],
+      label: "worker",
+    });
     const decision3 = mkApproval();
     const decideWorker = await call(rt, {
       method: "POST",
@@ -1719,21 +1877,42 @@ test("DELETE /api/v3/bots/:botKey/messages clears incremental messages via clear
     },
   });
   try {
-    messageStore.appendMessage({ botKey: "bot:k3", messageId: "m1", role: "assistant", content: "one" });
-    messageStore.appendMessage({ botKey: "bot:k3", messageId: "m2", role: "assistant", content: "two" });
-    messageStore.appendMessage({ botKey: "bot:other", messageId: "o1", role: "assistant", content: "keep" });
-    const before = (await call(rt, { method: "GET", url: "/api/v3/bots/bot%3Ak3/messages/delta" })).json();
+    messageStore.appendMessage({
+      botKey: "bot:k3",
+      messageId: "m1",
+      role: "assistant",
+      content: "one",
+    });
+    messageStore.appendMessage({
+      botKey: "bot:k3",
+      messageId: "m2",
+      role: "assistant",
+      content: "two",
+    });
+    messageStore.appendMessage({
+      botKey: "bot:other",
+      messageId: "o1",
+      role: "assistant",
+      content: "keep",
+    });
+    const before = (
+      await call(rt, { method: "GET", url: "/api/v3/bots/bot%3Ak3/messages/delta" })
+    ).json();
     assert.equal(before.latestSeq, 2);
 
     const cleared = await call(rt, { method: "DELETE", url: "/api/v3/bots/bot%3Ak3/messages" });
     assert.equal(cleared.state.status, 200, cleared.state.body);
     assert.equal(cleared.json().deleted, 2);
 
-    const after = (await call(rt, { method: "GET", url: "/api/v3/bots/bot%3Ak3/messages/delta" })).json();
+    const after = (
+      await call(rt, { method: "GET", url: "/api/v3/bots/bot%3Ak3/messages/delta" })
+    ).json();
     assert.equal(after.latestSeq, 0);
     assert.deepEqual(after.messages, []);
     // Other bots are untouched.
-    const other = (await call(rt, { method: "GET", url: "/api/v3/bots/bot%3Aother/messages/delta" })).json();
+    const other = (
+      await call(rt, { method: "GET", url: "/api/v3/bots/bot%3Aother/messages/delta" })
+    ).json();
     assert.equal(other.latestSeq, 1);
 
     // Legacy-shaped path (`/api/bots/:botKey/messages`) is routed to the same clearer.
@@ -1754,7 +1933,11 @@ test("room wakeup budget pre-flight blocks capped bots (no executor call) while 
     },
   });
   try {
-    await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "room-budget", maxAgentHops: 4 } });
+    await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms",
+      body: { roomId: "room-budget", maxAgentHops: 4 },
+    });
     // Capped bot: daily cap 30 cents, already 10 cents spent today → 10 + 25 default reserve > 30.
     const capped = await call(rt, {
       method: "POST",
@@ -1784,28 +1967,40 @@ test("room wakeup budget pre-flight blocks capped bots (no executor call) while 
       });
       assert.equal(added.state.status, 201, added.state.body);
     }
-    const cappedBot = (await call(rt, { method: "GET", url: "/api/v3/bots" })).json().bots.find((b) => b.botId === "bot:capped");
+    const cappedBot = (await call(rt, { method: "GET", url: "/api/v3/bots" }))
+      .json()
+      .bots.find((b) => b.botId === "bot:capped");
     assert.equal(cappedBot.dailyBudgetCents, 30, "auto-registration must not reset budgets");
 
     const post = await call(rt, {
       method: "POST",
       url: "/api/v3/rooms/room-budget/messages",
-      body: { senderType: "human", senderName: "Alice", content: "@Capped @Uncapped report please" },
+      body: {
+        senderType: "human",
+        senderName: "Alice",
+        content: "@Capped @Uncapped report please",
+      },
     });
     assert.equal(post.state.status, 201, post.state.body);
     assert.equal(post.json().wakeupsQueued.length, 2);
     await rt.whenIdle();
 
     assert.deepEqual(calls, ["bot:uncapped"], "budget-blocked bot must not invoke the executor");
-    const runs = rt.store.db.prepare("SELECT bot_id, status FROM bot_runs ORDER BY bot_id").all()
+    const runs = rt.store.db
+      .prepare("SELECT bot_id, status FROM bot_runs ORDER BY bot_id")
+      .all()
       .map((r) => ({ bot_id: r.bot_id, status: r.status }));
     assert.deepEqual(runs, [
       { bot_id: "bot:capped", status: "failed" },
       { bot_id: "bot:uncapped", status: "succeeded" },
     ]);
-    const cappedRow = rt.store.db.prepare("SELECT status FROM v3_bots WHERE bot_id = 'bot:capped'").get();
+    const cappedRow = rt.store.db
+      .prepare("SELECT status FROM v3_bots WHERE bot_id = 'bot:capped'")
+      .get();
     assert.equal(cappedRow.status, "paused_budget");
-    const msgs = (await call(rt, { method: "GET", url: "/api/v3/rooms/room-budget/messages" })).json().messages;
+    const msgs = (
+      await call(rt, { method: "GET", url: "/api/v3/rooms/room-budget/messages" })
+    ).json().messages;
     assert.equal(msgs.filter((m) => m.senderType === "agent").length, 1);
     assert.equal(msgs.find((m) => m.senderType === "agent").senderName, "Uncapped");
   } finally {
@@ -1830,11 +2025,21 @@ test("close() during an in-flight room wakeup drain never throws or touches the 
     },
   });
   try {
-    await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "room-close", maxAgentHops: 4 } });
+    await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms",
+      body: { roomId: "room-close", maxAgentHops: 4 },
+    });
     await call(rt, {
       method: "POST",
       url: "/api/v3/rooms/room-close/members",
-      body: { memberId: "m-late", threadId: "t-late", botId: "bot:late", displayName: "Late", handle: "late" },
+      body: {
+        memberId: "m-late",
+        threadId: "t-late",
+        botId: "bot:late",
+        displayName: "Late",
+        handle: "late",
+      },
     });
     const post = await call(rt, {
       method: "POST",
@@ -1854,10 +2059,6 @@ test("close() during an in-flight room wakeup drain never throws or touches the 
     rt.close();
   }
 });
-
-// ---------------------------------------------------------------------------
-// Wave 2 / Slice M2 — rooms, tasks, dream proposals/retract, status, SSE limits
-// ---------------------------------------------------------------------------
 
 function mockSseRes() {
   const listeners = {};
@@ -1885,7 +2086,11 @@ function mockSseRes() {
 test("PATCH/DELETE /api/v3/rooms/:roomId rename, replyPolicy, maxAgentHops, archive and hard delete", async () => {
   const { rt } = createRuntime();
   try {
-    const created = await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "r-m2", title: "Old Title", maxAgentHops: 4 } });
+    const created = await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms",
+      body: { roomId: "r-m2", title: "Old Title", maxAgentHops: 4 },
+    });
     assert.equal(created.state.status, 201, created.state.body);
 
     const patched = await call(rt, {
@@ -1911,13 +2116,29 @@ test("PATCH/DELETE /api/v3/rooms/:roomId rename, replyPolicy, maxAgentHops, arch
     assert.equal(patched2.json().allowAgentMentions, false);
 
     // Invalid values → 400; missing room → 404.
-    const badPolicy = await call(rt, { method: "PATCH", url: "/api/v3/rooms/r-m2", body: { replyPolicy: "shout" } });
+    const badPolicy = await call(rt, {
+      method: "PATCH",
+      url: "/api/v3/rooms/r-m2",
+      body: { replyPolicy: "shout" },
+    });
     assert.equal(badPolicy.state.status, 400, badPolicy.state.body);
-    const badHops = await call(rt, { method: "PATCH", url: "/api/v3/rooms/r-m2", body: { maxAgentHops: 999 } });
+    const badHops = await call(rt, {
+      method: "PATCH",
+      url: "/api/v3/rooms/r-m2",
+      body: { maxAgentHops: 999 },
+    });
     assert.equal(badHops.state.status, 400, badHops.state.body);
-    const badTitle = await call(rt, { method: "PATCH", url: "/api/v3/rooms/r-m2", body: { title: "  " } });
+    const badTitle = await call(rt, {
+      method: "PATCH",
+      url: "/api/v3/rooms/r-m2",
+      body: { title: "  " },
+    });
     assert.equal(badTitle.state.status, 400, badTitle.state.body);
-    const missing = await call(rt, { method: "PATCH", url: "/api/v3/rooms/nope", body: { title: "x" } });
+    const missing = await call(rt, {
+      method: "PATCH",
+      url: "/api/v3/rooms/nope",
+      body: { title: "x" },
+    });
     assert.equal(missing.state.status, 404, missing.state.body);
 
     // DELETE archives by default (non-destructive).
@@ -1928,17 +2149,35 @@ test("PATCH/DELETE /api/v3/rooms/:roomId rename, replyPolicy, maxAgentHops, arch
     assert.equal(aj.deleted, false);
     assert.equal(aj.room.relayPaused, true);
     assert.equal(aj.room.relayPauseReason, "archived");
-    assert.equal((await call(rt, { method: "GET", url: "/api/v3/rooms/r-m2" })).state.status, 200, "archived room is still readable");
+    assert.equal(
+      (await call(rt, { method: "GET", url: "/api/v3/rooms/r-m2" })).state.status,
+      200,
+      "archived room is still readable",
+    );
 
     // Hard delete removes the room and its rows.
-    await call(rt, { method: "POST", url: "/api/v3/rooms/r-m2/members", body: { memberId: "m1", threadId: "t1", botId: "bot:m1", displayName: "M1", handle: "m1" } });
+    await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms/r-m2/members",
+      body: { memberId: "m1", threadId: "t1", botId: "bot:m1", displayName: "M1", handle: "m1" },
+    });
     const hard = await call(rt, { method: "DELETE", url: "/api/v3/rooms/r-m2?hard=true" });
     assert.equal(hard.state.status, 200, hard.state.body);
     assert.equal(hard.json().deleted, true);
     assert.equal(hard.json().archived, false);
     assert.equal((await call(rt, { method: "GET", url: "/api/v3/rooms/r-m2" })).state.status, 404);
-    assert.equal(Number(rt.store.db.prepare("SELECT COUNT(*) AS c FROM group_room_members WHERE room_id = 'r-m2'").get().c), 0);
-    assert.equal((await call(rt, { method: "DELETE", url: "/api/v3/rooms/r-m2" })).state.status, 404);
+    assert.equal(
+      Number(
+        rt.store.db
+          .prepare("SELECT COUNT(*) AS c FROM group_room_members WHERE room_id = 'r-m2'")
+          .get().c,
+      ),
+      0,
+    );
+    assert.equal(
+      (await call(rt, { method: "DELETE", url: "/api/v3/rooms/r-m2" })).state.status,
+      404,
+    );
   } finally {
     rt.close();
   }
@@ -1950,19 +2189,35 @@ test("room wakeup injects ROSTER on every wake, passes roster+message, supports 
   const { rt } = createRuntime({
     executeRoomWakeup: async ({ runId, member, message, contextText, roster }) => {
       reservedDuringExec.push(
-        Number(rt.store.db.prepare("SELECT reserved_cents FROM bot_runs WHERE run_id = ?").get(runId)?.reserved_cents ?? 0),
+        Number(
+          rt.store.db.prepare("SELECT reserved_cents FROM bot_runs WHERE run_id = ?").get(runId)
+            ?.reserved_cents ?? 0,
+        ),
       );
-      calls.push({ memberId: member.memberId, content: message?.content ?? "", contextText, roster });
+      calls.push({
+        memberId: member.memberId,
+        content: message?.content ?? "",
+        contextText,
+        roster,
+      });
       return { replyText: "", usage: { prompt_tokens: 30, completion_tokens: 12, cost_usd: 0.02 } };
     },
   });
   try {
     // Capped bots so the pre-flight reserveBudget path actually reserves cents.
     for (const botId of ["bot:lead", "bot:worker"]) {
-      const bot = await call(rt, { method: "POST", url: "/api/v3/bots", body: { botId, name: botId, role: "worker", dailyBudgetCents: 1000 } });
+      const bot = await call(rt, {
+        method: "POST",
+        url: "/api/v3/bots",
+        body: { botId, name: botId, role: "worker", dailyBudgetCents: 1000 },
+      });
       assert.equal(bot.state.status, 201, bot.state.body);
     }
-    await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "room-m2", maxAgentHops: 4, allowAgentMentions: true } });
+    await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms",
+      body: { roomId: "room-m2", maxAgentHops: 4, allowAgentMentions: true },
+    });
     for (const [memberId, botId, displayName, handle, roleSnapshot] of [
       ["m-lead", "bot:lead", "Lead", "lead", "captain"],
       ["m-worker", "bot:worker", "Worker", "worker", "builder"],
@@ -1975,7 +2230,11 @@ test("room wakeup injects ROSTER on every wake, passes roster+message, supports 
       assert.equal(added.state.status, 201, added.state.body);
     }
     // The leader is the first member; set it explicitly through the new PATCH route.
-    const leadPatch = await call(rt, { method: "PATCH", url: "/api/v3/rooms/room-m2", body: { leaderMemberId: "m-lead" } });
+    const leadPatch = await call(rt, {
+      method: "PATCH",
+      url: "/api/v3/rooms/room-m2",
+      body: { leaderMemberId: "m-lead" },
+    });
     assert.equal(leadPatch.state.status, 200, leadPatch.state.body);
     assert.equal(leadPatch.json().leaderMemberId, "m-lead");
 
@@ -1993,7 +2252,10 @@ test("room wakeup injects ROSTER on every wake, passes roster+message, supports 
     assert.deepEqual(calls.map((c) => c.memberId).sort(), ["m-lead", "m-worker"]);
     for (const c of calls) {
       assert.equal(c.content, "@全体 请汇报进展", "trigger message is passed to executeRoomWakeup");
-      assert.ok(Array.isArray(c.roster) && c.roster.length === 2, "roster array is passed to executeRoomWakeup");
+      assert.ok(
+        Array.isArray(c.roster) && c.roster.length === 2,
+        "roster array is passed to executeRoomWakeup",
+      );
       const lead = c.roster.find((m) => m.memberId === "m-lead");
       const worker = c.roster.find((m) => m.memberId === "m-worker");
       assert.equal(lead.isLeader, true);
@@ -2007,13 +2269,24 @@ test("room wakeup injects ROSTER on every wake, passes roster+message, supports 
     }
 
     // Reservation happened before execution and was released after drain.
-    assert.ok(reservedDuringExec.some((v) => v > 0), `budget reservation must be held during execution: ${JSON.stringify(reservedDuringExec)}`);
-    const reservedAfter = rt.store.db.prepare("SELECT COALESCE(SUM(reserved_cents), 0) AS c FROM bot_runs").get().c;
-    assert.equal(Number(reservedAfter), 0, "reserved_cents must be released after the wakeup drain");
+    assert.ok(
+      reservedDuringExec.some((v) => v > 0),
+      `budget reservation must be held during execution: ${JSON.stringify(reservedDuringExec)}`,
+    );
+    const reservedAfter = rt.store.db
+      .prepare("SELECT COALESCE(SUM(reserved_cents), 0) AS c FROM bot_runs")
+      .get().c;
+    assert.equal(
+      Number(reservedAfter),
+      0,
+      "reserved_cents must be released after the wakeup drain",
+    );
 
     // OpenAI-style prompt_tokens / completion_tokens are accounted to the budget ledger.
     const cost = rt.store.db
-      .prepare("SELECT COALESCE(SUM(input_tokens), 0) AS i, COALESCE(SUM(output_tokens), 0) AS o, COALESCE(SUM(cost_cents), 0) AS c FROM cost_events WHERE bot_id = 'bot:lead'")
+      .prepare(
+        "SELECT COALESCE(SUM(input_tokens), 0) AS i, COALESCE(SUM(output_tokens), 0) AS o, COALESCE(SUM(cost_cents), 0) AS c FROM cost_events WHERE bot_id = 'bot:lead'",
+      )
       .get();
     assert.equal(Number(cost.i), 30, "prompt_tokens → input_tokens");
     assert.equal(Number(cost.o), 12, "completion_tokens → output_tokens");
@@ -2029,7 +2302,11 @@ test("room wakeup injects ROSTER on every wake, passes roster+message, supports 
     await rt.whenIdle();
     const leadCalls = calls.filter((c) => c.memberId === "m-lead");
     assert.equal(leadCalls.length, 2);
-    assert.match(leadCalls[1].contextText, /ROSTER \(leader: @lead\)/, "ROSTER must be re-injected on follow-up wakeups");
+    assert.match(
+      leadCalls[1].contextText,
+      /ROSTER \(leader: @lead\)/,
+      "ROSTER must be re-injected on follow-up wakeups",
+    );
     assert.ok(Array.isArray(leadCalls[1].roster) && leadCalls[1].roster.length === 2);
   } finally {
     rt.close();
@@ -2042,7 +2319,13 @@ test("POST/PATCH/DELETE /api/v3/tasks support initial assignee/description, edit
     const created = await call(rt, {
       method: "POST",
       url: "/api/v3/tasks",
-      body: { taskId: "t-m2", title: "Build feature", description: "Long description", assigneeBotId: "bot:builder", priority: 10 },
+      body: {
+        taskId: "t-m2",
+        title: "Build feature",
+        description: "Long description",
+        assigneeBotId: "bot:builder",
+        priority: 10,
+      },
     });
     assert.equal(created.state.status, 201, created.state.body);
     const cj = created.json();
@@ -2050,13 +2333,25 @@ test("POST/PATCH/DELETE /api/v3/tasks support initial assignee/description, edit
     assert.equal(cj.task.spec, "Long description");
     assert.equal(cj.task.priority, 10);
 
-    const ready = await call(rt, { method: "GET", url: "/api/v3/tasks/ready?assignee=bot%3Abuilder" });
-    assert.deepEqual(ready.json().tasks.map((t) => t.task_id), ["t-m2"], "initial assignee is filterable via /tasks/ready");
+    const ready = await call(rt, {
+      method: "GET",
+      url: "/api/v3/tasks/ready?assignee=bot%3Abuilder",
+    });
+    assert.deepEqual(
+      ready.json().tasks.map((t) => t.task_id),
+      ["t-m2"],
+      "initial assignee is filterable via /tasks/ready",
+    );
 
     const patched = await call(rt, {
       method: "PATCH",
       url: "/api/v3/tasks/t-m2",
-      body: { title: "Build feature v2", description: "Updated description", priority: 5, assignee: "bot:reviewer" },
+      body: {
+        title: "Build feature v2",
+        description: "Updated description",
+        priority: 5,
+        assignee: "bot:reviewer",
+      },
     });
     assert.equal(patched.state.status, 200, patched.state.body);
     const pj = patched.json();
@@ -2066,14 +2361,22 @@ test("POST/PATCH/DELETE /api/v3/tasks support initial assignee/description, edit
     assert.equal(pj.task.assignee, "bot:reviewer");
     assert.equal(pj.task.row_version, 2);
 
-    const cleared = await call(rt, { method: "PATCH", url: "/api/v3/tasks/t-m2", body: { assignee: null } });
+    const cleared = await call(rt, {
+      method: "PATCH",
+      url: "/api/v3/tasks/t-m2",
+      body: { assignee: null },
+    });
     assert.equal(cleared.state.status, 200, cleared.state.body);
     assert.equal(cleared.json().task.assignee, null);
     assert.equal(cleared.json().task.title, "Build feature v2", "unspecified fields untouched");
 
     const bad = await call(rt, { method: "PATCH", url: "/api/v3/tasks/t-m2", body: { title: "" } });
     assert.equal(bad.state.status, 400, bad.state.body);
-    assert.equal((await call(rt, { method: "PATCH", url: "/api/v3/tasks/missing", body: { title: "x" } })).state.status, 404);
+    assert.equal(
+      (await call(rt, { method: "PATCH", url: "/api/v3/tasks/missing", body: { title: "x" } }))
+        .state.status,
+      404,
+    );
 
     const deleted = await call(rt, { method: "DELETE", url: "/api/v3/tasks/t-m2" });
     assert.equal(deleted.state.status, 200, deleted.state.body);
@@ -2086,9 +2389,16 @@ test("POST/PATCH/DELETE /api/v3/tasks support initial assignee/description, edit
     assert.equal(again.json().alreadyTerminal, true);
     assert.equal(again.json().task.status, "cancelled");
     // Terminal tasks cannot be edited.
-    const editTerminal = await call(rt, { method: "PATCH", url: "/api/v3/tasks/t-m2", body: { title: "nope" } });
+    const editTerminal = await call(rt, {
+      method: "PATCH",
+      url: "/api/v3/tasks/t-m2",
+      body: { title: "nope" },
+    });
     assert.equal(editTerminal.state.status, 409, editTerminal.state.body);
-    assert.equal((await call(rt, { method: "DELETE", url: "/api/v3/tasks/missing" })).state.status, 404);
+    assert.equal(
+      (await call(rt, { method: "DELETE", url: "/api/v3/tasks/missing" })).state.status,
+      404,
+    );
 
     // Archived task lands in the kanban archive column.
     const kanban = (await call(rt, { method: "GET", url: "/api/v3/board/kanban" })).json();
@@ -2105,17 +2415,33 @@ test("POST /api/v3/memory/dream applies retracts and proposalDecisions from inli
     const remembered = await call(rt, {
       method: "POST",
       url: "/api/v3/memory/remember",
-      body: { namespace: ns, subject: "user", predicate: "city", value: "Shanghai", factText: "用户住在上海", sourceRef: "msg-1" },
+      body: {
+        namespace: ns,
+        subject: "user",
+        predicate: "city",
+        value: "Shanghai",
+        factText: "用户住在上海",
+        sourceRef: "msg-1",
+      },
     });
     assert.equal(remembered.state.status, 201, remembered.state.body);
     const factId = remembered.json().fact.id;
     const proposal = await call(rt, {
       method: "POST",
       url: "/api/v3/memory/proposals",
-      body: { namespace: ns, branchId: "w1", subject: "user", predicate: "editor", value: "vim", factText: "用户使用 vim", sourceRef: "w1:t1" },
+      body: {
+        namespace: ns,
+        branchId: "w1",
+        subject: "user",
+        predicate: "editor",
+        value: "vim",
+        factText: "用户使用 vim",
+        sourceRef: "w1:t1",
+      },
     });
     assert.equal(proposal.state.status, 201, proposal.state.body);
-    const proposalId = proposal.json().proposalId ?? proposal.json().id ?? proposal.json().proposal?.id;
+    const proposalId =
+      proposal.json().proposalId ?? proposal.json().id ?? proposal.json().proposal?.id;
 
     const dream = await call(rt, {
       method: "POST",
@@ -2134,27 +2460,58 @@ test("POST /api/v3/memory/dream applies retracts and proposalDecisions from inli
     assert.equal(dj.factsRetracted, 1);
     assert.equal(dj.proposalsAccepted, 1);
 
-    const facts = (await call(rt, { method: "GET", url: `/api/v3/memory/active?namespace=${encodeURIComponent(ns)}` })).json().facts;
+    const facts = (
+      await call(rt, {
+        method: "GET",
+        url: `/api/v3/memory/active?namespace=${encodeURIComponent(ns)}`,
+      })
+    ).json().facts;
     assert.ok(!facts.some((f) => f.factId === factId), "retracted fact must no longer be active");
-    assert.ok(facts.some((f) => f.predicate === "editor" && f.value === "vim"), "accepted proposal must land as an active fact");
-    const proposals = (await call(rt, { method: "GET", url: `/api/v3/memory/proposals?namespace=${encodeURIComponent(ns)}` })).json().proposals;
+    assert.ok(
+      facts.some((f) => f.predicate === "editor" && f.value === "vim"),
+      "accepted proposal must land as an active fact",
+    );
+    const proposals = (
+      await call(rt, {
+        method: "GET",
+        url: `/api/v3/memory/proposals?namespace=${encodeURIComponent(ns)}`,
+      })
+    ).json().proposals;
     assert.equal(proposals.find((p) => (p.proposalId ?? p.id) === proposalId).status, "accepted");
 
     // Invalid retract (already retracted) → 422 and no partial writes.
     const bad = await call(rt, {
       method: "POST",
       url: "/api/v3/memory/dream",
-      body: { botKey: "bot:m2", plan: { adds: [{ subject: "user", predicate: "x", value: "y", factText: "不应落库" }], retracts: [{ factId, reason: "again" }] } },
+      body: {
+        botKey: "bot:m2",
+        plan: {
+          adds: [{ subject: "user", predicate: "x", value: "y", factText: "不应落库" }],
+          retracts: [{ factId, reason: "again" }],
+        },
+      },
     });
     assert.equal(bad.state.status, 422, bad.state.body);
-    const afterBad = (await call(rt, { method: "GET", url: `/api/v3/memory/active?namespace=${encodeURIComponent(ns)}` })).json().facts;
+    const afterBad = (
+      await call(rt, {
+        method: "GET",
+        url: `/api/v3/memory/active?namespace=${encodeURIComponent(ns)}`,
+      })
+    ).json().facts;
     assert.ok(!afterBad.some((f) => f.predicate === "x"), "invalid dream batch must roll back");
 
     // Top-level body.retracts with a consolidator function (body path) works too.
     const remembered2 = await call(rt, {
       method: "POST",
       url: "/api/v3/memory/remember",
-      body: { namespace: ns, subject: "user", predicate: "drink", value: "tea", factText: "用户喜欢喝茶", sourceRef: "msg-2" },
+      body: {
+        namespace: ns,
+        subject: "user",
+        predicate: "drink",
+        value: "tea",
+        factText: "用户喜欢喝茶",
+        sourceRef: "msg-2",
+      },
     });
     const fact2 = remembered2.json().fact.id;
     const retractOnly = await call(rt, {
@@ -2164,7 +2521,11 @@ test("POST /api/v3/memory/dream applies retracts and proposalDecisions from inli
     });
     assert.equal(retractOnly.state.status, 200, retractOnly.state.body);
     assert.equal(retractOnly.json().factsRetracted, 1);
-    const bodyBad = await call(rt, { method: "POST", url: "/api/v3/memory/dream", body: { botKey: "bot:m2", plan: {}, retracts: "nope" } });
+    const bodyBad = await call(rt, {
+      method: "POST",
+      url: "/api/v3/memory/dream",
+      body: { botKey: "bot:m2", plan: {}, retracts: "nope" },
+    });
     assert.equal(bodyBad.state.status, 400, bodyBad.state.body);
   } finally {
     rt.close();
@@ -2182,7 +2543,10 @@ test("GET /api/v3/status exposes abnormalBots; maintenance loop logs failures vi
   }
 
   const withAbnormal = createRuntime({
-    getAbnormalBots: () => [{ botId: "bot:stuck", status: "running", reason: "no heartbeat" }, "bot:silent"],
+    getAbnormalBots: () => [
+      { botId: "bot:stuck", status: "running", reason: "no heartbeat" },
+      "bot:silent",
+    ],
   });
   try {
     const status = (await call(withAbnormal.rt, { method: "GET", url: "/api/v3/status" })).json();
@@ -2209,13 +2573,28 @@ test("GET /api/v3/status exposes abnormalBots; maintenance loop logs failures vi
       throw new Error("async sweep boom");
     };
     const deadline = Date.now() + 2000;
-    const sawSync = () => warnings.some((w) => String(w[0]).includes("[v3 maintenance]") && String(w[0]).includes("watchdog.sweep") && w[1]?.message === "sweep boom");
-    const sawAsync = () => warnings.some((w) => String(w[0]).includes("[v3 maintenance]") && String(w[0]).includes("budget.runBudgetEnforcementSweep") && w[1]?.message === "async sweep boom");
+    const sawSync = () =>
+      warnings.some(
+        (w) =>
+          String(w[0]).includes("[v3 maintenance]") &&
+          String(w[0]).includes("watchdog.sweep") &&
+          w[1]?.message === "sweep boom",
+      );
+    const sawAsync = () =>
+      warnings.some(
+        (w) =>
+          String(w[0]).includes("[v3 maintenance]") &&
+          String(w[0]).includes("budget.runBudgetEnforcementSweep") &&
+          w[1]?.message === "async sweep boom",
+      );
     while (!(sawSync() && sawAsync()) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 10));
     }
     assert.ok(sawSync(), `sync maintenance failure must be logged: ${JSON.stringify(warnings)}`);
-    assert.ok(sawAsync(), `async maintenance rejection must be logged: ${JSON.stringify(warnings)}`);
+    assert.ok(
+      sawAsync(),
+      `async maintenance rejection must be logged: ${JSON.stringify(warnings)}`,
+    );
   } finally {
     logged.rt.close();
   }
@@ -2225,26 +2604,46 @@ test("v3 SSE cap returns 503 beyond maxSseConnections and approvals SSE drops sl
   const { rt } = createRuntime({ maxSseConnections: 2, maxSseBufferedBytes: 1024 * 1024 });
   try {
     // Create a stream for the stream-SSE 503 check after the cap is reached.
-    const stream = await call(rt, { method: "POST", url: "/api/v3/streams", body: { streamId: "s-m2", botKey: "bot:m2" } });
+    const stream = await call(rt, {
+      method: "POST",
+      url: "/api/v3/streams",
+      body: { streamId: "s-m2", botKey: "bot:m2" },
+    });
     assert.equal(stream.state.status, 201, stream.state.body);
 
     const sseReq = (url) => mockReq({ method: "GET", url });
     const r1 = mockSseRes();
-    await rt.handleRequest(sseReq("/api/v3/approvals/stream?sessionKey=sess%3Am2"), r1, new URL("/api/v3/approvals/stream?sessionKey=sess%3Am2", "http://w9.local"));
+    await rt.handleRequest(
+      sseReq("/api/v3/approvals/stream?sessionKey=sess%3Am2"),
+      r1,
+      new URL("/api/v3/approvals/stream?sessionKey=sess%3Am2", "http://w9.local"),
+    );
     assert.equal(r1.state.status, 200, r1.state.body);
     assert.match(r1.state.body, /: connected/);
     const r2 = mockSseRes();
-    await rt.handleRequest(sseReq("/api/v3/approvals/stream?sessionKey=sess%3Am2"), r2, new URL("/api/v3/approvals/stream?sessionKey=sess%3Am2", "http://w9.local"));
+    await rt.handleRequest(
+      sseReq("/api/v3/approvals/stream?sessionKey=sess%3Am2"),
+      r2,
+      new URL("/api/v3/approvals/stream?sessionKey=sess%3Am2", "http://w9.local"),
+    );
     assert.equal(r2.state.status, 200, r2.state.body);
 
     // Third SSE connection of any v3 kind is refused with 503 SSE_CAPACITY_EXCEEDED.
     const r3 = mockSseRes();
-    await rt.handleRequest(sseReq("/api/v3/approvals/stream?sessionKey=sess%3Am2"), r3, new URL("/api/v3/approvals/stream?sessionKey=sess%3Am2", "http://w9.local"));
+    await rt.handleRequest(
+      sseReq("/api/v3/approvals/stream?sessionKey=sess%3Am2"),
+      r3,
+      new URL("/api/v3/approvals/stream?sessionKey=sess%3Am2", "http://w9.local"),
+    );
     assert.equal(r3.state.status, 503, r3.state.body);
     assert.equal(r3.json().code, "SSE_CAPACITY_EXCEEDED");
 
     const streamSse = mockSseRes();
-    await rt.handleRequest(sseReq("/api/v3/streams/s-m2/events"), streamSse, new URL("/api/v3/streams/s-m2/events", "http://w9.local"));
+    await rt.handleRequest(
+      sseReq("/api/v3/streams/s-m2/events"),
+      streamSse,
+      new URL("/api/v3/streams/s-m2/events", "http://w9.local"),
+    );
     assert.equal(streamSse.state.status, 503, streamSse.state.body);
     assert.equal(streamSse.json().code, "SSE_CAPACITY_EXCEEDED");
 
@@ -2261,7 +2660,10 @@ test("v3 SSE cap returns 503 beyond maxSseConnections and approvals SSE drops sl
     assert.equal(r1.destroyed, true, "slow approvals SSE client must be destroyed");
     assert.equal(r1.destroyCalls, 1);
     assert.equal(r1.writableEnded, true);
-    assert.ok(r2.bodyChunks.join("").includes(approval.approvalId ?? ""), "healthy approvals client still receives the event");
+    assert.ok(
+      r2.bodyChunks.join("").includes(approval.approvalId ?? ""),
+      "healthy approvals client still receives the event",
+    );
 
     // Closing the healthy client frees its slot; the destroyed slow one was already released.
     r2.destroy();
@@ -2274,29 +2676,55 @@ test("handleAddRoomMember warns once via logger for a non-canonical botId withou
   const warnings = [];
   const { rt } = createRuntime({ logger: { warn: (...args) => warnings.push(args) } });
   try {
-    await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "room-warn", title: "Warn" } });
+    await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms",
+      body: { roomId: "room-warn", title: "Warn" },
+    });
     const legacy = await call(rt, {
       method: "POST",
       url: "/api/v3/rooms/room-warn/members",
-      body: { memberId: "m-legacy", threadId: "t-legacy", botId: "legacy-bot", displayName: "Legacy", handle: "legacy" },
+      body: {
+        memberId: "m-legacy",
+        threadId: "t-legacy",
+        botId: "legacy-bot",
+        displayName: "Legacy",
+        handle: "legacy",
+      },
     });
     assert.equal(legacy.state.status, 201, legacy.state.body);
     assert.equal(legacy.json().botRegistered, true, "fixture must still auto-register");
     const botWarnings = warnings.filter((w) => String(w[0]).includes("non-canonical botId"));
-    assert.equal(botWarnings.length, 1, `expected exactly one non-canonical botId warning: ${JSON.stringify(warnings)}`);
+    assert.equal(
+      botWarnings.length,
+      1,
+      `expected exactly one non-canonical botId warning: ${JSON.stringify(warnings)}`,
+    );
     assert.match(String(botWarnings[0][0]), /legacy-bot/);
 
     // Canonical botId → no warning. Re-adding the same legacy bot (already registered) → no new warning.
     const canonical = await call(rt, {
       method: "POST",
       url: "/api/v3/rooms/room-warn/members",
-      body: { memberId: "m-canon", threadId: "t-canon", botId: "bot:canonical", displayName: "Canon", handle: "canon" },
+      body: {
+        memberId: "m-canon",
+        threadId: "t-canon",
+        botId: "bot:canonical",
+        displayName: "Canon",
+        handle: "canon",
+      },
     });
     assert.equal(canonical.state.status, 201, canonical.state.body);
     const legacyAgain = await call(rt, {
       method: "POST",
       url: "/api/v3/rooms/room-warn/members",
-      body: { memberId: "m-legacy", threadId: "t-legacy", botId: "legacy-bot", displayName: "Legacy", handle: "legacy" },
+      body: {
+        memberId: "m-legacy",
+        threadId: "t-legacy",
+        botId: "legacy-bot",
+        displayName: "Legacy",
+        handle: "legacy",
+      },
     });
     assert.equal(legacyAgain.state.status, 201, legacyAgain.state.body);
     assert.equal(warnings.filter((w) => String(w[0]).includes("non-canonical botId")).length, 1);
@@ -2305,20 +2733,32 @@ test("handleAddRoomMember warns once via logger for a non-canonical botId withou
   }
 });
 
-// ---------------------------------------------------------------------------
-// Wave 2 / Slice W2 — rooms, wakes, approvals resync, A2A SSRF, body ordering
-// ---------------------------------------------------------------------------
-
 test("P0-4 router: archived rooms are hidden unless includeArchived=1; posting returns 409 ROOM_ARCHIVED; handle conflicts map to 409", async () => {
   const { rt } = createRuntime();
   try {
-    assert.equal((await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "w2-keep" } })).state.status, 201);
-    assert.equal((await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "w2-arch" } })).state.status, 201);
-    assert.equal((await call(rt, { method: "DELETE", url: "/api/v3/rooms/w2-arch" })).state.status, 200);
+    assert.equal(
+      (await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "w2-keep" } })).state
+        .status,
+      201,
+    );
+    assert.equal(
+      (await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "w2-arch" } })).state
+        .status,
+      201,
+    );
+    assert.equal(
+      (await call(rt, { method: "DELETE", url: "/api/v3/rooms/w2-arch" })).state.status,
+      200,
+    );
 
     const listDefault = (await call(rt, { method: "GET", url: "/api/v3/rooms" })).json();
-    assert.deepEqual(listDefault.rooms.map((r) => r.roomId), ["w2-keep"]);
-    const listAll = (await call(rt, { method: "GET", url: "/api/v3/rooms?includeArchived=1" })).json();
+    assert.deepEqual(
+      listDefault.rooms.map((r) => r.roomId),
+      ["w2-keep"],
+    );
+    const listAll = (
+      await call(rt, { method: "GET", url: "/api/v3/rooms?includeArchived=1" })
+    ).json();
     assert.deepEqual(listAll.rooms.map((r) => r.roomId).sort(), ["w2-arch", "w2-keep"]);
 
     const posted = await call(rt, {
@@ -2335,23 +2775,44 @@ test("P0-4 router: archived rooms are hidden unless includeArchived=1; posting r
     const first = await call(rt, {
       method: "POST",
       url: "/api/v3/rooms/w2-keep/members",
-      body: { memberId: "m-one", threadId: "t1", botId: "bot:one", displayName: "One", handle: "dup" },
+      body: {
+        memberId: "m-one",
+        threadId: "t1",
+        botId: "bot:one",
+        displayName: "One",
+        handle: "dup",
+      },
     });
     assert.equal(first.state.status, 201, first.state.body);
     const conflict = await call(rt, {
       method: "POST",
       url: "/api/v3/rooms/w2-keep/members",
-      body: { memberId: "m-two", threadId: "t2", botId: "bot:two", displayName: "Two", handle: "dup" },
+      body: {
+        memberId: "m-two",
+        threadId: "t2",
+        botId: "bot:two",
+        displayName: "Two",
+        handle: "dup",
+      },
     });
     assert.equal(conflict.state.status, 409, conflict.state.body);
     assert.equal(conflict.json().code, "HANDLE_CONFLICT");
 
-    const removed = await call(rt, { method: "DELETE", url: "/api/v3/rooms/w2-keep/members/m-one" });
+    const removed = await call(rt, {
+      method: "DELETE",
+      url: "/api/v3/rooms/w2-keep/members/m-one",
+    });
     assert.equal(removed.state.status, 200, removed.state.body);
     const reused = await call(rt, {
       method: "POST",
       url: "/api/v3/rooms/w2-keep/members",
-      body: { memberId: "m-two", threadId: "t2", botId: "bot:two", displayName: "Two", handle: "dup" },
+      body: {
+        memberId: "m-two",
+        threadId: "t2",
+        botId: "bot:two",
+        displayName: "Two",
+        handle: "dup",
+      },
     });
     assert.equal(reused.state.status, 201, reused.state.body);
   } finally {
@@ -2361,7 +2822,9 @@ test("P0-4 router: archived rooms are hidden unless includeArchived=1; posting r
 
 test("P0-4 router: GET /rooms/:id exposes activeWakeups and recentWakeupOutcomes for replied/suppressed/failed drains", async () => {
   let releaseReply;
-  let replyGate = new Promise((resolve) => { releaseReply = resolve; });
+  let replyGate = new Promise((resolve) => {
+    releaseReply = resolve;
+  });
   const { rt } = createRuntime({
     executeRoomWakeup: async ({ member }) => {
       if (member.memberId === "m-reply") {
@@ -2374,7 +2837,11 @@ test("P0-4 router: GET /rooms/:id exposes activeWakeups and recentWakeupOutcomes
     },
   });
   try {
-    await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "w2-wake-state", maxAgentHops: 4 } });
+    await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms",
+      body: { roomId: "w2-wake-state", maxAgentHops: 4 },
+    });
     for (const [memberId, displayName, handle] of [
       ["m-reply", "Reply", "reply"],
       ["m-silent", "Silent", "silent"],
@@ -2383,7 +2850,13 @@ test("P0-4 router: GET /rooms/:id exposes activeWakeups and recentWakeupOutcomes
       const added = await call(rt, {
         method: "POST",
         url: "/api/v3/rooms/w2-wake-state/members",
-        body: { memberId, threadId: `t-${memberId}`, botId: `bot:${memberId}`, displayName, handle },
+        body: {
+          memberId,
+          threadId: `t-${memberId}`,
+          botId: `bot:${memberId}`,
+          displayName,
+          handle,
+        },
       });
       assert.equal(added.state.status, 201, added.state.body);
     }
@@ -2402,7 +2875,9 @@ test("P0-4 router: GET /rooms/:id exposes activeWakeups and recentWakeupOutcomes
 
     releaseReply();
     await rt.whenIdle();
-    const afterReply = (await call(rt, { method: "GET", url: "/api/v3/rooms/w2-wake-state" })).json();
+    const afterReply = (
+      await call(rt, { method: "GET", url: "/api/v3/rooms/w2-wake-state" })
+    ).json();
     assert.deepEqual(afterReply.activeWakeups, []);
     const replyOutcome = afterReply.recentWakeupOutcomes.find((o) => o.memberId === "m-reply");
     assert.equal(replyOutcome.status, "replied");
@@ -2414,13 +2889,26 @@ test("P0-4 router: GET /rooms/:id exposes activeWakeups and recentWakeupOutcomes
       body: { senderType: "human", senderName: "Alice", content: "@Silent anything to add?" },
     });
     await rt.whenIdle();
-    const afterSilent = (await call(rt, { method: "GET", url: "/api/v3/rooms/w2-wake-state" })).json();
-    const silentOutcome = afterSilent.recentWakeupOutcomes.filter((o) => o.memberId === "m-silent").pop();
+    const afterSilent = (
+      await call(rt, { method: "GET", url: "/api/v3/rooms/w2-wake-state" })
+    ).json();
+    const silentOutcome = afterSilent.recentWakeupOutcomes
+      .filter((o) => o.memberId === "m-silent")
+      .pop();
     assert.equal(silentOutcome.status, "suppressed");
     assert.equal(silentOutcome.reason, "no_reply_marker");
-    const messages = (await call(rt, { method: "GET", url: "/api/v3/rooms/w2-wake-state/messages" })).json().messages;
-    assert.equal(messages.some((m) => m.senderMemberId === "m-silent"), false, "NO_REPLY marker must never be posted");
-    assert.equal(messages.some((m) => String(m.content).includes("[[NO_REPLY]]")), false);
+    const messages = (
+      await call(rt, { method: "GET", url: "/api/v3/rooms/w2-wake-state/messages" })
+    ).json().messages;
+    assert.equal(
+      messages.some((m) => m.senderMemberId === "m-silent"),
+      false,
+      "NO_REPLY marker must never be posted",
+    );
+    assert.equal(
+      messages.some((m) => String(m.content).includes("[[NO_REPLY]]")),
+      false,
+    );
 
     await call(rt, {
       method: "POST",
@@ -2428,7 +2916,9 @@ test("P0-4 router: GET /rooms/:id exposes activeWakeups and recentWakeupOutcomes
       body: { senderType: "human", senderName: "Alice", content: "@Fail please run" },
     });
     await rt.whenIdle();
-    const afterFail = (await call(rt, { method: "GET", url: "/api/v3/rooms/w2-wake-state" })).json();
+    const afterFail = (
+      await call(rt, { method: "GET", url: "/api/v3/rooms/w2-wake-state" })
+    ).json();
     const failOutcome = afterFail.recentWakeupOutcomes.filter((o) => o.memberId === "m-fail").pop();
     assert.equal(failOutcome.status, "failed");
     assert.match(failOutcome.reason, /boom/);
@@ -2442,7 +2932,9 @@ test("P0-4 router: GET /rooms/:id exposes activeWakeups and recentWakeupOutcomes
 test("P0-4 router: deferred room wakeup promoted after a busy run is drained automatically (no permanent deadlock)", async () => {
   const started = [];
   let releaseFirst;
-  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  const firstGate = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
   const { rt } = createRuntime({
     executeRoomWakeup: async ({ member, message }) => {
       started.push({ memberId: member.memberId, content: message?.content ?? "" });
@@ -2451,11 +2943,21 @@ test("P0-4 router: deferred room wakeup promoted after a busy run is drained aut
     },
   });
   try {
-    await call(rt, { method: "POST", url: "/api/v3/rooms", body: { roomId: "w2-busy", maxAgentHops: 4 } });
+    await call(rt, {
+      method: "POST",
+      url: "/api/v3/rooms",
+      body: { roomId: "w2-busy", maxAgentHops: 4 },
+    });
     await call(rt, {
       method: "POST",
       url: "/api/v3/rooms/w2-busy/members",
-      body: { memberId: "m-busy", threadId: "t-busy", botId: "bot:busy", displayName: "Busy", handle: "busy" },
+      body: {
+        memberId: "m-busy",
+        threadId: "t-busy",
+        botId: "bot:busy",
+        displayName: "Busy",
+        handle: "busy",
+      },
     });
     const first = await call(rt, {
       method: "POST",
@@ -2479,13 +2981,26 @@ test("P0-4 router: deferred room wakeup promoted after a busy run is drained aut
 
     releaseFirst();
     await rt.whenIdle();
-    assert.equal(started.length, 2, "promoted deferred wakeup must be drained after the busy run releases");
+    assert.equal(
+      started.length,
+      2,
+      "promoted deferred wakeup must be drained after the busy run releases",
+    );
     assert.match(started[1].content, /second job while busy/);
-    const runs = rt.store.db.prepare("SELECT status FROM bot_runs ORDER BY created_at_ms ASC").all();
+    const runs = rt.store.db
+      .prepare("SELECT status FROM bot_runs ORDER BY created_at_ms ASC")
+      .all();
     assert.equal(runs.length, 2);
-    assert.ok(runs.every((r) => r.status === "succeeded"), JSON.stringify(runs));
-    const outcomes = (await call(rt, { method: "GET", url: "/api/v3/rooms/w2-busy" })).json().recentWakeupOutcomes;
-    assert.equal(outcomes.filter((o) => o.memberId === "m-busy" && o.status === "replied").length, 2);
+    assert.ok(
+      runs.every((r) => r.status === "succeeded"),
+      JSON.stringify(runs),
+    );
+    const outcomes = (await call(rt, { method: "GET", url: "/api/v3/rooms/w2-busy" })).json()
+      .recentWakeupOutcomes;
+    assert.equal(
+      outcomes.filter((o) => o.memberId === "m-busy" && o.status === "replied").length,
+      2,
+    );
   } finally {
     rt.close();
   }
@@ -2510,8 +3025,12 @@ test("P0-4 router: maintenance pass times out orphaned queued runs but leaves fr
       )
       .run(fresh, fresh);
     rt.runMaintenancePass();
-    const stale = rt.store.db.prepare("SELECT status FROM bot_runs WHERE run_id = 'run-stale-queued'").get();
-    const freshRow = rt.store.db.prepare("SELECT status FROM bot_runs WHERE run_id = 'run-fresh-queued'").get();
+    const stale = rt.store.db
+      .prepare("SELECT status FROM bot_runs WHERE run_id = 'run-stale-queued'")
+      .get();
+    const freshRow = rt.store.db
+      .prepare("SELECT status FROM bot_runs WHERE run_id = 'run-fresh-queued'")
+      .get();
     assert.equal(stale.status, "timed_out");
     assert.equal(freshRow.status, "queued");
   } finally {
@@ -2530,7 +3049,11 @@ function parseSseFrames(text) {
     }
     if (dataLines.length === 0) continue;
     let data = null;
-    try { data = JSON.parse(dataLines.join("\n")); } catch { data = null; }
+    try {
+      data = JSON.parse(dataLines.join("\n"));
+    } catch {
+      data = null;
+    }
     frames.push({ event, data });
   }
   return frames;
@@ -2563,15 +3086,26 @@ test("P1-5 approvals SSE sends event: resync snapshot on first connect and recon
 
     const r1 = mockSseRes();
     const url1 = "/api/v3/approvals/stream?sessionKey=sess%3Aresync";
-    await rt.handleRequest(mockReq({ method: "GET", url: url1 }), r1, new URL(url1, "http://w9.local"));
+    await rt.handleRequest(
+      mockReq({ method: "GET", url: url1 }),
+      r1,
+      new URL(url1, "http://w9.local"),
+    );
     assert.equal(r1.state.status, 200);
     const frames1 = parseSseFrames(r1.state.body);
     const resync1 = frames1.find((f) => f.event === "resync");
     assert.ok(resync1, "first connect must emit event: resync");
     assert.equal(resync1.data.sessionKey, "sess:resync");
-    assert.deepEqual(resync1.data.approvals.map((a) => a.approvalId).sort(), [a1.approvalId, a2.approvalId].sort());
+    assert.deepEqual(
+      resync1.data.approvals.map((a) => a.approvalId).sort(),
+      [a1.approvalId, a2.approvalId].sort(),
+    );
     assert.equal(resync1.data.count, 2);
-    assert.equal(frames1.filter((f) => f.event === "session.approval").length, 0, "snapshot replaces legacy replay duplicates");
+    assert.equal(
+      frames1.filter((f) => f.event === "session.approval").length,
+      0,
+      "snapshot replaces legacy replay duplicates",
+    );
 
     // Another client resolves a1 while r1 is connected: live increment arrives.
     rt.approvals.decideApproval({
@@ -2587,11 +3121,18 @@ test("P1-5 approvals SSE sends event: resync snapshot on first connect and recon
 
     // Reconnect: resync snapshot must contain only a2 (no zombie a1 card).
     const r2 = mockSseRes();
-    await rt.handleRequest(mockReq({ method: "GET", url: url1 }), r2, new URL(url1, "http://w9.local"));
+    await rt.handleRequest(
+      mockReq({ method: "GET", url: url1 }),
+      r2,
+      new URL(url1, "http://w9.local"),
+    );
     const frames2 = parseSseFrames(r2.state.body);
     const resync2 = frames2.find((f) => f.event === "resync");
     assert.ok(resync2, "reconnect must emit event: resync again");
-    assert.deepEqual(resync2.data.approvals.map((a) => a.approvalId), [a2.approvalId]);
+    assert.deepEqual(
+      resync2.data.approvals.map((a) => a.approvalId),
+      [a2.approvalId],
+    );
     assert.equal(resync2.data.count, 1);
 
     r1.destroy();
@@ -2619,10 +3160,14 @@ test("P1-5 handleListApprovals caps results at LIMIT 200", async () => {
       });
       assert.equal(approval.state.status, 201, approval.state.body);
     }
-    const listed = (await call(rt, { method: "GET", url: "/api/v3/approvals?status=pending" })).json();
+    const listed = (
+      await call(rt, { method: "GET", url: "/api/v3/approvals?status=pending" })
+    ).json();
     assert.equal(listed.approvals.length, 200);
     assert.equal(listed.count, 200);
-    const bySession = (await call(rt, { method: "GET", url: "/api/v3/approvals?sessionKey=sess%3Acap" })).json();
+    const bySession = (
+      await call(rt, { method: "GET", url: "/api/v3/approvals?sessionKey=sess%3Acap" })
+    ).json();
     assert.equal(bySession.approvals.length, 200);
     assert.equal(bySession.count, 200);
   } finally {
@@ -2737,7 +3282,11 @@ test("CW-06 router: listRoomMessages short-circuits SQLite query when afterSeq >
       lastSeq: 1,
       hasMore: false,
     });
-    assert.equal(messageSelectCount, 0, "should skip group_room_messages query when afterSeq >= room.lastSeq");
+    assert.equal(
+      messageSelectCount,
+      0,
+      "should skip group_room_messages query when afterSeq >= room.lastSeq",
+    );
 
     const behind = await call(rt, {
       method: "GET",
@@ -2746,7 +3295,11 @@ test("CW-06 router: listRoomMessages short-circuits SQLite query when afterSeq >
     assert.equal(behind.state.status, 200, behind.state.body);
     assert.equal(behind.json().count, 1);
     assert.equal(behind.json().messages[0].content, "hello cw06");
-    assert.equal(messageSelectCount, 1, "should query group_room_messages when afterSeq < room.lastSeq");
+    assert.equal(
+      messageSelectCount,
+      1,
+      "should query group_room_messages when afterSeq < room.lastSeq",
+    );
   } finally {
     rt.close();
   }

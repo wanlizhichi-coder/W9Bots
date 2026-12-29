@@ -44,7 +44,8 @@ function createResizeDrag<T extends HTMLElement>() {
       active.target.ownerDocument.documentElement.dataset.t3PanelsSwapped === "true" &&
       Boolean(active.target.closest('[data-preview-panel-mode="inline"]'));
     const delta =
-      (active.pendingX - active.startX) * ((active.session.edge === "left") !== isSwappedInline ? -1 : 1);
+      (active.pendingX - active.startX) *
+      ((active.session.edge === "left") !== isSwappedInline ? -1 : 1);
     if (Math.abs(delta) > 2) active.moved = true;
     const rawWidth = active.session.width + delta;
     active.width = active.session.resize(clampToBounds(rawWidth, active.session.bounds), rawWidth);

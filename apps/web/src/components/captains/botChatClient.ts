@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 export interface FastBotModelOption {
   readonly id: string;
   readonly label: string;
@@ -233,7 +234,13 @@ export interface GatewayBotUpdatedEvent {
     | "reconnected"
     | "read"
     | "stream-status";
-  readonly eventKind?: "completed" | "attention" | "failed" | "interrupted" | "timeout" | "cancelled";
+  readonly eventKind?:
+    | "completed"
+    | "attention"
+    | "failed"
+    | "interrupted"
+    | "timeout"
+    | "cancelled";
   readonly quiet?: boolean;
   readonly streaming?: boolean;
   readonly message?: BotChatMessage | null;
@@ -394,7 +401,7 @@ export async function updateBotChatSettings(
   return data.bot;
 }
 
-export async function appendBotChatEvent(
+async function appendBotChatEvent(
   botKey: string,
   payload:
     | {
@@ -434,7 +441,9 @@ export async function persistBotActionPatchWithRetry(
     try {
       const bot = await appendBotChatEvent(botKey, payload);
       if (bot) return true;
-    } catch { /* retry below */ }
+    } catch {
+      /* retry below */
+    }
     if (attempt < delays.length - 1) {
       await new Promise((resolve) => globalThis.setTimeout(resolve, delays[attempt]));
     }
@@ -507,7 +516,8 @@ export async function fetchBotSubagents(botKey: string): Promise<{
     const activeCount =
       typeof data.activeCount === "number"
         ? data.activeCount
-        : subagents.filter((item) => item.status === "starting" || item.status === "running").length;
+        : subagents.filter((item) => item.status === "starting" || item.status === "running")
+            .length;
     return { subagents, activeCount };
   } catch {
     return { subagents: [], activeCount: 0 };
@@ -582,10 +592,9 @@ export async function cancelBotSubagent(
 
 export async function cancelBotChatStream(botKey: string): Promise<boolean> {
   try {
-    const { response } = await fetchWithFallback(
-      `/api/bots/${encodeURIComponent(botKey)}/cancel`,
-      { method: "POST" },
-    );
+    const { response } = await fetchWithFallback(`/api/bots/${encodeURIComponent(botKey)}/cancel`, {
+      method: "POST",
+    });
     return response.ok;
   } catch {
     return false;
@@ -613,9 +622,10 @@ export async function claimBotPendingAction(botKey: string, actionId: string): P
     // Any non-2xx response (including 404/405 from a Gateway without the route) means the
     // caller could NOT prove exclusive ownership, so never dispatch — fail closed.
     if (!response.ok) return false;
-    const data = (await response.json().catch(() => null)) as
-      | { ok?: unknown; claimed?: unknown }
-      | null;
+    const data = (await response.json().catch(() => null)) as {
+      ok?: unknown;
+      claimed?: unknown;
+    } | null;
     if (!data || data.ok === false) return false;
     return data.claimed === true;
   } catch {
@@ -627,7 +637,13 @@ export async function claimBotPendingAction(botKey: string, actionId: string): P
  * Display model for a Bot action chip/card. Pure so both `BotChatView.tsx` and unit tests
  * consume the exact same wording and linkability rules.
  */
-export type BotActionChipTone = "pending" | "dispatched" | "attention" | "error" | "done" | "cancelled";
+export type BotActionChipTone =
+  | "pending"
+  | "dispatched"
+  | "attention"
+  | "error"
+  | "done"
+  | "cancelled";
 
 export interface BotActionChipView {
   readonly label: string;
@@ -685,7 +701,12 @@ export function describeBotActionChip(action: BotChatAction): BotActionChipView 
         clickable: false,
       };
     }
-    return { label: safeTitle, statusText: "正在交由主线程派发…", tone: "pending", clickable: false };
+    return {
+      label: safeTitle,
+      statusText: "正在交由主线程派发…",
+      tone: "pending",
+      clickable: false,
+    };
   }
 
   const canOpen = Boolean(action.linkedThreadId && action.linkedEnvironmentId);
@@ -712,12 +733,20 @@ export function describeBotActionChip(action: BotChatAction): BotActionChipView 
   return { label: safeTitle, statusText: "派发中…", tone: "pending", clickable: canOpen };
 }
 
-export async function markBotChatRead(botKey: string, lastReadMessageId?: string): Promise<boolean> {
+export async function markBotChatRead(
+  botKey: string,
+  lastReadMessageId?: string,
+): Promise<boolean> {
   try {
     const body = lastReadMessageId ? JSON.stringify({ lastReadMessageId }) : undefined;
-    const { response } = await fetchWithFallback(`/api/bots/${encodeURIComponent(botKey)}/read`, { method: "POST", ...(body ? { body, headers: { "Content-Type": "application/json" } } : {}) });
+    const { response } = await fetchWithFallback(`/api/bots/${encodeURIComponent(botKey)}/read`, {
+      method: "POST",
+      ...(body ? { body, headers: { "Content-Type": "application/json" } } : {}),
+    });
     return response.ok;
-  } catch { return false; }
+  } catch {
+    return false;
+  }
 }
 
 export async function fetchBotsUnreadSummary(): Promise<ReadonlyArray<BotUnreadSummaryEntry> | null> {
@@ -910,8 +939,7 @@ function startGatewayEventLoop(): void {
   let backoffMs = 1500;
   let immediateReconnect = false;
   let lastByteAtMs = Date.now();
-  let wasHidden =
-    typeof document !== "undefined" && document.visibilityState === "hidden";
+  let wasHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
 
   const triggerWakeReconnect = () => {
     if (ctrl.signal.aborted) return;

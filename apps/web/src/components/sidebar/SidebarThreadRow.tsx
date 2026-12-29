@@ -872,7 +872,10 @@ export function ThreadTopStatusLabel(props: {
         ? (thread.latestRun?.completedAt ?? null)
         : null;
   return (
-    <span data-t3-thread-status={topStatus.icon} className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}>
+    <span
+      data-t3-thread-status={topStatus.icon}
+      className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}
+    >
       <TopStatusIcon icon={topStatus.icon} />
       {/* Not a live region: a collapsed sidebar is inert, so
           BackgroundThreadAnnouncer and the open thread's
@@ -1134,12 +1137,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     : null;
 
   const isBotGroupThread = thread.group?.id.startsWith("captain-") === true;
-  const resolvedRowStatus = resolveSidebarThreadStatus(
-    thread,
-    lastVisitedAt,
-    props.wokeAt,
-    gt,
-  );
+  const resolvedRowStatus = resolveSidebarThreadStatus(thread, lastVisitedAt, props.wokeAt, gt);
   const { isUnread, status, isWoke } = resolvedRowStatus;
   const topStatus = isBotGroupThread ? null : resolvedRowStatus.topStatus;
   const shouldRecede = shouldRecedeThreadListRow({
@@ -2068,7 +2066,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       <PendingSyncLabel />
                     </span>
                   ) : variantAction === "unsnooze" && props.snoozedUntil !== null ? (
-                    <span data-t3-thread-status="snooze" className="inline-flex items-center gap-1 text-xs text-info-foreground tabular-nums">
+                    <span
+                      data-t3-thread-status="snooze"
+                      className="inline-flex items-center gap-1 text-xs text-info-foreground tabular-nums"
+                    >
                       {/* The clock tells a wake time from an age at a glance. */}
                       <AlarmClockIcon aria-hidden className="size-3" />
                       <SnoozeWakeLabel snoozedUntil={props.snoozedUntil} />
@@ -2180,6 +2181,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                         render={
                           <button
                             type="button"
+                            // oxlint-disable-next-line t3code/no-untranslated-copy -- W9 Chinese quick snooze button label
                             aria-label="无限期待处理"
                             onClick={(e) => {
                               e.preventDefault();
@@ -2191,6 +2193,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                             className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
                           />
                         }
+                        // oxlint-disable-next-line t3code/no-untranslated-copy -- W9 Chinese quick snooze tooltip label
                         label="无限期待处理"
                       >
                         <svg
@@ -2387,6 +2390,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                         render={
                           <button
                             type="button"
+                            // oxlint-disable-next-line t3code/no-untranslated-copy -- W9 Chinese quick snooze button label
                             aria-label="无限期待处理"
                             onClick={(e) => {
                               e.preventDefault();
@@ -2398,6 +2402,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                             className="-mr-1 inline-flex h-full cursor-pointer items-center gap-0.5 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
                           />
                         }
+                        // oxlint-disable-next-line t3code/no-untranslated-copy -- W9 Chinese quick snooze tooltip label
                         label="无限期待处理"
                       >
                         <svg

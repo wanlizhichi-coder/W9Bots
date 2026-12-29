@@ -1,82 +1,34 @@
+/* oxlint-disable t3code/no-polling-loop-in-tests, t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
 /**
  * Gateway server tests — streaming shard: chat + SSE streaming: preemption/cancel, first-token/idle/total timeouts, reasoning deltas, SSE batching and error bubbles.
  *
  * Split from the former single server.test.mjs so node --test runs the shards in parallel;
  * shared imports and helpers live in _helpers/serverTestHarness.mjs.
  */
-import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import http from "node:http";
-import os from "node:os";
-import path from "node:path";
-import test from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeTest from "node:test";
 
 import {
   createGatewayServer,
-  FAST_TOOLS,
-  isAllowedLegacyOrigin,
-  isDisallowedModel,
-  buildSystemPrompt,
-  buildProactiveFallbackText,
-  normalizeReasoningEffort,
-  modelSupportsTools,
-  reconcileOrphanedSubagents,
-  classifyWorkerReadError,
   insertAssistantMessageForTurn,
-  detectImageMimeFromMagic,
-  summarizeOpenWorkerWaitsForPrompt,
   broadcastGatewayEventTo,
   sseWrite,
-  shouldAttachFastTools,
-  truncateHeadTail,
-  extractWakeupMessageText,
-  normalizeRoomWakeupUsage,
   MAX_EVENT_SUBSCRIBERS,
-  MAX_EXPIRED_DISPATCHED_RECONCILE_PER_TICK,
-  createTimestampedLogger,
-  redactBotForOutput,
   classifyUpstream400,
   formatUpstreamErrorDetail,
-  createBotFileCache,
-  createGatewayMetricsTracker,
-  collectAbnormalBotsSummary,
-  syncLegacyMemoryToV3Facts,
-  addUnifiedMemoryFact,
-  removeUnifiedMemoryFact,
-  getUnifiedMemoryForPrompt,
-  detectUnfulfilledToolPromise,
-  AUTO_SETTLE_MAX_RETRIES,
-  AUTO_SETTLE_RETRY_BACKOFF_MS,
-  planAutoSettleRetry,
-  nextAutoSettleRetryState,
-  createT3McpClient,
-  createT3CliBridge,
-  ensureBotAutoSettleState,
-  evaluateAutoSettleEligibility,
-  inspectThreadReadForProactiveReport,
-  normalizeProactiveEventKind,
-  normalizeT3CliThreadShowPayload,
-  parseBotKey,
-  pickLatestRunDeterministic,
-  resolveT3ThreadModelConfig,
-  upsertDispatchedWorker,
-  buildRemoteShellCommand,
-  buildSubagentCommandSpec,
-  createSubagentManager,
-  extractSubagentOutput,
-  buildSubagentLocalPath,
-  truncateUtf8Tail,
-  reapOrphanedSubagentProcess,
-  waitForCondition,
-  TINY_PNG_DATA_URL,
-  tmpDir,
-  registerDispatchedWorker,
-  ctxHasDisablePair,
-  findBotJsonPath,
-  patchBotJson,
-  getTrackedWorker,
   notifyFailedWorker,
 } from "./_helpers/serverTestHarness.mjs";
+
+const assert = NodeAssert.default;
+const fs = NodeFSP;
+const http = NodeHttp;
+const os = NodeOS;
+const path = NodePath;
+const test = NodeTest.default;
 
 test("Preempted chat stream persists an interrupted notice; client disconnect keeps upstream alive, persists + broadcasts via /api/events; explicit /cancel aborts", async () => {
   const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-preempt-"));
@@ -118,7 +70,9 @@ test("Preempted chat stream persists an interrupted notice; client disconnect ke
           res,
           release: (text) => {
             if (!res.writableEnded) {
-              res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: [DONE]\n\n`);
+              res.end(
+                `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: [DONE]\n\n`,
+              );
             }
           },
         };
@@ -129,12 +83,16 @@ test("Preempted chat stream persists an interrupted notice; client disconnect ke
         for (const resolve of heldWaiters.get(lastUserText) || []) resolve(entry);
         heldWaiters.delete(lastUserText);
         if (lastUserText === "HOLD_CANCEL_PARTIAL") {
-          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "已生成的一半" } }] })}\n\n`);
+          res.write(
+            `data: ${JSON.stringify({ choices: [{ delta: { content: "已生成的一半" } }] })}\n\n`,
+          );
         }
         return;
       }
       res.writeHead(200, { "Content-Type": "text/event-stream" });
-      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "第二条回复正常" } }] })}\n\ndata: [DONE]\n\n`);
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "第二条回复正常" } }] })}\n\ndata: [DONE]\n\n`,
+      );
     });
   });
   await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
@@ -172,7 +130,6 @@ test("Preempted chat stream persists an interrupted notice; client disconnect ke
     })();
     await waitFor(() => eventsBuf.includes("event: ready"));
 
-    // ---- Phase 1: new message preempts an in-flight stream while awaiting the model ----
     const botKey1 = "bot-preempt-1";
     const encoded1 = encodeURIComponent(botKey1);
     const p1 = fetch(`${base}/api/bots/${encoded1}/chat`, {
@@ -200,22 +157,32 @@ test("Preempted chat stream persists an interrupted notice; client disconnect ke
     assert.equal(done1.message.content, NOTICE);
 
     const botState1 = await fetch(`${base}/api/bots/${encoded1}`).then((r) => r.json());
-    const noticeMsg = botState1.bot.messages.find((m) => m.role === "assistant" && m.interrupted === true);
+    const noticeMsg = botState1.bot.messages.find(
+      (m) => m.role === "assistant" && m.interrupted === true,
+    );
     assert.ok(noticeMsg, "preempted empty stream must persist an assistant interrupted notice");
     assert.equal(noticeMsg.content, NOTICE);
-    const finalReply = botState1.bot.messages.find((m) => m.role === "assistant" && m.content.includes("第二条回复正常"));
+    const finalReply = botState1.bot.messages.find(
+      (m) => m.role === "assistant" && m.content.includes("第二条回复正常"),
+    );
     assert.ok(finalReply, "second reply must be persisted normally");
     const userMsgs = botState1.bot.messages.filter((m) => m.role === "user");
-    assert.deepEqual(userMsgs.map((m) => m.content), ["HOLD_PREEMPT", "正常第二轮提问"]);
+    assert.deepEqual(
+      userMsgs.map((m) => m.content),
+      ["HOLD_PREEMPT", "正常第二轮提问"],
+    );
 
     assert.ok(
       broadcastEvents.some(
-        (e) => e.event === "bot_updated" && e.payload?.kind === "chat" && e.payload.message?.interrupted === true && e.payload.message?.content === NOTICE,
+        (e) =>
+          e.event === "bot_updated" &&
+          e.payload?.kind === "chat" &&
+          e.payload.message?.interrupted === true &&
+          e.payload.message?.content === NOTICE,
       ),
       "preempted notice must be broadcast via bot_updated",
     );
 
-    // ---- Phase 2: client disconnect must NOT abort upstream; reply still completes, persists + broadcasts ----
     const botKey2 = "bot-preempt-disconnect";
     const encoded2 = encodeURIComponent(botKey2);
     const ac = new AbortController();
@@ -229,9 +196,17 @@ test("Preempted chat stream persists an interrupted notice; client disconnect ke
     ac.abort(); // client disconnects mid-stream (tab switch / network drop)
     await p3;
     await sleep(80);
-    assert.equal(upstreamAborted.includes("HOLD_DISCONNECT"), false, "client disconnect must NOT abort the upstream generation");
+    assert.equal(
+      upstreamAborted.includes("HOLD_DISCONNECT"),
+      false,
+      "client disconnect must NOT abort the upstream generation",
+    );
     const midState2 = await fetch(`${base}/api/bots/${encoded2}`).then((r) => r.json());
-    assert.equal(midState2.bot.messages.length, 1, "still generating: no assistant message before upstream finishes");
+    assert.equal(
+      midState2.bot.messages.length,
+      1,
+      "still generating: no assistant message before upstream finishes",
+    );
     assert.equal(midState2.bot.messages[0].role, "user");
     assert.equal(midState2.bot.messages[0].content, "HOLD_DISCONNECT");
 
@@ -239,23 +214,37 @@ test("Preempted chat stream persists an interrupted notice; client disconnect ke
     entry2.release("断连后仍完成的回复");
     const reply2Landed = await waitFor(async () => {
       const st = await fetch(`${base}/api/bots/${encoded2}`).then((r) => r.json());
-      return st.bot.messages.some((m) => m.role === "assistant" && m.content === "断连后仍完成的回复");
+      return st.bot.messages.some(
+        (m) => m.role === "assistant" && m.content === "断连后仍完成的回复",
+      );
     });
     assert.ok(reply2Landed, "reply generated after client disconnect must still be persisted");
     const botState2 = await fetch(`${base}/api/bots/${encoded2}`).then((r) => r.json());
     const reply2 = botState2.bot.messages.find((m) => m.role === "assistant");
     assert.equal(reply2.content, "断连后仍完成的回复");
-    assert.notEqual(reply2.interrupted, true, "completed reply after disconnect must not be flagged interrupted");
+    assert.notEqual(
+      reply2.interrupted,
+      true,
+      "completed reply after disconnect must not be flagged interrupted",
+    );
     assert.ok(
       broadcastEvents.some(
-        (e) => e.event === "bot_updated" && e.payload?.kind === "chat" && e.payload?.botKey === botKey2 && e.payload?.message?.content === "断连后仍完成的回复",
+        (e) =>
+          e.event === "bot_updated" &&
+          e.payload?.kind === "chat" &&
+          e.payload?.botKey === botKey2 &&
+          e.payload?.message?.content === "断连后仍完成的回复",
       ),
       "bot_updated with the assistant message must be broadcast after client disconnect",
     );
-    const eventsGotReply = await waitFor(() => eventsBuf.includes("bot_updated") && eventsBuf.includes("断连后仍完成的回复"));
-    assert.ok(eventsGotReply, "/api/events SSE subscribers must receive bot_updated with the finished message");
+    const eventsGotReply = await waitFor(
+      () => eventsBuf.includes("bot_updated") && eventsBuf.includes("断连后仍完成的回复"),
+    );
+    assert.ok(
+      eventsGotReply,
+      "/api/events SSE subscribers must receive bot_updated with the finished message",
+    );
 
-    // ---- Phase 3: explicit POST /api/bots/:botKey/cancel aborts upstream; empty text persists nothing ----
     const botKey3 = "bot-cancel-empty";
     const encoded3 = encodeURIComponent(botKey3);
     const p4 = fetch(`${base}/api/bots/${encoded3}/chat`, {
@@ -276,14 +265,17 @@ test("Preempted chat stream persists an interrupted notice; client disconnect ke
     const upstreamAbortedEmpty = await waitFor(() => upstreamAborted.includes("HOLD_CANCEL_EMPTY"));
     assert.ok(upstreamAbortedEmpty, "explicit cancel must abort the upstream request");
     const botState3 = await fetch(`${base}/api/bots/${encoded3}`).then((r) => r.json());
-    assert.equal(botState3.bot.messages.length, 1, "user-cancelled stream with no text and no actions must not persist a garbage assistant message");
+    assert.equal(
+      botState3.bot.messages.length,
+      1,
+      "user-cancelled stream with no text and no actions must not persist a garbage assistant message",
+    );
     assert.equal(botState3.bot.messages[0].role, "user");
     // Nothing in flight anymore -> cancelled:false
     const cancelRes2 = await fetch(`${base}/api/bots/${encoded3}/cancel`, { method: "POST" });
     assert.equal(cancelRes2.status, 200);
     assert.deepEqual(await cancelRes2.json(), { ok: true, cancelled: false });
 
-    // ---- Phase 4: explicit cancel after partial text persists interrupted:true with the partial text ----
     const botKey4 = "bot-cancel-partial";
     const encoded4 = encodeURIComponent(botKey4);
     const p5 = await fetch(`${base}/api/bots/${encoded4}/chat`, {
@@ -319,14 +311,21 @@ test("Preempted chat stream persists an interrupted notice; client disconnect ke
     assert.ok(partialMsg, "partial text must be persisted on user cancel");
     assert.equal(partialMsg.interrupted, true);
     assert.match(partialMsg.content, /已生成的一半/);
-    const upstreamAbortedPartial = await waitFor(() => upstreamAborted.includes("HOLD_CANCEL_PARTIAL"));
-    assert.ok(upstreamAbortedPartial, "explicit cancel after partial text must abort the upstream request");
+    const upstreamAbortedPartial = await waitFor(() =>
+      upstreamAborted.includes("HOLD_CANCEL_PARTIAL"),
+    );
+    assert.ok(
+      upstreamAbortedPartial,
+      "explicit cancel after partial text must abort the upstream request",
+    );
 
-    // ---- Phase 5: cancel on a bot with no in-flight stream -> cancelled:false with CORS ----
-    const cancelRes4 = await fetch(`${base}/api/bots/${encodeURIComponent("bot-never-started")}/cancel`, {
-      method: "POST",
-      headers: { Origin: "http://localhost:5173" },
-    });
+    const cancelRes4 = await fetch(
+      `${base}/api/bots/${encodeURIComponent("bot-never-started")}/cancel`,
+      {
+        method: "POST",
+        headers: { Origin: "http://localhost:5173" },
+      },
+    );
     assert.equal(cancelRes4.status, 200);
     assert.equal(cancelRes4.headers.get("access-control-allow-origin"), "http://localhost:5173");
     assert.equal(cancelRes4.headers.get("vary"), "Origin");
@@ -396,7 +395,9 @@ test("H1-4 chat enforces first-token, idle and total upstream timeouts with inte
             return;
           }
           try {
-            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `片${n}` } }] })}\n\n`);
+            res.write(
+              `data: ${JSON.stringify({ choices: [{ delta: { content: `片${n}` } }] })}\n\n`,
+            );
           } catch {
             clearInterval(iv);
           }
@@ -406,7 +407,9 @@ test("H1-4 chat enforces first-token, idle and total upstream timeouts with inte
         return;
       }
       res.writeHead(200, { "Content-Type": "text/event-stream" });
-      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }] })}\n\ndata: [DONE]\n\n`);
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }] })}\n\ndata: [DONE]\n\n`,
+      );
     });
   });
   await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
@@ -442,12 +445,15 @@ test("H1-4 chat enforces first-token, idle and total upstream timeouts with inte
     const r1 = await runChat("WAIT_FIRST", botKey1);
     assert.match(r1.sse, /event: error\ndata: \{[^\n]*"error":"模型响应超时，请稍后重试"/);
     assert.equal(r1.done.interrupted, true);
-    const TIMEOUT_FALLBACK = "⚠️ 请求失败：模型响应超时（等待首个响应超时）（请稍后重试或切换其他可用模型）";
+    const TIMEOUT_FALLBACK =
+      "⚠️ 请求失败：模型响应超时（等待首个响应超时）（请稍后重试或切换其他可用模型）";
     assert.equal(r1.done.message.content, TIMEOUT_FALLBACK);
     assert.equal(r1.done.message.meta?.error, true);
     assert.equal(r1.done.message.meta?.upstreamFailed, true);
     assert.equal(r1.done.message.meta?.timeoutKind, "first_token");
-    const state1 = await fetch(`${base}/api/bots/${encodeURIComponent(botKey1)}`).then((r) => r.json());
+    const state1 = await fetch(`${base}/api/bots/${encodeURIComponent(botKey1)}`).then((r) =>
+      r.json(),
+    );
     const persisted1 = state1.bot.messages.find((m) => m.role === "assistant");
     assert.ok(persisted1, "timeout error bubble must be persisted");
     assert.equal(persisted1.content, TIMEOUT_FALLBACK);
@@ -467,9 +473,18 @@ test("H1-4 chat enforces first-token, idle and total upstream timeouts with inte
       ),
       "timeout error bubble must be broadcast via bot_updated",
     );
-    assert.ok(await waitFor(() => upstreamAborted.includes("WAIT_FIRST")), "first-token timeout must abort upstream");
-    const cancel1 = await fetch(`${base}/api/bots/${encodeURIComponent(botKey1)}/cancel`, { method: "POST" }).then((r) => r.json());
-    assert.deepEqual(cancel1, { ok: true, cancelled: false }, "activeStreams entry must be cleared after timeout");
+    assert.ok(
+      await waitFor(() => upstreamAborted.includes("WAIT_FIRST")),
+      "first-token timeout must abort upstream",
+    );
+    const cancel1 = await fetch(`${base}/api/bots/${encodeURIComponent(botKey1)}/cancel`, {
+      method: "POST",
+    }).then((r) => r.json());
+    assert.deepEqual(
+      cancel1,
+      { ok: true, cancelled: false },
+      "activeStreams entry must be cleared after timeout",
+    );
 
     // 2) Idle timeout after a partial answer -> partial text kept, interrupted:true.
     const botKey2 = "bot-timeout-idle";
@@ -477,12 +492,19 @@ test("H1-4 chat enforces first-token, idle and total upstream timeouts with inte
     assert.match(r2.sse, /event: error\ndata: \{[^\n]*"error":"模型响应超时，请稍后重试"/);
     assert.equal(r2.done.interrupted, true);
     assert.equal(r2.done.message.content, "半截回答");
-    const state2 = await fetch(`${base}/api/bots/${encodeURIComponent(botKey2)}`).then((r) => r.json());
+    const state2 = await fetch(`${base}/api/bots/${encodeURIComponent(botKey2)}`).then((r) =>
+      r.json(),
+    );
     const persisted2 = state2.bot.messages.find((m) => m.role === "assistant");
     assert.equal(persisted2.content, "半截回答");
     assert.equal(persisted2.interrupted, true);
-    assert.ok(await waitFor(() => upstreamAborted.includes("STALL_AFTER_FIRST")), "idle timeout must abort upstream");
-    const cancel2 = await fetch(`${base}/api/bots/${encodeURIComponent(botKey2)}/cancel`, { method: "POST" }).then((r) => r.json());
+    assert.ok(
+      await waitFor(() => upstreamAborted.includes("STALL_AFTER_FIRST")),
+      "idle timeout must abort upstream",
+    );
+    const cancel2 = await fetch(`${base}/api/bots/${encodeURIComponent(botKey2)}/cancel`, {
+      method: "POST",
+    }).then((r) => r.json());
     assert.deepEqual(cancel2, { ok: true, cancelled: false });
 
     // 3) Total timeout while the stream keeps trickling (idle never fires).
@@ -493,9 +515,17 @@ test("H1-4 chat enforces first-token, idle and total upstream timeouts with inte
     assert.match(r3.sse, /event: error\ndata: \{[^\n]*"error":"模型响应超时，请稍后重试"/);
     assert.equal(r3.done.interrupted, true);
     assert.match(r3.done.message.content, /^片1/);
-    assert.ok(elapsedTotal >= 115, `total timeout should not fire before ~150ms (elapsed ${elapsedTotal}ms)`);
-    assert.ok(await waitFor(() => upstreamAborted.includes("TRICKLE")), "total timeout must abort upstream");
-    const cancel3 = await fetch(`${base}/api/bots/${encodeURIComponent(botKey3)}/cancel`, { method: "POST" }).then((r) => r.json());
+    assert.ok(
+      elapsedTotal >= 115,
+      `total timeout should not fire before ~150ms (elapsed ${elapsedTotal}ms)`,
+    );
+    assert.ok(
+      await waitFor(() => upstreamAborted.includes("TRICKLE")),
+      "total timeout must abort upstream",
+    );
+    const cancel3 = await fetch(`${base}/api/bots/${encodeURIComponent(botKey3)}/cancel`, {
+      method: "POST",
+    }).then((r) => r.json());
     assert.deepEqual(cancel3, { ok: true, cancelled: false });
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -521,14 +551,22 @@ test("I1 P1-1 reasoning/thinking deltas disarm the first-token timeout for long-
         }
         n += 1;
         if (n <= 4) {
-          res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: `思考${n}` } }] })}\n\n`);
+          res.write(
+            `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: `思考${n}` } }] })}\n\n`,
+          );
         } else if (n <= 8) {
-          res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning: `推理${n}` } }] })}\n\n`);
+          res.write(
+            `data: ${JSON.stringify({ choices: [{ delta: { reasoning: `推理${n}` } }] })}\n\n`,
+          );
         } else if (n <= 12) {
-          res.write(`data: ${JSON.stringify({ choices: [{ delta: { thinking: `思索${n}` } }] })}\n\n`);
+          res.write(
+            `data: ${JSON.stringify({ choices: [{ delta: { thinking: `思索${n}` } }] })}\n\n`,
+          );
         } else {
           clearInterval(iv);
-          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "最终答案" } }] })}\n\n`);
+          res.write(
+            `data: ${JSON.stringify({ choices: [{ delta: { content: "最终答案" } }] })}\n\n`,
+          );
           res.end("data: [DONE]\n\n");
         }
       }, 12);
@@ -563,7 +601,9 @@ test("I1 P1-1 reasoning/thinking deltas disarm the first-token timeout for long-
     assert.notEqual(done.interrupted, true, "reasoning deltas must prevent a first-token timeout");
     assert.equal(done.message.content, "最终答案");
     assert.doesNotMatch(sse, /模型响应超时/);
-    const bot = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}`).then((res) => res.json());
+    const bot = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}`).then((res) =>
+      res.json(),
+    );
     const persisted = bot.bot.messages.find((m2) => m2.role === "assistant");
     assert.equal(persisted.content, "最终答案");
     assert.notEqual(persisted.interrupted, true);
@@ -595,7 +635,10 @@ test("I1 P2-2 interrupted chat cancels pending tool actions instead of broadcast
                   {
                     index: 0,
                     id: "tc-i1-internal",
-                    function: { name: "search_history", arguments: JSON.stringify({ query: "日志" }) },
+                    function: {
+                      name: "search_history",
+                      arguments: JSON.stringify({ query: "日志" }),
+                    },
                   },
                   {
                     index: 1,
@@ -650,11 +693,17 @@ test("I1 P2-2 interrupted chat cancels pending tool actions instead of broadcast
     assert.equal(act.status, "cancelled");
     assert.equal(act.note, "对话已中断，未执行");
 
-    const actionFrames = [...sse.matchAll(/event: action\ndata: ([^\n]+)/g)].map((mm) => JSON.parse(mm[1]));
+    const actionFrames = [...sse.matchAll(/event: action\ndata: ([^\n]+)/g)].map((mm) =>
+      JSON.parse(mm[1]),
+    );
     assert.equal(actionFrames.length, 1);
     assert.equal(actionFrames[0].status, "cancelled");
     assert.equal(actionFrames[0].note, "对话已中断，未执行");
-    assert.equal(sse.includes('"status":"pending"'), false, "no pending action may be broadcast on an interrupted turn");
+    assert.equal(
+      sse.includes('"status":"pending"'),
+      false,
+      "no pending action may be broadcast on an interrupted turn",
+    );
 
     const bot = await fetch(`${base}/api/bots/${encoded}`).then((res) => res.json());
     const persisted = bot.bot.messages.find((msg) => msg.role === "assistant");
@@ -663,7 +712,9 @@ test("I1 P2-2 interrupted chat cancels pending tool actions instead of broadcast
     assert.equal(persisted.actions[0].note, "对话已中断，未执行");
 
     // A cancelled action can never be claimed as a still-pending one.
-    const claim = await fetch(`${base}/api/bots/${encoded}/actions/tc-i1-stall/claim`, { method: "POST" });
+    const claim = await fetch(`${base}/api/bots/${encoded}/actions/tc-i1-stall/claim`, {
+      method: "POST",
+    });
     assert.equal(claim.status, 200);
     const claimBody = await claim.json();
     assert.equal(claimBody.claimed, false);
@@ -684,7 +735,10 @@ test("I1 P2-3 preempted turn persists its assistant message before the newer use
     { id: "u2", role: "user", content: "2" },
   ];
   insertAssistantMessageForTurn(msgs, "u1", { id: "a1", role: "assistant", content: "1r" });
-  assert.deepEqual(msgs.map((m) => m.id), ["u1", "a1", "u2"]);
+  assert.deepEqual(
+    msgs.map((m) => m.id),
+    ["u1", "a1", "u2"],
+  );
 
   const msgsWithReply = [
     { id: "u1", role: "user" },
@@ -693,15 +747,24 @@ test("I1 P2-3 preempted turn persists its assistant message before the newer use
     { id: "a2", role: "assistant" },
   ];
   insertAssistantMessageForTurn(msgsWithReply, "u1", { id: "a1b", role: "assistant" });
-  assert.deepEqual(msgsWithReply.map((m) => m.id), ["u1", "a1", "a1b", "u2", "a2"]);
+  assert.deepEqual(
+    msgsWithReply.map((m) => m.id),
+    ["u1", "a1", "a1b", "u2", "a2"],
+  );
 
   const noNewer = [{ id: "u1", role: "user" }];
   insertAssistantMessageForTurn(noNewer, "u1", { id: "a1", role: "assistant" });
-  assert.deepEqual(noNewer.map((m) => m.id), ["u1", "a1"]);
+  assert.deepEqual(
+    noNewer.map((m) => m.id),
+    ["u1", "a1"],
+  );
 
   const unknownUser = [{ id: "ux", role: "user" }];
   insertAssistantMessageForTurn(unknownUser, "missing", { id: "a1", role: "assistant" });
-  assert.deepEqual(unknownUser.map((m) => m.id), ["ux", "a1"]);
+  assert.deepEqual(
+    unknownUser.map((m) => m.id),
+    ["ux", "a1"],
+  );
 
   // Integration: first turn is still awaiting its baseline read when the second user message
   // arrives; the first turn's assistant message must land BEFORE the second user message.
@@ -741,7 +804,9 @@ test("I1 P2-3 preempted turn persists its assistant message before the newer use
         res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
         return;
       }
-      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "新消息的正常回复" } }] })}\n\ndata: [DONE]\n\n`);
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "新消息的正常回复" } }] })}\n\ndata: [DONE]\n\n`,
+      );
     });
   });
   await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
@@ -801,17 +866,35 @@ test("I1 P2-3 preempted turn persists its assistant message before the newer use
 
     const state = await fetch(`${base}/api/bots/${encoded}`).then((r) => r.json());
     const msgsPersisted = state.bot.messages;
-    const idxUser1 = msgsPersisted.findIndex((m) => m.role === "user" && m.content.startsWith("OLD_TURN"));
+    const idxUser1 = msgsPersisted.findIndex(
+      (m) => m.role === "user" && m.content.startsWith("OLD_TURN"),
+    );
     const idxUser2 = msgsPersisted.findIndex((m) => m.role === "user" && m.content === "新消息");
     const idxAst1 = msgsPersisted.findIndex(
-      (m) => m.role === "assistant" && Array.isArray(m.actions) && m.actions.some((a) => a.id === "tc-i1-order"),
+      (m) =>
+        m.role === "assistant" &&
+        Array.isArray(m.actions) &&
+        m.actions.some((a) => a.id === "tc-i1-order"),
     );
-    const idxAst2 = msgsPersisted.findIndex((m) => m.role === "assistant" && String(m.content).includes("新消息的正常回复"));
+    const idxAst2 = msgsPersisted.findIndex(
+      (m) => m.role === "assistant" && String(m.content).includes("新消息的正常回复"),
+    );
     const shape = msgsPersisted.map((m) => `${m.role}:${String(m.content || "").slice(0, 8)}`);
-    assert.ok(idxUser1 >= 0 && idxUser2 > idxUser1, `unexpected user order: ${JSON.stringify(shape)}`);
-    assert.equal(idxAst1, idxUser1 + 1, `assistant1 must sit directly after user1: ${JSON.stringify(shape)}`);
+    assert.ok(
+      idxUser1 >= 0 && idxUser2 > idxUser1,
+      `unexpected user order: ${JSON.stringify(shape)}`,
+    );
+    assert.equal(
+      idxAst1,
+      idxUser1 + 1,
+      `assistant1 must sit directly after user1: ${JSON.stringify(shape)}`,
+    );
     assert.ok(idxAst1 < idxUser2, `assistant1 must precede user2: ${JSON.stringify(shape)}`);
-    assert.equal(idxAst2, idxUser2 + 1, `assistant2 must sit directly after user2: ${JSON.stringify(shape)}`);
+    assert.equal(
+      idxAst2,
+      idxUser2 + 1,
+      `assistant2 must sit directly after user2: ${JSON.stringify(shape)}`,
+    );
   } finally {
     releaseBaseline?.();
     await new Promise((resolve) => server.close(resolve));
@@ -849,7 +932,9 @@ test("J1 P2-2 empty delta heartbeat and thought/reasoning deltas disarm first-to
             res.write(`data: ${JSON.stringify({ choices: [{ delta: {} }] })}\n\n`);
           } else {
             clearInterval(iv);
-            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "心跳后答案" } }] })}\n\n`);
+            res.write(
+              `data: ${JSON.stringify({ choices: [{ delta: { content: "心跳后答案" } }] })}\n\n`,
+            );
             res.end("data: [DONE]\n\n");
           }
         }, 16);
@@ -876,7 +961,9 @@ test("J1 P2-2 empty delta heartbeat and thought/reasoning deltas disarm first-to
             res.write(`data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`);
           } else {
             clearInterval(iv);
-            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "最终答案" } }] })}\n\n`);
+            res.write(
+              `data: ${JSON.stringify({ choices: [{ delta: { content: "最终答案" } }] })}\n\n`,
+            );
             res.end("data: [DONE]\n\n");
           }
         }, 20);
@@ -891,13 +978,17 @@ test("J1 P2-2 empty delta heartbeat and thought/reasoning deltas disarm first-to
             clearInterval(iv);
             return;
           }
-          res.write(`data: ${JSON.stringify({ choices: [{ delta: { thought: "无限思考" } }] })}\n\n`);
+          res.write(
+            `data: ${JSON.stringify({ choices: [{ delta: { thought: "无限思考" } }] })}\n\n`,
+          );
         }, 16);
         iv.unref?.();
         res.on("close", () => clearInterval(iv));
         return;
       }
-      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }] })}\n\ndata: [DONE]\n\n`);
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }] })}\n\ndata: [DONE]\n\n`,
+      );
     });
   });
   await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
@@ -930,16 +1021,26 @@ test("J1 P2-2 empty delta heartbeat and thought/reasoning deltas disarm first-to
     // 1) Empty delta heartbeat keeps the stream alive past the first-token timeout.
     const hb = await runChat("HEARTBEAT", "bot-j1-heartbeat");
     assert.doesNotMatch(hb.sse, /模型响应超时/);
-    assert.notEqual(hb.done.interrupted, true, "empty delta heartbeats must disarm the first-token timeout");
+    assert.notEqual(
+      hb.done.interrupted,
+      true,
+      "empty delta heartbeats must disarm the first-token timeout",
+    );
     assert.equal(hb.done.message.content, "心跳后答案");
-    assert.ok(hb.elapsed >= 80, `heartbeat stream should run past firstToken (~96ms), got ${hb.elapsed}ms`);
+    assert.ok(
+      hb.elapsed >= 80,
+      `heartbeat stream should run past firstToken (~96ms), got ${hb.elapsed}ms`,
+    );
 
     // 2) Long thought/reasoning_text/reasoning_details deltas renew the total deadline past 170ms.
     const tl = await runChat("THOUGHT_LONG", "bot-j1-thought-long");
     assert.doesNotMatch(tl.sse, /模型响应超时/);
     assert.notEqual(tl.done.interrupted, true, "reasoning deltas must renew the total timeout");
     assert.equal(tl.done.message.content, "最终答案");
-    assert.ok(tl.elapsed >= 180, `reasoning stream should outlive the 170ms total timeout, got ${tl.elapsed}ms`);
+    assert.ok(
+      tl.elapsed >= 180,
+      `reasoning stream should outlive the 170ms total timeout, got ${tl.elapsed}ms`,
+    );
 
     // 3) Endless reasoning is still bounded by the hard cap (3x 170ms = 510ms).
     const tf = await runChat("THOUGHT_FOREVER", "bot-j1-thought-forever");
@@ -962,23 +1063,45 @@ test("J1 P2-5 reply of an evicted turn is inserted before newer user messages us
     { id: "a2", role: "assistant", createdAt: "2026-12-25T00:00:03.000Z" },
     { id: "u3", role: "user", createdAt: "2026-12-25T00:00:04.000Z" },
   ];
-  insertAssistantMessageForTurn(evicted, "u1", { id: "a1", role: "assistant" }, "2026-12-25T00:00:01.000Z");
-  assert.deepEqual(evicted.map((m) => m.id), ["a1", "u2", "a2", "u3"]);
+  insertAssistantMessageForTurn(
+    evicted,
+    "u1",
+    { id: "a1", role: "assistant" },
+    "2026-12-25T00:00:01.000Z",
+  );
+  assert.deepEqual(
+    evicted.map((m) => m.id),
+    ["a1", "u2", "a2", "u3"],
+  );
 
   // Insert lands right after the turn's own user message when it is still in the window.
   const ownTurnKept = [
     { id: "u2", role: "user", createdAt: "2026-12-25T00:00:02.000Z" },
     { id: "u3", role: "user", createdAt: "2026-12-25T00:00:04.000Z" },
   ];
-  insertAssistantMessageForTurn(ownTurnKept, "u1", { id: "a1", role: "assistant" }, "2026-12-25T00:00:02.000Z");
-  assert.deepEqual(ownTurnKept.map((m) => m.id), ["u2", "a1", "u3"]);
+  insertAssistantMessageForTurn(
+    ownTurnKept,
+    "u1",
+    { id: "a1", role: "assistant" },
+    "2026-12-25T00:00:02.000Z",
+  );
+  assert.deepEqual(
+    ownTurnKept.map((m) => m.id),
+    ["u2", "a1", "u3"],
+  );
 
   // Equal or older timestamps are not "newer": fall back to tail append.
-  const sameTimestamp = [
-    { id: "u2", role: "user", createdAt: "2026-12-25T00:00:02.000Z" },
-  ];
-  insertAssistantMessageForTurn(sameTimestamp, "u1", { id: "a1", role: "assistant" }, "2026-12-25T00:00:02.000Z");
-  assert.deepEqual(sameTimestamp.map((m) => m.id), ["u2", "a1"]);
+  const sameTimestamp = [{ id: "u2", role: "user", createdAt: "2026-12-25T00:00:02.000Z" }];
+  insertAssistantMessageForTurn(
+    sameTimestamp,
+    "u1",
+    { id: "a1", role: "assistant" },
+    "2026-12-25T00:00:02.000Z",
+  );
+  assert.deepEqual(
+    sameTimestamp.map((m) => m.id),
+    ["u2", "a1"],
+  );
 
   // Integration: 300-message window evicts the streaming turn's own user message (u1) while
   // a newer user message (u3) arrives; a1 must still land before u3, not at the tail.
@@ -994,7 +1117,9 @@ test("J1 P2-5 reply of an evicted turn is inserted before newer user messages us
     req.on("end", async () => {
       await upstreamGate;
       res.writeHead(200, { "Content-Type": "text/event-stream" });
-      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "第一轮答复" } }] })}\n\ndata: [DONE]\n\n`);
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "第一轮答复" } }] })}\n\ndata: [DONE]\n\n`,
+      );
     });
   });
   await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
@@ -1022,7 +1147,11 @@ test("J1 P2-5 reply of an evicted turn is inserted before newer user messages us
   await fs.mkdir(path.join(testDir, "bots"), { recursive: true });
   await fs.writeFile(
     botFile,
-    JSON.stringify({ botKey, name: "窗口测试", role: "助手", messages: seedMessages, dispatchedWorkers: [] }, null, 2),
+    JSON.stringify(
+      { botKey, name: "窗口测试", role: "助手", messages: seedMessages, dispatchedWorkers: [] },
+      null,
+      2,
+    ),
     "utf8",
   );
 
@@ -1049,14 +1178,26 @@ test("J1 P2-5 reply of an evicted turn is inserted before newer user messages us
       if (botNow.messages.some((m) => m.id === "u2")) break;
       await new Promise((r) => setTimeout(r, 10));
     }
-    assert.ok(botNow.messages.some((m) => m.id === "u2"), "u2 must be persisted before u3 arrives");
-    assert.equal(botNow.messages.some((m) => m.id === "u1"), false, "u1 must be evicted by the 300-message window");
+    assert.ok(
+      botNow.messages.some((m) => m.id === "u2"),
+      "u2 must be persisted before u3 arrives",
+    );
+    assert.equal(
+      botNow.messages.some((m) => m.id === "u1"),
+      false,
+      "u1 must be evicted by the 300-message window",
+    );
     const u2 = botNow.messages.find((m) => m.id === "u2");
     const u3CreatedAt = new Date(Date.parse(u2.createdAt) + 1000).toISOString();
     const u3Res = await fetch(`${base}/api/bots/${encoded}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: "u3", role: "user", content: "插队的新问题", createdAt: u3CreatedAt }),
+      body: JSON.stringify({
+        id: "u3",
+        role: "user",
+        content: "插队的新问题",
+        createdAt: u3CreatedAt,
+      }),
     });
     assert.equal(u3Res.status, 200);
 
@@ -1072,7 +1213,10 @@ test("J1 P2-5 reply of an evicted turn is inserted before newer user messages us
     const iU2 = ids.indexOf("u2");
     const iA1 = ids.indexOf(a1Id);
     const iU3 = ids.indexOf("u3");
-    assert.ok(iU2 !== -1 && iA1 !== -1 && iU3 !== -1, `u2/a1/u3 must all exist, tail=${ids.slice(-5).join(",")}`);
+    assert.ok(
+      iU2 !== -1 && iA1 !== -1 && iU3 !== -1,
+      `u2/a1/u3 must all exist, tail=${ids.slice(-5).join(",")}`,
+    );
     assert.ok(
       iU2 < iA1 && iA1 < iU3,
       `a1 must be inserted between u2 and u3 (got u2@${iU2}, a1@${iA1}, u3@${iU3})`,
@@ -1116,7 +1260,11 @@ test("K1 W1-F P2-3/P2-4 SSE subscriber cap returns 503 and slow subscribers (>1M
     },
   };
   const subscribers = new Set([slow, healthy]);
-  broadcastGatewayEventTo(subscribers, "bot_updated", { botKey: "k", kind: "stream-status", streaming: true });
+  broadcastGatewayEventTo(subscribers, "bot_updated", {
+    botKey: "k",
+    kind: "stream-status",
+    streaming: true,
+  });
   assert.equal(destroyedSlow, true);
   assert.equal(wroteSlow, false);
   assert.equal(subscribers.has(slow), false);
@@ -1266,7 +1414,9 @@ test("M1 P0-3 chat empty-promise guard: forced delegate_to_home_thread repair, h
         return;
       }
       const lastUser = (() => {
-        const users = (body.messages || []).filter((m) => m.role === "user" && typeof m.content === "string");
+        const users = (body.messages || []).filter(
+          (m) => m.role === "user" && typeof m.content === "string",
+        );
         return users.length > 0 ? users[users.length - 1].content : "";
       })();
       const text = lastUser.includes("日志")
@@ -1275,7 +1425,9 @@ test("M1 P0-3 chat empty-promise guard: forced delegate_to_home_thread repair, h
           ? "我先让后台处理一下，马上回来。"
           : "你好，我在呢。";
       res.writeHead(200, { "Content-Type": "text/event-stream" });
-      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: [DONE]\n\n`);
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: [DONE]\n\n`,
+      );
     });
   });
   await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
@@ -1311,20 +1463,26 @@ test("M1 P0-3 chat empty-promise guard: forced delegate_to_home_thread repair, h
     return res.text();
   };
   try {
-    // ---- 1) Repair succeeds → forced delegate_to_home_thread call routed into server dispatch ----
     const botKey = "env-m1guard:home-repair";
     const sse1 = await chat(botKey, "帮我查一下日志文件报错的原因");
     const done1 = parseDone(sse1);
     assert.equal(repairRequests.length, 1, "exactly one constrained repair request must be sent");
     const repairReq = repairRequests[0];
     assert.equal(repairReq.stream, false);
-    assert.deepEqual(repairReq.tool_choice, { type: "function", function: { name: "delegate_to_home_thread" } });
+    assert.deepEqual(repairReq.tool_choice, {
+      type: "function",
+      function: { name: "delegate_to_home_thread" },
+    });
     assert.equal(repairReq.tools.length, 1);
     assert.equal(repairReq.tools[0].function.name, "delegate_to_home_thread");
     assert.match(repairReq.messages[0].content, /派发纠正器/);
     assert.match(repairReq.messages[1].content, /帮我查一下日志文件报错的原因/);
 
-    assert.equal(sendCalls.length, 1, "the repaired call must flow through the normal server-side dispatch");
+    assert.equal(
+      sendCalls.length,
+      1,
+      "the repaired call must flow through the normal server-side dispatch",
+    );
     assert.equal(sendCalls[0].environmentId, "env-m1guard");
     assert.equal(sendCalls[0].threadId, "home-repair");
     assert.match(sendCalls[0].message, /帮我查一下日志文件报错的原因并定位修复/);
@@ -1337,38 +1495,62 @@ test("M1 P0-3 chat empty-promise guard: forced delegate_to_home_thread repair, h
     assert.equal(act1.repairedFromUnfulfilledPromise, true);
     assert.match(sse1, /event: action/);
 
-    const persisted = (await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}`).then((r) => r.json())).bot;
-    const ast = persisted.messages.find((m) => m.role === "assistant" && (m.actions || []).some((a) => a.id === "tc-repair-1"));
+    const persisted = (
+      await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}`).then((r) => r.json())
+    ).bot;
+    const ast = persisted.messages.find(
+      (m) => m.role === "assistant" && (m.actions || []).some((a) => a.id === "tc-repair-1"),
+    );
     assert.ok(ast, "repaired assistant message must be persisted");
     assert.equal(ast.actions[0].status, "dispatched");
     assert.ok(
-      persisted.dispatchedWorkers.some((w) => w.threadId === "home-repair" && w.isHomeThread === true),
+      persisted.dispatchedWorkers.some(
+        (w) => w.threadId === "home-repair" && w.isHomeThread === true,
+      ),
       "home-thread dispatch must register the tracked worker",
     );
 
-    // ---- 2) Repair fails → honest notice appended + unfulfilled intent counted ----
     repairMode = "fail";
     const sse2 = await chat(botKey, "帮我改一下代码并跑测试");
     const done2 = parseDone(sse2);
     assert.match(done2.message.content, /⚠️ 提示：刚才尚未触发后台派发，当前没有后台任务在执行/);
     assert.match(done2.message.content, /请再发一句「派后台执行」/);
-    assert.match(sse2, /刚才尚未触发后台派发/, "the honest notice must also be streamed to the client");
-    assert.equal((done2.message.actions || []).length, 0, "no fake action may be recorded on repair failure");
+    assert.match(
+      sse2,
+      /刚才尚未触发后台派发/,
+      "the honest notice must also be streamed to the client",
+    );
+    assert.equal(
+      (done2.message.actions || []).length,
+      0,
+      "no fake action may be recorded on repair failure",
+    );
     let snap = server.metricsTracker.snapshot();
     assert.equal(snap.unfulfilledToolIntentCount, 1);
 
-    // ---- 3) Pure chat: tools schema omitted, no guard trigger, no notice ----
     const sse3 = await chat(botKey, "你好呀");
     const done3 = parseDone(sse3);
     assert.equal(done3.message.content, "你好，我在呢。");
     assert.equal(done3.message.content.includes("刚才尚未触发后台派发"), false);
     const streamReqs = requests.filter((r) => r.stream === true);
-    assert.equal(streamReqs[0].tools.length, 9, "action-intent turns keep the full FAST_TOOLS schema");
+    assert.equal(
+      streamReqs[0].tools.length,
+      9,
+      "action-intent turns keep the full FAST_TOOLS schema",
+    );
     const pureChatReq = streamReqs.at(-1);
-    assert.equal("tools" in pureChatReq, false, "pure chat must omit the 9-tool schema (~1,220 tokens saved)");
+    assert.equal(
+      "tools" in pureChatReq,
+      false,
+      "pure chat must omit the 9-tool schema (~1,220 tokens saved)",
+    );
     assert.equal("tool_choice" in pureChatReq, false);
     snap = server.metricsTracker.snapshot();
-    assert.equal(snap.unfulfilledToolIntentCount, 1, "pure chat must not count an unfulfilled tool intent");
+    assert.equal(
+      snap.unfulfilledToolIntentCount,
+      1,
+      "pure chat must not count an unfulfilled tool intent",
+    );
     assert.ok(snap.dynamicToolSkips >= 1, "pure chat must record a dynamic tool-schema skip");
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -1400,7 +1582,9 @@ test("M1 chat perf + metrics: SSE batcher merges deltas and flushes control fram
         );
         return;
       }
-      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "正在查询记录" } }] })}\n\n`);
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "正在查询记录" } }] })}\n\n`,
+      );
       setTimeout(() => {
         res.write(
           `data: ${JSON.stringify({
@@ -1411,7 +1595,10 @@ test("M1 chat perf + metrics: SSE batcher merges deltas and flushes control fram
                     {
                       index: 0,
                       id: "tc-hist-1",
-                      function: { name: "search_history", arguments: JSON.stringify({ query: "历史" }) },
+                      function: {
+                        name: "search_history",
+                        arguments: JSON.stringify({ query: "历史" }),
+                      },
                     },
                   ],
                 },
@@ -1452,10 +1639,22 @@ test("M1 chat perf + metrics: SSE batcher merges deltas and flushes control fram
     const deltaTextIdx = sse.indexOf('"text":"正在查询记录"');
     const statusIdx = sse.indexOf("event: status");
     assert.ok(deltaTextIdx >= 0, "first delta must reach the client");
-    assert.ok(statusIdx > deltaTextIdx, "pending deltas must be flushed BEFORE the status control frame");
-    assert.match(sse, /event: status\ndata: \{"phase":"thinking_tool","toolName":"search_history"\}/);
-    assert.ok(sse.includes('"text":"已找到记录"'), "consecutive deltas must be merged by the batcher");
-    assert.ok(sse.indexOf("event: done") > sse.indexOf('"text":"已找到记录"'), "deltas flush before the terminal frame");
+    assert.ok(
+      statusIdx > deltaTextIdx,
+      "pending deltas must be flushed BEFORE the status control frame",
+    );
+    assert.match(
+      sse,
+      /event: status\ndata: \{"phase":"thinking_tool","toolName":"search_history"\}/,
+    );
+    assert.ok(
+      sse.includes('"text":"已找到记录"'),
+      "consecutive deltas must be merged by the batcher",
+    );
+    assert.ok(
+      sse.indexOf("event: done") > sse.indexOf('"text":"已找到记录"'),
+      "deltas flush before the terminal frame",
+    );
 
     // Two upstream round trips; round 2 keeps tools attached with tool_choice none.
     assert.equal(requests.length, 2);
@@ -1499,34 +1698,48 @@ test("M1 chat perf + metrics: SSE batcher merges deltas and flushes control fram
     const mine = unread.bots.find((b) => b.botKey === botKey);
     assert.ok(mine);
     assert.ok(typeof mine.updatedAt === "string" && mine.updatedAt.length > 0);
-    assert.equal(mine.updatedAt, mine.latestMessageAt, "updatedAt mirrors the latest visible message timestamp");
+    assert.equal(
+      mine.updatedAt,
+      mine.latestMessageAt,
+      "updatedAt mirrors the latest visible message timestamp",
+    );
 
     // Proactive fallback report keeps the trailing conclusion (head-tail 1400, proactive LLM disabled).
-    const tailReport = await fetch(`${base}/api/bots/${encodeURIComponent("env-tail:home-tail")}/proactive-report`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        reportId: "rep-tail-1",
-        eventKind: "completed",
-        worker: {
-          threadId: "w-tail",
-          environmentId: "env-tail",
-          title: "长输出任务",
-          runId: "run-tail",
-          runStatus: "completed",
-          latestAssistantReply: `开头摘要 TAIL-HEAD ${"甲".repeat(1500)} MID_FILLER_MARKER ${"乙".repeat(1500)} 最终结论：72 passed, 0 failed, exit=0`,
-        },
-      }),
-    });
+    const tailReport = await fetch(
+      `${base}/api/bots/${encodeURIComponent("env-tail:home-tail")}/proactive-report`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          reportId: "rep-tail-1",
+          eventKind: "completed",
+          worker: {
+            threadId: "w-tail",
+            environmentId: "env-tail",
+            title: "长输出任务",
+            runId: "run-tail",
+            runStatus: "completed",
+            latestAssistantReply: `开头摘要 TAIL-HEAD ${"甲".repeat(1500)} MID_FILLER_MARKER ${"乙".repeat(1500)} 最终结论：72 passed, 0 failed, exit=0`,
+          },
+        }),
+      },
+    );
     assert.equal(tailReport.status, 200);
     const tailBody = await tailReport.json();
     assert.ok(tailBody.message, "report message must be persisted");
-    assert.ok(tailBody.message.content.includes("开头摘要 TAIL-HEAD"), "head of worker output must be kept");
+    assert.ok(
+      tailBody.message.content.includes("开头摘要 TAIL-HEAD"),
+      "head of worker output must be kept",
+    );
     assert.ok(
       tailBody.message.content.includes("最终结论：72 passed, 0 failed, exit=0"),
       "tail conclusion / test-pass numbers must survive proactive truncation",
     );
-    assert.equal(tailBody.message.content.includes("MID_FILLER_MARKER"), false, "middle filler must be dropped");
+    assert.equal(
+      tailBody.message.content.includes("MID_FILLER_MARKER"),
+      false,
+      "middle filler must be dropped",
+    );
 
     // Abnormal bots surface on /health: a failed worker and a stalled user message (no body text).
     const failBot = "env-abn:home-abn";
@@ -1545,13 +1758,27 @@ test("M1 chat perf + metrics: SSE batcher merges deltas and flushes control fram
       }),
     });
     const health2 = await fetch(`${base}/health`).then((r) => r.json());
-    const failedSummary = health2.abnormalBots.find((b) => b.botKey === failBot && b.kind === "worker");
-    assert.ok(failedSummary, `failed worker must be listed in /health abnormalBots: ${JSON.stringify(health2.abnormalBots)}`);
+    const failedSummary = health2.abnormalBots.find(
+      (b) => b.botKey === failBot && b.kind === "worker",
+    );
+    assert.ok(
+      failedSummary,
+      `failed worker must be listed in /health abnormalBots: ${JSON.stringify(health2.abnormalBots)}`,
+    );
     assert.equal(failedSummary.status, "failed");
-    const stalledSummary = health2.abnormalBots.find((b) => b.botKey === stallBot && b.kind === "stalled");
-    assert.ok(stalledSummary, "stalled user message (>10min, no stream) must be listed in /health abnormalBots");
+    const stalledSummary = health2.abnormalBots.find(
+      (b) => b.botKey === stallBot && b.kind === "stalled",
+    );
+    assert.ok(
+      stalledSummary,
+      "stalled user message (>10min, no stream) must be listed in /health abnormalBots",
+    );
     assert.equal(stalledSummary.userMessageId, "u-stalled-1");
-    assert.equal(JSON.stringify(health2.abnormalBots).includes("STALLED_SECRET_BODY"), false, "abnormalBots must not leak message bodies");
+    assert.equal(
+      JSON.stringify(health2.abnormalBots).includes("STALLED_SECRET_BODY"),
+      false,
+      "abnormalBots must not leak message bodies",
+    );
 
     // /api/v3/status consumes options.getAbnormalBots (passed into createV3Runtime) when supported.
     const v3Status = await fetch(`${base}/api/v3/status`).then((r) => r.json());
@@ -1567,16 +1794,33 @@ test("M1 chat perf + metrics: SSE batcher merges deltas and flushes control fram
 });
 
 test("W1 P0-1 upstream failure/timeout error bubbles, deterministic 400 fast-fail, retryable 400 fallback, reasoning TTFT split", async () => {
-  // --- unit: 400 classification + redacted detail formatting ---
-  assert.equal(classifyUpstream400('{"error":{"code":"model_not_found","message":"model xyz not found"}}'), "deterministic");
-  assert.equal(classifyUpstream400('{"error":{"message":"unknown provider foo"}}'), "deterministic");
-  assert.equal(classifyUpstream400('{"error":{"type":"invalid_request_error","message":"messages must not be empty"}}'), "deterministic");
-  assert.equal(classifyUpstream400('{"error":{"type":"invalid_request_error","message":"unsupported parameter: reasoning_effort"}}'), "retryable");
+  assert.equal(
+    classifyUpstream400('{"error":{"code":"model_not_found","message":"model xyz not found"}}'),
+    "deterministic",
+  );
+  assert.equal(
+    classifyUpstream400('{"error":{"message":"unknown provider foo"}}'),
+    "deterministic",
+  );
+  assert.equal(
+    classifyUpstream400(
+      '{"error":{"type":"invalid_request_error","message":"messages must not be empty"}}',
+    ),
+    "deterministic",
+  );
+  assert.equal(
+    classifyUpstream400(
+      '{"error":{"type":"invalid_request_error","message":"unsupported parameter: reasoning_effort"}}',
+    ),
+    "retryable",
+  );
   assert.equal(classifyUpstream400("bad request"), "retryable");
   assert.equal(classifyUpstream400(""), "retryable");
   const detail = formatUpstreamErrorDetail(
     400,
-    JSON.stringify({ error: { code: "model_not_found", message: "model xyz sk-proj-abcdefghijklmnopqrstuvwxyz" } }),
+    JSON.stringify({
+      error: { code: "model_not_found", message: "model xyz sk-proj-abcdefghijklmnopqrstuvwxyz" },
+    }),
   );
   assert.match(detail, /^上游模型返回 400：model_not_found: /);
   assert.equal(detail.includes("sk-proj-"), false, "upstream error detail must be redacted");
@@ -1588,23 +1832,44 @@ test("W1 P0-1 upstream failure/timeout error bubbles, deterministic 400 fast-fai
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body = {};
-      try { body = JSON.parse(raw); } catch {}
-      const users = (body.messages || []).filter((m) => m.role === "user" && typeof m.content === "string");
+      try {
+        body = JSON.parse(raw);
+      } catch {}
+      const users = (body.messages || []).filter(
+        (m) => m.role === "user" && typeof m.content === "string",
+      );
       const lastUser = users.length ? users[users.length - 1].content : "";
       upstreamCalls.push({ mode: lastUser, body });
       if (lastUser === "DETERMINISTIC_400") {
         res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: { type: "invalid_request_error", code: "unknown_provider", message: "unknown provider foo sk-proj-abcdefghijklmnopqrstuvwxyz" } }));
+        res.end(
+          JSON.stringify({
+            error: {
+              type: "invalid_request_error",
+              code: "unknown_provider",
+              message: "unknown provider foo sk-proj-abcdefghijklmnopqrstuvwxyz",
+            },
+          }),
+        );
         return;
       }
       if (lastUser === "RETRYABLE_400") {
         if (body.reasoning_effort !== undefined) {
           res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: { type: "invalid_request_error", message: "invalid_request_error: unsupported parameter reasoning_effort" } }));
+          res.end(
+            JSON.stringify({
+              error: {
+                type: "invalid_request_error",
+                message: "invalid_request_error: unsupported parameter reasoning_effort",
+              },
+            }),
+          );
           return;
         }
         res.writeHead(200, { "Content-Type": "text/event-stream" });
-        res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "重试成功" } }] })}\n\ndata: [DONE]\n\n`);
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "重试成功" } }] })}\n\ndata: [DONE]\n\n`,
+        );
         return;
       }
       if (lastUser === "UPSTREAM_503") {
@@ -1614,7 +1879,9 @@ test("W1 P0-1 upstream failure/timeout error bubbles, deterministic 400 fast-fai
       }
       // REASONING_STREAM: reasoning delta first, visible content later.
       res.writeHead(200, { "Content-Type": "text/event-stream" });
-      res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "先想一下" } }] })}\n\n`);
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "先想一下" } }] })}\n\n`,
+      );
       setTimeout(() => {
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "最终答案" } }] })}\n\n`);
         res.end("data: [DONE]\n\n");
@@ -1661,11 +1928,17 @@ test("W1 P0-1 upstream failure/timeout error bubbles, deterministic 400 fast-fai
     assert.equal(r1.done.message.meta?.fallbackTo, "claude-sonnet-5-6");
     assert.match(r1.done.message.content, /^⚠️ 请求失败：上游模型返回 400：.*unknown provider/);
     assert.match(r1.done.message.content, /（请稍后重试或切换其他可用模型）$/);
-    assert.equal(r1.done.message.content.includes("sk-proj-"), false, "error bubble must be redacted");
+    assert.equal(
+      r1.done.message.content.includes("sk-proj-"),
+      false,
+      "error bubble must be redacted",
+    );
     assert.equal(r1.done.message.meta?.error, true);
     assert.equal(r1.done.message.meta?.upstreamFailed, true);
     assert.equal("timeoutKind" in (r1.done.message.meta || {}), false);
-    const state1 = await fetch(`${base}/api/bots/${encodeURIComponent(bot1)}`).then((r) => r.json());
+    const state1 = await fetch(`${base}/api/bots/${encodeURIComponent(bot1)}`).then((r) =>
+      r.json(),
+    );
     const persisted1 = state1.bot.messages.find((m) => m.role === "assistant");
     assert.ok(persisted1, "error bubble must be persisted (survives refresh)");
     assert.match(persisted1.content, /^⚠️ 请求失败：上游模型返回 400/);
@@ -1682,10 +1955,24 @@ test("W1 P0-1 upstream failure/timeout error bubbles, deterministic 400 fast-fai
       ),
       "error bubble must be broadcast via bot_updated kind=chat",
     );
-    const v3Delta = server.v3SyncAndPerf.messageStore.getDelta({ botKey: bot1, afterSeq: 0, updatedSinceMs: 0, limit: 50 });
-    assert.ok((v3Delta.messages || []).some((m) => m.messageId === persisted1.id), "error bubble must be mirrored to the v3 message store");
-    const cancelAfterError = await fetch(`${base}/api/bots/${encodeURIComponent(bot1)}/cancel`, { method: "POST" }).then((r) => r.json());
-    assert.deepEqual(cancelAfterError, { ok: true, cancelled: false }, "stream slot must be released after an error turn");
+    const v3Delta = server.v3SyncAndPerf.messageStore.getDelta({
+      botKey: bot1,
+      afterSeq: 0,
+      updatedSinceMs: 0,
+      limit: 50,
+    });
+    assert.ok(
+      (v3Delta.messages || []).some((m) => m.messageId === persisted1.id),
+      "error bubble must be mirrored to the v3 message store",
+    );
+    const cancelAfterError = await fetch(`${base}/api/bots/${encodeURIComponent(bot1)}/cancel`, {
+      method: "POST",
+    }).then((r) => r.json());
+    assert.deepEqual(
+      cancelAfterError,
+      { ok: true, cancelled: false },
+      "stream slot must be released after an error turn",
+    );
 
     // 2) Retryable 400 (unsupported parameter): retry without reasoning_effort succeeds.
     const bot2 = "env-w1up:home-retryable";
@@ -1693,14 +1980,21 @@ test("W1 P0-1 upstream failure/timeout error bubbles, deterministic 400 fast-fai
     const retryCalls = upstreamCalls.filter((c) => c.mode === "RETRYABLE_400");
     assert.equal(retryCalls.length, 2, "parameter-unsupported 400 must retry once");
     assert.equal("reasoning_effort" in retryCalls[0].body, true);
-    assert.equal("reasoning_effort" in retryCalls[1].body, false, "retry must drop reasoning_effort");
+    assert.equal(
+      "reasoning_effort" in retryCalls[1].body,
+      false,
+      "retry must drop reasoning_effort",
+    );
     assert.equal(r2.done.message.content, "重试成功");
     assert.equal(r2.done.message.meta?.error, undefined);
 
     // 3) 503 upstream failure: error bubble carries the status + reason.
     const bot3 = "env-w1up:home-503";
     const r3 = await chat(bot3, "UPSTREAM_503");
-    assert.equal(r3.done.message.content, "⚠️ 请求失败：上游模型返回 503：service overloaded（请稍后重试或切换其他可用模型）");
+    assert.equal(
+      r3.done.message.content,
+      "⚠️ 请求失败：上游模型返回 503：service overloaded（请稍后重试或切换其他可用模型）",
+    );
     assert.equal(r3.done.message.meta?.error, true);
     assert.equal(r3.done.message.meta?.upstreamFailed, true);
 
@@ -1739,7 +2033,9 @@ test("W1 P1 chat registers activeStreams before any await (/cancel + concurrent 
       upstreamHits += 1;
       const send = () => {
         res.writeHead(200, { "Content-Type": "text/event-stream" });
-        res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "正常回复" } }] })}\n\ndata: [DONE]\n\n`);
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "正常回复" } }] })}\n\ndata: [DONE]\n\n`,
+        );
       };
       if (holdMs > 0) setTimeout(send, holdMs);
       else send();
@@ -1781,23 +2077,37 @@ test("W1 P1 chat registers activeStreams before any await (/cancel + concurrent 
     return JSON.parse(m[1]);
   };
   try {
-    // ---- A) /cancel lands while the request BODY is still streaming (before readBody/loadBot) ----
     const botA = "env-w1cc:home-cancel-early";
     const a = openChat(botA);
     a.req.write('{"text":"'); // partial JSON body, request not ended
     await sleep(50);
-    const cancelRes = await fetch(`${base}/api/bots/${encodeURIComponent(botA)}/cancel`, { method: "POST" }).then((r) => r.json());
-    assert.deepEqual(cancelRes, { ok: true, cancelled: true }, "/cancel must see the controller before readBody/loadBot completes");
+    const cancelRes = await fetch(`${base}/api/bots/${encodeURIComponent(botA)}/cancel`, {
+      method: "POST",
+    }).then((r) => r.json());
+    assert.deepEqual(
+      cancelRes,
+      { ok: true, cancelled: true },
+      "/cancel must see the controller before readBody/loadBot completes",
+    );
     a.req.end('慢速到达的问题"}');
     const respA = await a.response;
     assert.equal(respA.status, 200);
     const doneA = parseDone(respA.sse);
     assert.equal(doneA.interrupted, true);
-    assert.equal(upstreamHits, 0, "a turn cancelled before body completion must never reach the upstream");
-    const cancelAgain = await fetch(`${base}/api/bots/${encodeURIComponent(botA)}/cancel`, { method: "POST" }).then((r) => r.json());
-    assert.deepEqual(cancelAgain, { ok: true, cancelled: false }, "stream slot must be released after the cancelled turn");
+    assert.equal(
+      upstreamHits,
+      0,
+      "a turn cancelled before body completion must never reach the upstream",
+    );
+    const cancelAgain = await fetch(`${base}/api/bots/${encodeURIComponent(botA)}/cancel`, {
+      method: "POST",
+    }).then((r) => r.json());
+    assert.deepEqual(
+      cancelAgain,
+      { ok: true, cancelled: false },
+      "stream slot must be released after the cancelled turn",
+    );
 
-    // ---- B) A concurrent /chat preempts the earlier turn synchronously (before its body completes) ----
     const botB = "env-w1cc:home-preempt-early";
     const b1 = openChat(botB);
     b1.req.write('{"text":"'); // partial body, registered in activeStreams
@@ -1818,7 +2128,6 @@ test("W1 P1 chat registers activeStreams before any await (/cancel + concurrent 
     assert.equal(doneB1.message.content, "（上一条回复正在等待模型响应时已被你的新消息打断）");
     assert.equal(upstreamHits, 1, "the preempted turn must not reach the upstream");
 
-    // ---- C) Long silent reasoning: SSE keepalive comments + stream-status renewals, timers cleared ----
     holdMs = 140;
     broadcastEvents.length = 0;
     const keepAliveDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-w1-keepalive-"));
@@ -1844,16 +2153,39 @@ test("W1 P1 chat registers activeStreams before any await (/cancel + concurrent 
       const doneK = parseDone(sse);
       assert.equal(doneK.message.content, "正常回复");
       const keepAliveCount = (sse.match(/: keepalive\n\n/g) || []).length;
-      assert.ok(keepAliveCount >= 3, `expected SSE keepalive comments during silence, got ${keepAliveCount}`);
-      assert.ok(sse.indexOf(": keepalive") < sse.indexOf("event: done"), "keepalives must arrive before the terminal frame");
-      const renewals = broadcastEvents.filter((e) => e.payload?.kind === "stream-status" && e.payload?.streaming === true && e.payload?.botKey === botK);
-      assert.ok(renewals.length >= 2, `expected stream-status renewals during silence, got ${renewals.length}`);
-      const doneIdx = broadcastEvents.findIndex((e) => e.payload?.kind === "stream-status" && e.payload?.streaming === false && e.payload?.botKey === botK);
+      assert.ok(
+        keepAliveCount >= 3,
+        `expected SSE keepalive comments during silence, got ${keepAliveCount}`,
+      );
+      assert.ok(
+        sse.indexOf(": keepalive") < sse.indexOf("event: done"),
+        "keepalives must arrive before the terminal frame",
+      );
+      const renewals = broadcastEvents.filter(
+        (e) =>
+          e.payload?.kind === "stream-status" &&
+          e.payload?.streaming === true &&
+          e.payload?.botKey === botK,
+      );
+      assert.ok(
+        renewals.length >= 2,
+        `expected stream-status renewals during silence, got ${renewals.length}`,
+      );
+      const doneIdx = broadcastEvents.findIndex(
+        (e) =>
+          e.payload?.kind === "stream-status" &&
+          e.payload?.streaming === false &&
+          e.payload?.botKey === botK,
+      );
       assert.ok(doneIdx >= 0, "final stream-status streaming=false must be broadcast");
       // Timers must be cleared in `finally`: no stream-status renewals may fire after completion.
       const eventsAfter = broadcastEvents.length;
       await sleep(80);
-      assert.equal(broadcastEvents.length, eventsAfter, "no stream-status renewals may fire after the chat finally block");
+      assert.equal(
+        broadcastEvents.length,
+        eventsAfter,
+        "no stream-status renewals may fire after the chat finally block",
+      );
     } finally {
       await new Promise((resolve) => keepAliveServer.close(resolve));
       await fs.rm(keepAliveDir, { recursive: true, force: true });
@@ -1872,7 +2204,9 @@ test("W1 P1 deltaBatcher is declared outside the try: an exception inside the ch
     req.resume();
     req.on("end", () => {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
-      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "异常前片段" } }] })}\n\ndata: [DONE]\n\n`);
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "异常前片段" } }] })}\n\ndata: [DONE]\n\n`,
+      );
     });
   });
   await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
@@ -1883,7 +2217,10 @@ test("W1 P1 deltaBatcher is declared outside the try: an exception inside the ch
     apiKey: "test-key",
     enableMemoryReviewer: false,
     onBeforeSaveBot: (record) => {
-      if (crashAssistantPersist && (record.messages || []).some((m) => m.role === "assistant" && m.content === "异常前片段")) {
+      if (
+        crashAssistantPersist &&
+        (record.messages || []).some((m) => m.role === "assistant" && m.content === "异常前片段")
+      ) {
         throw new Error("simulated assistant persist crash");
       }
     },
@@ -1902,12 +2239,27 @@ test("W1 P1 deltaBatcher is declared outside the try: an exception inside the ch
     // const inside try), so pending deltas were never flushed before the terminal error frame.
     const deltaIdx = sse.indexOf("异常前片段");
     const errorIdx = sse.indexOf("event: error");
-    assert.ok(deltaIdx >= 0, `pending delta must be flushed on the exception path: ${sse.slice(0, 400)}`);
-    assert.ok(errorIdx > deltaIdx, `flushed delta must precede the error frame: ${sse.slice(0, 400)}`);
+    assert.ok(
+      deltaIdx >= 0,
+      `pending delta must be flushed on the exception path: ${sse.slice(0, 400)}`,
+    );
+    assert.ok(
+      errorIdx > deltaIdx,
+      `flushed delta must precede the error frame: ${sse.slice(0, 400)}`,
+    );
     assert.match(sse, /event: error\ndata: \{[^\n]*simulated assistant persist crash/);
-    assert.ok(server.metricsTracker.snapshot().sseBatchFlushes >= 1, "the finally close() must flush through the batcher");
-    const cancelAfter = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}/cancel`, { method: "POST" }).then((r) => r.json());
-    assert.deepEqual(cancelAfter, { ok: true, cancelled: false }, "stream slot must be released even when the chat try throws");
+    assert.ok(
+      server.metricsTracker.snapshot().sseBatchFlushes >= 1,
+      "the finally close() must flush through the batcher",
+    );
+    const cancelAfter = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}/cancel`, {
+      method: "POST",
+    }).then((r) => r.json());
+    assert.deepEqual(
+      cancelAfter,
+      { ok: true, cancelled: false },
+      "stream slot must be released even when the chat try throws",
+    );
     // A subsequent chat succeeds once the crash condition is cleared.
     crashAssistantPersist = false;
     const okRes = await fetch(`${base}/api/bots/${encodeURIComponent(botKey)}/chat`, {
@@ -1936,7 +2288,9 @@ test("W1 P1 empty-promise repair call reuses the 400 param fallback, never retri
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body = {};
-      try { body = JSON.parse(raw); } catch {}
+      try {
+        body = JSON.parse(raw);
+      } catch {}
       const forcedToolCall =
         body.stream === false &&
         body.tool_choice &&
@@ -1952,7 +2306,12 @@ test("W1 P1 empty-promise repair call reuses the 400 param fallback, never retri
             if (!res.writableFinished) repairRequests.push({ aborted: true });
           });
           releaseHeldRepair = () => {
-            if (!res.writableEnded) res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: null, tool_calls: [] } }] }));
+            if (!res.writableEnded)
+              res.end(
+                JSON.stringify({
+                  choices: [{ message: { role: "assistant", content: null, tool_calls: [] } }],
+                }),
+              );
           };
           return;
         }
@@ -1962,9 +2321,20 @@ test("W1 P1 empty-promise repair call reuses the 400 param fallback, never retri
           return;
         }
         // retryable: reject optional sampling params on the first attempt, accept the stripped retry.
-        if (body.reasoning_effort !== undefined || body.temperature !== undefined || body.max_tokens !== undefined) {
+        if (
+          body.reasoning_effort !== undefined ||
+          body.temperature !== undefined ||
+          body.max_tokens !== undefined
+        ) {
           res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: { type: "invalid_request_error", message: "invalid_request_error: unsupported parameter reasoning_effort" } }));
+          res.end(
+            JSON.stringify({
+              error: {
+                type: "invalid_request_error",
+                message: "invalid_request_error: unsupported parameter reasoning_effort",
+              },
+            }),
+          );
           return;
         }
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -1981,7 +2351,10 @@ test("W1 P1 empty-promise repair call reuses the 400 param fallback, never retri
                       type: "function",
                       function: {
                         name: "delegate_to_home_thread",
-                        arguments: JSON.stringify({ title: "修复派发", instruction: "帮我查日志并定位报错" }),
+                        arguments: JSON.stringify({
+                          title: "修复派发",
+                          instruction: "帮我查日志并定位报错",
+                        }),
                       },
                     },
                   ],
@@ -1993,7 +2366,9 @@ test("W1 P1 empty-promise repair call reuses the 400 param fallback, never retri
         return;
       }
       res.writeHead(200, { "Content-Type": "text/event-stream" });
-      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "好的，我马上去查日志，稍等。" } }] })}\n\ndata: [DONE]\n\n`);
+      res.end(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "好的，我马上去查日志，稍等。" } }] })}\n\ndata: [DONE]\n\n`,
+      );
     });
   });
   await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
@@ -2002,7 +2377,11 @@ test("W1 P1 empty-promise repair call reuses the 400 param fallback, never retri
     cliproxyBase: `http://127.0.0.1:${upstream.address().port}`,
     apiKey: "test-key",
     enableMemoryReviewer: false,
-    readWorkerThread: async () => ({ thread: { latestRunId: "run-old", runCount: 1, pendingRequestCount: 0 }, recentRuns: [{ runId: "run-old", status: "completed" }], items: [] }),
+    readWorkerThread: async () => ({
+      thread: { latestRunId: "run-old", runCount: 1, pendingRequestCount: 0 },
+      recentRuns: [{ runId: "run-old", status: "completed" }],
+      items: [],
+    }),
     sendWorkerThread: async (args) => {
       sendCalls.push(args);
       return { ok: true, runId: "run-repair-w1" };
@@ -2025,11 +2404,22 @@ test("W1 P1 empty-promise repair call reuses the 400 param fallback, never retri
     assert.equal(repairRequests.length, 2, "retryable repair 400 must be retried exactly once");
     const [firstRepair, secondRepair] = repairRequests;
     assert.equal("reasoning_effort" in firstRepair, true);
-    assert.equal("reasoning_effort" in secondRepair, false, "repair retry must drop reasoning_effort");
+    assert.equal(
+      "reasoning_effort" in secondRepair,
+      false,
+      "repair retry must drop reasoning_effort",
+    );
     assert.equal("temperature" in secondRepair, false);
     assert.equal("max_tokens" in secondRepair, false);
-    assert.equal(secondRepair.tools[0].function.name, "delegate_to_home_thread", "repair retry keeps the forced tool contract");
-    assert.deepEqual(secondRepair.tool_choice, { type: "function", function: { name: "delegate_to_home_thread" } });
+    assert.equal(
+      secondRepair.tools[0].function.name,
+      "delegate_to_home_thread",
+      "repair retry keeps the forced tool contract",
+    );
+    assert.deepEqual(secondRepair.tool_choice, {
+      type: "function",
+      function: { name: "delegate_to_home_thread" },
+    });
     assert.equal(sendCalls.length, 1, "successful repair must flow into the normal dispatch");
     const act = r1.done.message.actions.find((a) => a.name === "delegate_to_home_thread");
     assert.equal(act.status, "dispatched");
@@ -2062,7 +2452,10 @@ test("W1 P1 empty-promise repair call reuses the 400 param fallback, never retri
       await new Promise((r) => setTimeout(r, 10));
     }
     assert.equal(typeof releaseHeldRepair, "function", "repair request must be in flight");
-    const cancelRes = await fetch(`${base}/api/bots/${encodeURIComponent("env-w1rep:home-cancel")}/cancel`, { method: "POST" }).then((r) => r.json());
+    const cancelRes = await fetch(
+      `${base}/api/bots/${encodeURIComponent("env-w1rep:home-cancel")}/cancel`,
+      { method: "POST" },
+    ).then((r) => r.json());
     assert.equal(cancelRes.cancelled, true);
     const r3 = await pending.then(async (res) => {
       const sse = await res.text();
@@ -2070,9 +2463,16 @@ test("W1 P1 empty-promise repair call reuses the 400 param fallback, never retri
     });
     releaseHeldRepair?.();
     assert.equal(r3.done.interrupted, true, "cancel during repair must mark the turn interrupted");
-    assert.equal(r3.done.message.content.includes("刚才尚未触发后台派发"), false, "a cancelled turn must not get the empty-promise notice");
+    assert.equal(
+      r3.done.message.content.includes("刚才尚未触发后台派发"),
+      false,
+      "a cancelled turn must not get the empty-promise notice",
+    );
     assert.equal(sendCalls.length, 1, "a cancelled repair must never dispatch");
-    assert.ok(repairRequests.some((r) => r && r.aborted === true), "the in-flight repair request must be aborted by the turn controller");
+    assert.ok(
+      repairRequests.some((r) => r && r.aborted === true),
+      "the in-flight repair request must be aborted by the turn controller",
+    );
   } finally {
     await new Promise((resolve) => server.close(resolve));
     upstream.closeAllConnections?.();

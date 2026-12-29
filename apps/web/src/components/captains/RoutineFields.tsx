@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 import type { ScheduledTaskSchedule } from "@t3tools/contracts";
 import { useMessages } from "gt-react";
 import { useEffect, useRef, useState } from "react";
@@ -51,6 +52,7 @@ export function RoutineFields(props: {
   const currentHours = value?.everyHours;
   const isCleared = value === null;
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- synchronizes controlled hours input with parent draft callback
   useEffect(() => {
     if (isCleared || currentHours === undefined) return;
     if (lastPushedHoursRef.current === currentHours) {
@@ -73,7 +75,8 @@ export function RoutineFields(props: {
         >
           <SelectTrigger id={id} className="flex-1">
             <SelectValue>
-              {CADENCES.find((cadence) => cadence.value === value?.cadence)?.label ?? "不设置定时任务"}
+              {CADENCES.find((cadence) => cadence.value === value?.cadence)?.label ??
+                "不设置定时任务"}
             </SelectValue>
           </SelectTrigger>
           <SelectPopup>

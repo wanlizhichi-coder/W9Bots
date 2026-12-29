@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 import {
   ArrowUpRightIcon,
   BanIcon,
@@ -15,7 +16,7 @@ import {
   TriangleAlertIcon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { cn } from "~/lib/utils";
 import {
@@ -33,30 +34,30 @@ const RISK_RANK: Record<ApprovalRiskLevel, number> = { high: 3, medium: 2, low: 
 const RISK_META: Record<ApprovalRiskLevel, { label: string; className: string }> = {
   low: {
     label: "低风险",
-    className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    className: "border-emerald-500/30 bg-success/10 text-success-foreground ",
   },
   medium: {
     label: "中风险",
-    className: "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    className: "border-warning/35 bg-warning/10 text-warning-foreground ",
   },
   high: {
     label: "高风险",
-    className: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
+    className: "border-destructive/40 bg-destructive/10 text-destructive-foreground ",
   },
 };
 
 const STATUS_META: Record<V3ApprovalCard["status"], { label: string; className: string }> = {
   pending: {
     label: "待确认",
-    className: "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    className: "border-warning/35 bg-warning/10 text-warning-foreground ",
   },
   allowed: {
     label: "已批准",
-    className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    className: "border-emerald-500/30 bg-success/10 text-success-foreground ",
   },
   denied: {
     label: "已拒绝",
-    className: "border-red-500/35 bg-red-500/10 text-red-700 dark:text-red-300",
+    className: "border-destructive/35 bg-destructive/10 text-destructive-foreground ",
   },
   expired: {
     label: "已过期",
@@ -108,7 +109,7 @@ const DEGRADED_POLL_INTERVAL_MS = 15_000;
  * - 最近到期剩余时间 > 120s：放宽至 10s（且不跨越 120s 切换边界）；
  * - 最近到期剩余时间 <= 120s（含已到期处于本地宽限期内）：1s 读秒。
  */
-export function computeApprovalTickDelayMs(
+function computeApprovalTickDelayMs(
   cards: readonly V3ApprovalCard[],
   nowMs: number = Date.now(),
 ): number | null {
@@ -131,15 +132,11 @@ export function computeApprovalTickDelayMs(
   return FAST_TICK_INTERVAL_MS;
 }
 
-// ============================================================================
-// Pure helpers（导出便于单测）
-// ============================================================================
-
 /**
  * 返回卡片在当前时刻的有效状态：`pending` 且已超过 `expiresAtMs` 时视为 `expired`，
  * 从而在无需等待后端推送的情况下即时切换为「已过期」禁点态。
  */
-export function getEffectiveApprovalStatus(
+function getEffectiveApprovalStatus(
   card: V3ApprovalCard,
   nowMs: number = Date.now(),
 ): V3ApprovalCard["status"] {
@@ -154,8 +151,8 @@ export function getEffectiveApprovalStatus(
  * 将到期时间格式化为人类可读的剩余倒计时。
  * 已过期返回「已过期」；不足 1 分钟按秒向上取整；更大单位依次为「分 / 小时 / 天」。
  */
-export function formatRemainingTtl(expiresAtMs: number, nowMs: number = Date.now()): string {
-  if (!Number.isFinite(expiresAtMs)) return "—";
+function formatRemainingTtl(expiresAtMs: number, nowMs: number = Date.now()): string {
+  if (!Number.isFinite(expiresAtMs)) return "-";
   const reference = Number.isFinite(nowMs) ? nowMs : Date.now();
   const remainingMs = expiresAtMs - reference;
   if (remainingMs <= 0) return "已过期";
@@ -195,10 +192,9 @@ function compareApprovalIds(a: string, b: string): number {
  * 再按风险等级降序（高 → 中 → 低），最后按 approvalId 字典序稳定排序。
  * 不修改入参。
  */
-export function sortApprovalCards(cards: readonly V3ApprovalCard[]): V3ApprovalCard[] {
+function sortApprovalCards(cards: readonly V3ApprovalCard[]): V3ApprovalCard[] {
   return [...cards].sort((a, b) => {
-    const pendingDelta =
-      (a.status === "pending" ? 0 : 1) - (b.status === "pending" ? 0 : 1);
+    const pendingDelta = (a.status === "pending" ? 0 : 1) - (b.status === "pending" ? 0 : 1);
     if (pendingDelta !== 0) return pendingDelta;
 
     const expiryA = Number.isFinite(a.expiresAtMs) ? a.expiresAtMs : Number.POSITIVE_INFINITY;
@@ -241,7 +237,7 @@ function shouldAcceptIncoming(
  * 保证多端并发批准/拒绝时最终收敛到更高 revision 的权威状态。
  * 无变化时返回原数组引用（便于 React 状态跳过重渲染）。
  */
-export function mergeApprovalCards(
+function mergeApprovalCards(
   current: readonly ApprovalCardWithOptimistic[],
   incoming: readonly ApprovalCardWithOptimistic[],
 ): ApprovalCardWithOptimistic[] {
@@ -269,7 +265,7 @@ export function mergeApprovalCards(
  * - 清除本地不在快照里的旧 pending 僵尸卡；
  * - 合并快照中的待处理卡片（遵循 runtimeEpoch / revision 单调约束）。
  */
-export function reconcileApprovalSnapshot(
+function reconcileApprovalSnapshot(
   current: readonly ApprovalCardWithOptimistic[],
   snapshot: readonly V3ApprovalCard[],
 ): ApprovalCardWithOptimistic[] {
@@ -446,7 +442,7 @@ function describeDecisionError(error: unknown): string {
 }
 
 function formatDetailValue(value: unknown): string {
-  if (value === null || value === undefined) return "—";
+  if (value === null || value === undefined) return "-";
   if (typeof value === "string") return value;
   if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
     return String(value);
@@ -487,10 +483,6 @@ function omitRecordKey<T>(record: Record<string, T>, key: string): Record<string
   return next;
 }
 
-// ============================================================================
-// ApprovalCardItem — 单张审批卡
-// ============================================================================
-
 export interface ApprovalCardItemProps {
   /** 审批卡片数据（V3ApprovalCard 冻结契约）。 */
   card: V3ApprovalCard;
@@ -526,10 +518,10 @@ function ApprovalStatusIcon(props: {
  * 单张结构化审批卡片：标题、风险徽章、命令/主机预览、来源跳转、实时倒计时与决策按钮。
  * 卡片本身无状态（除命令展开外），可直接用于纯展示与测试。
  */
-export function ApprovalCardItem(props: ApprovalCardItemProps) {
+function ApprovalCardItem(props: ApprovalCardItemProps) {
   const {
     card,
-    nowMs = Date.now(),
+    nowMs: nowMsProp,
     pendingDecision = null,
     error = null,
     onDecide,
@@ -539,6 +531,8 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
     className,
   } = props;
 
+  const [fallbackNowMs] = useState(() => Date.now());
+  const nowMs = nowMsProp ?? fallbackNowMs;
   const [commandExpanded, setCommandExpanded] = useState(false);
 
   const presentation: V3ApprovalCard["presentation"] = card.presentation ?? {};
@@ -552,7 +546,7 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
   const statusMeta = STATUS_META[effectiveStatus];
 
   const title = presentation.title?.trim() || card.kind?.trim() || "待确认操作";
-  const botLabel = card.botKey ? (botNameMap?.[card.botKey]?.trim() || card.botKey) : "";
+  const botLabel = card.botKey ? botNameMap?.[card.botKey]?.trim() || card.botKey : "";
   const summary = presentation.summary?.trim() || "";
   const command = presentation.command?.trim() || "";
   const host = presentation.host?.trim() || "";
@@ -561,10 +555,11 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
   const commandIsLong = command.includes("\n") || command.length > 56;
 
   const ttlText = formatRemainingTtl(card.expiresAtMs, nowMs);
-  const expiryClock = formatClockTime(card.expiresAtMs);
   const resolvedClock = formatClockTime(card.resolvedAtMs);
   const ttlUrgent =
-    isPending && Number.isFinite(card.expiresAtMs) && card.expiresAtMs - nowMs <= URGENT_TTL_THRESHOLD_MS;
+    isPending &&
+    Number.isFinite(card.expiresAtMs) &&
+    card.expiresAtMs - nowMs <= URGENT_TTL_THRESHOLD_MS;
 
   const decisionSpecs = isPending ? resolveDecisionSpecs(card.allowedDecisions) : [];
   const hasTerminalMeta = !isPending && (Boolean(card.resolvedBy) || Boolean(resolvedClock));
@@ -589,7 +584,7 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
             <span
               data-approval-risk={risk}
               className={cn(
-                "inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-medium text-[10px] leading-none",
+                "inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-medium text-3xs leading-none",
                 riskMeta.className,
               )}
             >
@@ -609,11 +604,10 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
           {isPending ? (
             <span
               data-approval-countdown="true"
-              title={expiryClock ? `到期时间 ${expiryClock}` : undefined}
               className={cn(
-                "inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium text-[11px] tabular-nums",
+                "inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium text-2xs tabular-nums",
                 ttlUrgent
-                  ? "bg-red-500/10 text-red-700 dark:text-red-300"
+                  ? "bg-destructive/10 text-destructive-foreground "
                   : "bg-muted text-muted-foreground",
               )}
             >
@@ -624,7 +618,7 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
             <span
               data-approval-status-pill={effectiveStatus}
               className={cn(
-                "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium text-[11px]",
+                "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium text-2xs",
                 statusMeta.className,
               )}
             >
@@ -645,10 +639,7 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
         {card.botKey || canJump ? (
           <div className="flex flex-wrap items-center gap-1.5">
             {card.botKey ? (
-              <span
-                title={botLabel !== card.botKey ? card.botKey : undefined}
-                className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
-              >
+              <span className="rounded-full bg-muted px-2 py-0.5 text-2xs text-muted-foreground">
                 {botLabel}
               </span>
             ) : null}
@@ -657,7 +648,7 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
                 type="button"
                 data-approval-jump="true"
                 onClick={() => onJumpToSource(card.sourceSessionKey)}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border/70 bg-background px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border/70 bg-background px-2 py-0.5 text-2xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               >
                 <ArrowUpRightIcon className="size-3" />
                 <span>跳到来源线程</span>
@@ -667,11 +658,11 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
         ) : null}
 
         {hasCodeBlock ? (
-          <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/40 px-2.5 py-2 font-mono text-[11px]">
+          <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/40 px-2.5 py-2 font-mono text-2xs">
             {host ? (
               <div className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
                 <ServerIcon className="size-3 shrink-0" />
-                <span className="truncate" dir="ltr" title={host}>
+                <span className="truncate" dir="ltr">
                   {host}
                 </span>
               </div>
@@ -698,7 +689,7 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
                 type="button"
                 aria-expanded={commandExpanded}
                 onClick={() => setCommandExpanded((value) => !value)}
-                className="inline-flex cursor-pointer items-center gap-0.5 font-sans text-[11px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex cursor-pointer items-center gap-0.5 font-sans text-2xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               >
                 <ChevronDownIcon
                   className={cn("size-3 transition-transform", commandExpanded && "rotate-180")}
@@ -710,10 +701,10 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
         ) : null}
 
         {detailLines.length > 0 ? (
-          <ul className="space-y-0.5 rounded-lg border border-border/50 bg-muted/20 px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground">
-            {detailLines.map((line, index) => (
+          <ul className="space-y-0.5 rounded-lg border border-border/50 bg-muted/20 px-2.5 py-1.5 font-mono text-2xs text-muted-foreground">
+            {detailLines.map((line) => (
               <li
-                key={`${index}-${line.slice(0, 24)}`}
+                key={`${line.length}-${line}`}
                 className="whitespace-pre-wrap break-all"
                 dir="auto"
               >
@@ -739,7 +730,7 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
                   data-approval-retry="true"
                   disabled={isBusy || !isPending}
                   onClick={onRetry}
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-destructive/40 px-1.5 py-0.5 font-medium text-[11px] text-destructive transition-colors hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-destructive/40 px-1.5 py-0.5 font-medium text-2xs text-destructive transition-colors hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <RotateCwIcon className={cn("size-3", isBusy && "animate-spin")} />
                   <span>重试</span>
@@ -753,7 +744,7 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
           {isPending ? (
             <div className="flex flex-wrap items-center justify-end gap-1.5">
               {decisionSpecs.length === 0 ? (
-                <span className="text-[11px] text-muted-foreground">当前没有可执行的审批操作</span>
+                <span className="text-2xs text-muted-foreground">当前没有可执行的审批操作</span>
               ) : (
                 decisionSpecs.map((spec) => {
                   const isThisDecision = pendingDecision === spec.decision;
@@ -766,7 +757,7 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
                       aria-busy={isThisDecision || undefined}
                       onClick={() => onDecide?.(card, spec.decision)}
                       className={cn(
-                        "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 font-medium text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+                        "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 font-medium text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
                         DECISION_TONE_CLASS[spec.tone],
                       )}
                     >
@@ -784,7 +775,7 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
               )}
             </div>
           ) : hasTerminalMeta ? (
-            <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-1 text-2xs text-muted-foreground">
               {card.resolvedBy ? <span>操作人：{card.resolvedBy}</span> : null}
               {card.resolvedBy && resolvedClock ? <span aria-hidden="true">·</span> : null}
               {resolvedClock ? <span>{resolvedClock}</span> : null}
@@ -796,12 +787,7 @@ export function ApprovalCardItem(props: ApprovalCardItemProps) {
   );
 }
 
-// ============================================================================
-// ApprovalBannerTray — Needs You 聚合横幅 + 折叠/展开审批队列
-// ============================================================================
-
 export interface ApprovalBannerTrayProps {
-  /** 当前会话 key：订阅该会话可见的全部审批卡片（来源 + 受众会话）。 */
   sessionKey: string;
   className?: string | undefined;
   onJumpToSource?: ((sourceSessionKey: string) => void) | undefined;
@@ -819,23 +805,14 @@ interface ApprovalCardError {
   decision: string;
 }
 
-/**
- * `Needs You` 聚合审批横幅：
- * - 无待处理审批时返回 `null`（零占位、零视觉噪音）；
- * - 顶部紧凑横幅显示待确认数量，可折叠/展开审批队列；
- * - 自动拉取 + 订阅 `sessionKey` 的审批流，多端实时同步（一端批准，其余端立刻切终态并收起）；
- * - 决策请求携带 `expectedRequestBinding` 与 `resolvedRole: "operator-ui"`，乐观禁用防双击。
- */
+/** `Needs You` 聚合审批横幅： */
 export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
   const { sessionKey, className, onJumpToSource, onDecided, onExpired, initialCards, botNameMap } =
     props;
 
   const initialCardsRef = useRef<readonly V3ApprovalCard[] | undefined>(initialCards);
-  initialCardsRef.current = initialCards;
   const onDecidedRef = useRef(onDecided);
-  onDecidedRef.current = onDecided;
   const onExpiredRef = useRef(onExpired);
-  onExpiredRef.current = onExpired;
 
   const mountedRef = useRef(true);
   const busyRef = useRef<Set<string>>(new Set());
@@ -845,12 +822,20 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
     mergeApprovalCards([], initialCards ?? []),
   );
   const cardsRef = useRef<readonly ApprovalCardWithOptimistic[]>(cards);
-  cardsRef.current = cards;
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [expanded, setExpanded] = useState(true);
   const [busyDecisions, setBusyDecisions] = useState<Record<string, string>>({});
   const [cardErrors, setCardErrors] = useState<Record<string, ApprovalCardError>>({});
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps latest props and card refs current for SSE and countdown callbacks
+  useLayoutEffect(() => {
+    initialCardsRef.current = initialCards;
+    onDecidedRef.current = onDecided;
+    onExpiredRef.current = onExpired;
+    cardsRef.current = cards;
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks mounted lifecycle ref for async approval decision callbacks
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -859,6 +844,7 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
   }, []);
 
   // —— 初始快照 + 实时订阅（三台 Mac 通过网关 SSE 同步同一份审批状态；断线期间 15s 降级轮询） ——
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to Gateway approval cards SSE stream and cleans up on unmount
   useEffect(() => {
     setCards(mergeApprovalCards([], initialCardsRef.current ?? []));
     setBusyDecisions({});
@@ -977,21 +963,23 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
     };
   }, [sessionKey]);
 
-  const hasRawPending = useMemo(
-    () => cards.some((card) => card.status === "pending"),
-    [cards],
-  );
-  const soonestPendingExpiryMs = useMemo(() => {
+  const hasRawPending = cards.some((card) => card.status === "pending");
+  const soonestPendingExpiryMs = (() => {
     let soonest = Number.POSITIVE_INFINITY;
     for (const card of cards) {
-      if (card.status === "pending" && Number.isFinite(card.expiresAtMs) && card.expiresAtMs < soonest) {
+      if (
+        card.status === "pending" &&
+        Number.isFinite(card.expiresAtMs) &&
+        card.expiresAtMs < soonest
+      ) {
         soonest = card.expiresAtMs;
       }
     }
     return soonest;
-  }, [cards]);
+  })();
 
   // —— 自适应心跳：最近到期 >120s 放宽至 10s，进入最后 120s 切回 1s 读秒；隐藏标签页暂停并在切回可见时立刻对齐 Date.now() ——
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- runs 1s countdown timer while approval cards have ticking deadlines
   useEffect(() => {
     if (!hasRawPending) return;
     let disposed = false;
@@ -1075,17 +1063,13 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
     };
   }, [hasRawPending, soonestPendingExpiryMs]);
 
-  const visibleCards = useMemo(
-    () => sortApprovalCards(cards.filter((card) => card.status === "pending")),
-    [cards],
+  const visibleCards = sortApprovalCards(cards.filter((card) => card.status === "pending"));
+
+  const pendingCards = visibleCards.filter(
+    (card) => getEffectiveApprovalStatus(card, nowMs) === "pending",
   );
 
-  const pendingCards = useMemo(
-    () => visibleCards.filter((card) => getEffectiveApprovalStatus(card, nowMs) === "pending"),
-    [visibleCards, nowMs],
-  );
-
-  const handleDecide = useCallback((card: V3ApprovalCard, decision: string) => {
+  const handleDecide = (card: V3ApprovalCard, decision: string) => {
     const approvalId = card?.approvalId;
     if (!approvalId || busyRef.current.has(approvalId)) return;
     if (getEffectiveApprovalStatus(card, Date.now()) !== "pending") return;
@@ -1135,14 +1119,14 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
           ...previous,
           [approvalId]: { message: describeDecisionError(error), decision },
         }));
-      } finally {
-        busyRef.current.delete(approvalId);
-        if (mountedRef.current) {
-          setBusyDecisions((previous) => omitRecordKey(previous, approvalId));
-        }
       }
-    })();
-  }, [onDecided]);
+    })().finally(() => {
+      busyRef.current.delete(approvalId);
+      if (mountedRef.current) {
+        setBusyDecisions((previous) => omitRecordKey(previous, approvalId));
+      }
+    });
+  };
 
   const pendingCount = pendingCards.length;
   if (pendingCount === 0 || visibleCards.length === 0) return null;
@@ -1151,8 +1135,8 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
   const collapsedTtl = soonestPending ? formatRemainingTtl(soonestPending.expiresAtMs, nowMs) : "";
   const collapsedUrgent = Boolean(
     soonestPending &&
-      Number.isFinite(soonestPending.expiresAtMs) &&
-      soonestPending.expiresAtMs - nowMs <= URGENT_TTL_THRESHOLD_MS,
+    Number.isFinite(soonestPending.expiresAtMs) &&
+    soonestPending.expiresAtMs - nowMs <= URGENT_TTL_THRESHOLD_MS,
   );
 
   return (
@@ -1162,43 +1146,41 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
       aria-label="待确认审批"
       className={cn("w-full", className)}
     >
-      <div className="overflow-hidden rounded-xl border border-amber-500/35 bg-amber-50/80 shadow-sm backdrop-blur-sm dark:border-amber-400/25 dark:bg-amber-950/25">
+      <div className="overflow-hidden rounded-xl border border-warning/35 bg-warning-surface shadow-sm backdrop-blur-sm  ">
         <button
           type="button"
           data-approval-banner-toggle="true"
           onClick={() => setExpanded((value) => !value)}
           aria-expanded={expanded}
-          className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-amber-500/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+          className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-warning/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-inset"
         >
-          <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300">
+          <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-warning/15 text-warning-foreground ">
             <ShieldAlertIcon className="size-3.5" />
           </span>
           <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
-            <span className="font-semibold text-[13px] text-amber-950 tracking-tight dark:text-amber-50">
+            <span className="font-semibold text-xs text-warning-foreground tracking-tight ">
               待你确认
             </span>
-            <span aria-hidden="true" className="text-amber-700/60 dark:text-amber-200/50">
+            <span aria-hidden="true" className="text-warning-foreground/70 ">
               ·
             </span>
-            <span className="text-amber-900/90 text-xs dark:text-amber-100/90">
-              {pendingCount} 项待确认
-            </span>
+            <span className="text-warning-foreground/90 text-xs ">{pendingCount} 项待确认</span>
           </span>
           <span className="ml-auto flex shrink-0 items-center gap-2">
             {!expanded && soonestPending ? (
               <span
                 className={cn(
-                  "inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-medium text-[11px] tabular-nums",
+                  "inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-medium text-2xs tabular-nums",
                   collapsedUrgent
-                    ? "bg-red-500/10 text-red-700 dark:text-red-300"
-                    : "bg-amber-500/10 text-amber-800 dark:text-amber-200",
+                    ? "bg-destructive/10 text-destructive-foreground "
+                    : "bg-warning/10 text-warning-foreground ",
                 )}
               >
                 <ClockIcon className="size-3" />
                 <span>{collapsedTtl}</span>
               </span>
             ) : null}
-            <span className="inline-flex items-center gap-0.5 text-[11px] text-amber-800/80 dark:text-amber-200/80">
+            <span className="inline-flex items-center gap-0.5 text-2xs text-warning-foreground/80 ">
               <span>{expanded ? "收起" : "展开"}</span>
               <ChevronDownIcon
                 className={cn("size-3.5 transition-transform", expanded && "rotate-180")}
@@ -1210,7 +1192,7 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
         {expanded ? (
           <div
             data-approval-queue="true"
-            className="max-h-[min(70vh,36rem)] space-y-2 overflow-y-auto border-amber-500/20 border-t px-2.5 py-2.5"
+            className="max-h-[min(70vh,36rem)] space-y-2 overflow-y-auto border-warning/20 border-t px-2.5 py-2.5"
           >
             {visibleCards.map((card) => {
               const cardError = cardErrors[card.approvalId];
@@ -1240,5 +1222,3 @@ export function ApprovalBannerTray(props: ApprovalBannerTrayProps) {
     </section>
   );
 }
-
-export default ApprovalBannerTray;

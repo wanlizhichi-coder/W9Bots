@@ -43,12 +43,3 @@ export function showMove(thread: Thread, move: Move): (landed: boolean) => void 
     else clear();
   };
 }
-
-export function useWithPendingMoves(threads: ReadonlyArray<Thread>): ReadonlyArray<Thread> {
-  const moves = usePendingMoves((state) => state.moves);
-  if (moves.size === 0) return threads;
-  return threads.map((thread) => {
-    const move = moves.get(threadKeyOf(thread));
-    return move ? { ...thread, ...move } : thread;
-  });
-}

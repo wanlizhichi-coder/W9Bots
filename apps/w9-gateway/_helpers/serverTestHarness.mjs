@@ -5,11 +5,17 @@
  * Creates one isolated W9_GATEWAY_DATA tmp dir per test process, re-exports the gateway
  * modules under test, and hosts helpers shared across shards.
  */
-import assert from "node:assert/strict";
-import fsSync from "node:fs";
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+const assert = NodeAssert.default;
+const fsSync = NodeFS;
+const fs = NodeFSP;
+const os = NodeOS;
+const path = NodePath;
 
 const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "w9-gateway-test-"));
 process.env.W9_GATEWAY_DATA = tmpDir;
@@ -53,11 +59,8 @@ export const {
   formatUpstreamErrorDetail,
 } = await import("../server.mjs");
 
-export const {
-  createBotFileCache,
-  createGatewayMetricsTracker,
-  collectAbnormalBotsSummary,
-} = await import("../botCacheAndMetrics.mjs");
+export const { createBotFileCache, createGatewayMetricsTracker, collectAbnormalBotsSummary } =
+  await import("../botCacheAndMetrics.mjs");
 
 export const {
   syncLegacyMemoryToV3Facts,
@@ -109,18 +112,22 @@ export async function waitForCondition(pred, timeoutMs = 3000, stepMs = 5) {
 export const TINY_PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
 
-export async function registerDispatchedWorker(base, botKey, {
-  messageId,
-  actionId,
-  actionName = "dispatch_task",
-  threadId,
-  environmentId,
-  title = "后台测试任务",
-  isHomeThread = false,
-  baselineRunId,
-  baselineRunCount,
-  watchUntilMs,
-}) {
+export async function registerDispatchedWorker(
+  base,
+  botKey,
+  {
+    messageId,
+    actionId,
+    actionName = "dispatch_task",
+    threadId,
+    environmentId,
+    title = "后台测试任务",
+    isHomeThread = false,
+    baselineRunId,
+    baselineRunCount,
+    watchUntilMs,
+  },
+) {
   const encoded = encodeURIComponent(botKey);
   const addRes = await fetch(`${base}/api/bots/${encoded}/messages`, {
     method: "POST",
@@ -221,4 +228,3 @@ export async function notifyFailedWorker(encodedBotKey, base, threadId, environm
   });
   assert.equal(res.status, 200);
 }
-

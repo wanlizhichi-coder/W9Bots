@@ -193,8 +193,14 @@ describe("activity heatmap counting", () => {
     const model = buildActivityHeatmap(
       [
         { createdAt: local(2026, 12, 22, 9).toISOString() },
-        { createdAt: local(2026, 12, 22, 10).toISOString(), archivedAt: local(2026, 12, 23).toISOString() },
-        { createdAt: local(2026, 12, 22, 11).toISOString(), deletedAt: local(2026, 12, 23).toISOString() },
+        {
+          createdAt: local(2026, 12, 22, 10).toISOString(),
+          archivedAt: local(2026, 12, 23).toISOString(),
+        },
+        {
+          createdAt: local(2026, 12, 22, 11).toISOString(),
+          deletedAt: local(2026, 12, 23).toISOString(),
+        },
         {
           createdAt: local(2026, 12, 22, 12).toISOString(),
           lineage: { relationshipToParent: "subagent" },
@@ -261,11 +267,7 @@ describe("activity heatmap counting", () => {
 
 describe("activity heatmap older-settled merge", () => {
   type TestRow = HeatmapThreadLike & { readonly id: string; readonly environmentId: string };
-  const row = (
-    environmentId: string,
-    id: string,
-    extra: Partial<TestRow> = {},
-  ): TestRow => ({
+  const row = (environmentId: string, id: string, extra: Partial<TestRow> = {}): TestRow => ({
     environmentId,
     id,
     createdAt: local(2026, 12, 22, 9).toISOString(),
@@ -278,12 +280,36 @@ describe("activity heatmap older-settled merge", () => {
 
   it("shares one top-level filter across live and older rows", () => {
     expect(isCountableHeatmapThread(row("env-1", "ok"))).toBe(true);
-    expect(isCountableHeatmapThread(row("env-1", "deleted", { deletedAt: "2026-12-23T00:00:00.000Z" }))).toBe(false);
-    expect(isCountableHeatmapThread(row("env-1", "archived", { archivedAt: "2026-12-23T00:00:00.000Z" }))).toBe(false);
-    expect(isCountableHeatmapThread(row("env-1", "subagent", { lineage: { relationshipToParent: "subagent" } }))).toBe(false);
-    expect(isCountableHeatmapThread(row("env-1", "side-chat", { lineage: { relationshipToParent: null, sideChat: true } }))).toBe(false);
-    expect(isCountableHeatmapThread(row("env-1", "workflow-step", { lineage: { relationshipToParent: null, workflowStep: true } }))).toBe(false);
-    expect(isCountableHeatmapThread(row("env-1", "delegated", { delegatedFrom: { environmentId: "env-1", threadId: "p" } }))).toBe(false);
+    expect(
+      isCountableHeatmapThread(row("env-1", "deleted", { deletedAt: "2026-12-23T00:00:00.000Z" })),
+    ).toBe(false);
+    expect(
+      isCountableHeatmapThread(
+        row("env-1", "archived", { archivedAt: "2026-12-23T00:00:00.000Z" }),
+      ),
+    ).toBe(false);
+    expect(
+      isCountableHeatmapThread(
+        row("env-1", "subagent", { lineage: { relationshipToParent: "subagent" } }),
+      ),
+    ).toBe(false);
+    expect(
+      isCountableHeatmapThread(
+        row("env-1", "side-chat", { lineage: { relationshipToParent: null, sideChat: true } }),
+      ),
+    ).toBe(false);
+    expect(
+      isCountableHeatmapThread(
+        row("env-1", "workflow-step", {
+          lineage: { relationshipToParent: null, workflowStep: true },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isCountableHeatmapThread(
+        row("env-1", "delegated", { delegatedFrom: { environmentId: "env-1", threadId: "p" } }),
+      ),
+    ).toBe(false);
     expect(isCountableHeatmapThread(null)).toBe(false);
   });
 
@@ -293,7 +319,9 @@ describe("activity heatmap older-settled merge", () => {
     const otherEnvSameId = row("env-2", "shared");
     const olderOnly = row("env-1", "older-only");
     const subagent = row("env-1", "subagent", { lineage: { relationshipToParent: "subagent" } });
-    const archivedOlder = row("env-1", "archived-older", { archivedAt: "2026-12-23T00:00:00.000Z" });
+    const archivedOlder = row("env-1", "archived-older", {
+      archivedAt: "2026-12-23T00:00:00.000Z",
+    });
 
     const merged = mergeActivityHeatmapThreads(
       [liveRow, subagent],
@@ -347,11 +375,7 @@ describe("activity heatmap older-settled merge", () => {
 
 describe("activity heatmap project scope and handoff visibility", () => {
   type TestRow = HeatmapThreadLike & { readonly id: string; readonly environmentId: string };
-  const row = (
-    environmentId: string,
-    id: string,
-    extra: Partial<TestRow> = {},
-  ): TestRow => ({
+  const row = (environmentId: string, id: string, extra: Partial<TestRow> = {}): TestRow => ({
     environmentId,
     id,
     projectId: "project-1",
@@ -472,13 +496,25 @@ describe("activity heatmap older-settled cache fingerprint", () => {
   it("changes when older-settled counts or the cut change, ignoring map order", () => {
     const fingerprint = olderSettledFingerprint(base);
     expect(
-      olderSettledFingerprint({ ...base, counts: counts([["project-1", 2], ["project-2", 1]]) }),
+      olderSettledFingerprint({
+        ...base,
+        counts: counts([
+          ["project-1", 2],
+          ["project-2", 1],
+        ]),
+      }),
     ).not.toBe(fingerprint);
+    expect(olderSettledFingerprint({ ...base, before: "2026-07-01T00:00:00.000Z" })).not.toBe(
+      fingerprint,
+    );
     expect(
-      olderSettledFingerprint({ ...base, before: "2026-07-01T00:00:00.000Z" }),
-    ).not.toBe(fingerprint);
-    expect(
-      olderSettledFingerprint({ ...base, counts: counts([["project-2", 1], ["project-1", 3]]) }),
+      olderSettledFingerprint({
+        ...base,
+        counts: counts([
+          ["project-2", 1],
+          ["project-1", 3],
+        ]),
+      }),
     ).toBe(fingerprint);
     expect(olderSettledFingerprint(null)).toBe("none");
   });
@@ -488,14 +524,26 @@ describe("activity heatmap older-settled cache fingerprint", () => {
     // A change in an unscoped project does not invalidate the scoped read.
     expect(
       olderSettledFingerprint(
-        { ...base, counts: counts([["project-1", 3], ["project-2", 9]]) },
+        {
+          ...base,
+          counts: counts([
+            ["project-1", 3],
+            ["project-2", 9],
+          ]),
+        },
         ["project-1"],
       ),
     ).toBe(scoped);
     // A change in a scoped project does.
     expect(
       olderSettledFingerprint(
-        { ...base, counts: counts([["project-1", 4], ["project-2", 1]]) },
+        {
+          ...base,
+          counts: counts([
+            ["project-1", 4],
+            ["project-2", 1],
+          ]),
+        },
         ["project-1"],
       ),
     ).not.toBe(scoped);
@@ -507,7 +555,10 @@ describe("activity heatmap older-settled cache fingerprint", () => {
       source(
         olderSettledFingerprint({
           ...base,
-          counts: counts([["project-1", 4], ["project-2", 1]]),
+          counts: counts([
+            ["project-1", 4],
+            ["project-2", 1],
+          ]),
         }),
       ),
     ]);
@@ -1017,9 +1068,9 @@ describe("sidebar GitHub & Usage insight slide models", () => {
     expect(costModel.peakValue).toBe(3.75);
     expect(usageSummaryLabel(2_000_000, 5, "tokens", 30)).toBe("2M · 30d");
     expect(usageSummaryLabel(2_000_000, 5, "cost", 30)).toBe("$5.00 · 30d");
-    expect(
-      usageDayTooltip({ day: "2026-12-24", totalTokens: 1_500_000, costUsd: 3.75 }),
-    ).toBe("Dec 24, 2026 · 1.50M · $3.75");
+    expect(usageDayTooltip({ day: "2026-12-24", totalTokens: 1_500_000, costUsd: 3.75 })).toBe(
+      "Dec 24, 2026 · 1.50M · $3.75",
+    );
 
     // All-zero series renders flat baseline without NaN or area fill.
     const emptyModel = buildCompactUsageChartModel(days, [], "tokens");

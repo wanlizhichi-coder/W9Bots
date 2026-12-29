@@ -1,8 +1,9 @@
-import test from "node:test";
-import assert from "node:assert/strict";
-import fsp from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+/* oxlint-disable t3code/no-polling-loop-in-tests, t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
+import * as NodeTest from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import {
   DEFAULT_BACKGROUND_MODEL,
   DEFAULT_LOCK_STALE_MS,
@@ -19,16 +20,34 @@ import {
   shouldSuppressSilentReport,
 } from "./backgroundRuntime.mjs";
 
+const test = NodeTest.default;
+const assert = NodeAssert.default;
+const fsp = NodeFSP;
+const os = NodeOS;
+const path = NodePath;
+
 const repeat = (prefix, count = 24) => `${prefix}${"Ab9_".repeat(count)}`;
 
- test("selects background models with env precedence and fable fallback", () => {
+test("selects background models with env precedence and fable fallback", () => {
   assert.equal(DEFAULT_BACKGROUND_MODEL, "gpt-6.2-sol");
   assert.equal(selectBackgroundModel("o3"), DEFAULT_BACKGROUND_MODEL);
-  assert.equal(selectBackgroundModel("o3", { env: { W9_BACKGROUND_MODEL: "gpt-6.1-sol" } }), "gpt-6.1-sol");
-  assert.equal(selectBackgroundModel("o3", { env: { W9_BACKGROUND_MODEL: "fable 5.2" } }), DEFAULT_BACKGROUND_MODEL);
-  assert.equal(selectBackgroundModel("o3", { overrideModel: "vendor/claude-fable-5-2-fast", env: { W9_BACKGROUND_MODEL: "gpt-6.1-sol" } }), DEFAULT_BACKGROUND_MODEL);
+  assert.equal(
+    selectBackgroundModel("o3", { env: { W9_BACKGROUND_MODEL: "gpt-6.1-sol" } }),
+    "gpt-6.1-sol",
+  );
+  assert.equal(
+    selectBackgroundModel("o3", { env: { W9_BACKGROUND_MODEL: "fable 5.2" } }),
+    DEFAULT_BACKGROUND_MODEL,
+  );
+  assert.equal(
+    selectBackgroundModel("o3", {
+      overrideModel: "vendor/claude-fable-5-2-fast",
+      env: { W9_BACKGROUND_MODEL: "gpt-6.1-sol" },
+    }),
+    DEFAULT_BACKGROUND_MODEL,
+  );
   assert.equal(selectBackgroundModel("o3", { overrideModel: "o3-mini" }), "o3-mini");
- });
+});
 
 test("adds no reasoning effort only for Sol models", () => {
   assert.deepEqual(backgroundRequestOptions("gpt-6.2-sol"), { reasoning_effort: "none" });
@@ -53,7 +72,7 @@ test("redacts all supported token families and private keys", () => {
     repeat("xoxb-"),
     `AIza${"A1_-".repeat(8)}`,
     `AKIA${"AB12".repeat(4)}`,
-    `Bearer ${"tokenValue_123456"}`,
+    `Bearer tokenValue_123456`,
     "api_key=Abcdef_123456789",
     "token='Zyx987_6543210'",
     "secret=SuperSecret_12345",
@@ -63,19 +82,33 @@ test("redacts all supported token families and private keys", () => {
   const redacted = redactSecretsText(text);
   assert.equal((redacted.match(/\[REDACTED\]/g) || []).length, 17);
   assert.match(redacted, /\[REDACTED PRIVATE KEY\]/);
-  assert.doesNotMatch(redacted, /sk-proj-|sk-ant-|ghp_|github_pat_|xoxb-|AIza|AKIA|Bearer tokenValue|api_key=Abcdef|SuperSecret|Pass_word/);
+  assert.doesNotMatch(
+    redacted,
+    /sk-proj-|sk-ant-|ghp_|github_pat_|xoxb-|AIza|AKIA|Bearer tokenValue|api_key=Abcdef|SuperSecret|Pass_word/,
+  );
 });
 
 test("keeps ordinary URLs, e-mails, paths, prose, and placeholders intact", () => {
-  const text = "访问 https://example.com/api?x=1，联系 user@example.com，文件 /tmp/token.txt，api_key=your_api_key，token=<token>，密码=short";
+  const text =
+    "访问 https://example.com/api?x=1，联系 user@example.com，文件 /tmp/token.txt，api_key=your_api_key，token=<token>，密码=short";
   assert.equal(redactSecretsText(text), text);
-  assert.match(redactSecretsText("https://example.com/path/sk-proj-abcdefghijklmnopqrstuv"), /https:\/\/example.com\/path\/sk-proj-/);
+  assert.match(
+    redactSecretsText("https://example.com/path/sk-proj-abcdefghijklmnopqrstuv"),
+    /https:\/\/example.com\/path\/sk-proj-/,
+  );
   assert.equal(redactSecretsText(null), "");
   assert.equal(redactSecretsText(42), "");
 });
 
 test("detects pure quiet markers and protects substantive reports", () => {
-  for (const marker of ["[[no-update]]", "[SILENT]", "NO_REPLY", "No response requested.", "`[[NO-UPDATE]].`", "  no_reply。  "]) {
+  for (const marker of [
+    "[[no-update]]",
+    "[SILENT]",
+    "NO_REPLY",
+    "No response requested.",
+    "`[[NO-UPDATE]].`",
+    "  no_reply。  ",
+  ]) {
     const result = isQuietNoUpdateReply(marker);
     assert.equal(result.quiet, true, marker);
     assert.equal(result.cleaned, "", marker);
@@ -86,18 +119,30 @@ test("detects pure quiet markers and protects substantive reports", () => {
 });
 
 test("parses memory JSON, fenced JSON, embedded JSON, redacts, deduplicates, and caps facts", () => {
-  assert.deepEqual(parseMemoryReviewFacts('{"facts":["用户偏好中文", "用户偏好中文", "x", ""]}'), ["用户偏好中文"]);
-  assert.deepEqual(parseMemoryReviewFacts('说明\n```json\n{"facts":["项目使用 TypeScript"]}\n```\n结束'), ["项目使用 TypeScript"]);
-  assert.deepEqual(parseMemoryReviewFacts('前言 {"facts":["token sk-proj-' + "A1b_".repeat(8) + '"]} 后文'), ["token [REDACTED]"]);
+  assert.deepEqual(parseMemoryReviewFacts('{"facts":["用户偏好中文", "用户偏好中文", "x", ""]}'), [
+    "用户偏好中文",
+  ]);
+  assert.deepEqual(
+    parseMemoryReviewFacts('说明\n```json\n{"facts":["项目使用 TypeScript"]}\n```\n结束'),
+    ["项目使用 TypeScript"],
+  );
+  assert.deepEqual(
+    parseMemoryReviewFacts('前言 {"facts":["token sk-proj-' + "A1b_".repeat(8) + '"]} 后文'),
+    ["token [REDACTED]"],
+  );
   assert.deepEqual(parseMemoryReviewFacts("```json\n{bad\n```"), []);
   const many = JSON.stringify({ facts: Array.from({ length: 10 }, (_, i) => `长期事实 ${i + 1}`) });
   assert.equal(parseMemoryReviewFacts(many).length, 8);
-  const long = parseMemoryReviewFacts(JSON.stringify({ facts: ["足够长的事实" + "x".repeat(300)] }));
+  const long = parseMemoryReviewFacts(
+    JSON.stringify({ facts: ["足够长的事实" + "x".repeat(300)] }),
+  );
   assert.equal(long[0].length, 220);
 });
 
 function makeHarness({ bot, callLlm, ...extra } = {}) {
-  let current = structuredClone(bot || { botKey: "b1", model: "gpt-6.2-sol", memory: [], messages: [] });
+  let current = structuredClone(
+    bot || { botKey: "b1", model: "gpt-6.2-sol", memory: [], messages: [] },
+  );
   const saves = [];
   const reviewer = createIdleMemoryReviewer({
     loadBot: async () => structuredClone(current),
@@ -110,7 +155,13 @@ function makeHarness({ bot, callLlm, ...extra } = {}) {
     callLlm: callLlm || (async () => '{"facts":[]}'),
     ...extra,
   });
-  return { reviewer, get bot() { return current; }, saves };
+  return {
+    reviewer,
+    get bot() {
+      return current;
+    },
+    saves,
+  };
 }
 
 const msg = (id, role, content) => ({ id, role, content });
@@ -118,7 +169,12 @@ const msg = (id, role, content) => ({ id, role, content });
 test("runs at turn threshold, advances cursor, and does not double-review", async () => {
   let calls = 0;
   const h = makeHarness({
-    bot: { botKey: "b1", model: "gpt-6.2-sol", memory: [], messages: [msg("m1", "user", "请记住我偏好中文")], },
+    bot: {
+      botKey: "b1",
+      model: "gpt-6.2-sol",
+      memory: [],
+      messages: [msg("m1", "user", "请记住我偏好中文")],
+    },
     callLlm: async ({ model, requestOptions }) => {
       calls += 1;
       assert.equal(model, "gpt-6.2-sol");
@@ -131,7 +187,8 @@ test("runs at turn threshold, advances cursor, and does not double-review", asyn
   h.reviewer.notifyTurnEnded("b1");
   h.reviewer.notifyTurnEnded("b1");
   await new Promise((resolve) => setImmediate(resolve));
-  for (let i = 0; i < 20 && calls === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+  for (let i = 0; i < 20 && calls === 0; i += 1)
+    await new Promise((resolve) => setTimeout(resolve, 1));
   assert.equal(calls, 1);
   assert.deepEqual(h.bot.memory, ["用户偏好中文"]);
   assert.equal(h.bot.memoryCursorMsgId, "m1");
@@ -155,8 +212,19 @@ test("advances cursor even when extraction returns no facts", async () => {
 test("uses idle timer only after minimum turns and supports cursor fallback", async () => {
   let calls = 0;
   const h = makeHarness({
-    bot: { botKey: "idle", memory: [], messages: [msg("a", "user", "第一条偏好"), msg("b", "assistant", "已记录"), msg("c", "user", "第二条偏好")] },
-    callLlm: async () => { calls += 1; return '{"facts":["用户有长期偏好"]}'; },
+    bot: {
+      botKey: "idle",
+      memory: [],
+      messages: [
+        msg("a", "user", "第一条偏好"),
+        msg("b", "assistant", "已记录"),
+        msg("c", "user", "第二条偏好"),
+      ],
+    },
+    callLlm: async () => {
+      calls += 1;
+      return '{"facts":["用户有长期偏好"]}';
+    },
     turnInterval: 10,
     minTurnsForIdle: 3,
     idleMs: 10,
@@ -172,7 +240,8 @@ test("deduplicates memory and caps persisted memory at 80 items", async () => {
   const memory = Array.from({ length: 79 }, (_, i) => `旧事实 ${i}`);
   const h = makeHarness({
     bot: { botKey: "cap", memory, messages: [msg("x", "user", "请记录新事实")] },
-    callLlm: async () => JSON.stringify({ facts: ["旧事实 1", "新事实 A", "新事实 A", "新事实 B"] }),
+    callLlm: async () =>
+      JSON.stringify({ facts: ["旧事实 1", "新事实 A", "新事实 A", "新事实 B"] }),
   });
   const result = await h.reviewer.runReviewNow("cap");
   assert.equal(result.added, 2);
@@ -184,7 +253,9 @@ test("serializes concurrent reviews per bot", async () => {
   let active = 0;
   let maxActive = 0;
   let release;
-  const gate = new Promise((resolve) => { release = resolve; });
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
   const h = makeHarness({
     bot: { botKey: "serial", memory: [], messages: [msg("x", "user", "长期约定")] },
     callLlm: async () => {
@@ -210,7 +281,10 @@ test("disabled mode and dispose prevent work and clear timers", async () => {
   let calls = 0;
   const h = makeHarness({
     bot: { botKey: "disabled", memory: [], messages: [msg("x", "user", "事实")] },
-    callLlm: async () => { calls += 1; return '{"facts":["事实内容"]}'; },
+    callLlm: async () => {
+      calls += 1;
+      return '{"facts":["事实内容"]}';
+    },
     enabled: false,
     idleMs: 1,
   });
@@ -229,11 +303,16 @@ test("disabled mode and dispose prevent work and clear timers", async () => {
 });
 
 test("redactSecretsText redacts prefixed env vars, JSON/YAML colons, JSON Bearer safely, and trailing hyphens", () => {
-  const envLine = "W9_T3_MCP_TOKEN=abcdef1234567890 OPENAI_API_KEY=xyz9876543210987 DB_PASSWORD=superSecretValue123";
+  const envLine =
+    "W9_T3_MCP_TOKEN=abcdef1234567890 OPENAI_API_KEY=xyz9876543210987 DB_PASSWORD=superSecretValue123";
   const redactedEnv = redactSecretsText(envLine);
-  assert.equal(redactedEnv, "W9_T3_MCP_TOKEN=[REDACTED] OPENAI_API_KEY=[REDACTED] DB_PASSWORD=[REDACTED]");
+  assert.equal(
+    redactedEnv,
+    "W9_T3_MCP_TOKEN=[REDACTED] OPENAI_API_KEY=[REDACTED] DB_PASSWORD=[REDACTED]",
+  );
 
-  const jsonPayload = '{"api_key": "abcdef1234567890", "auth": "Bearer eyJhbGciOiJIUzI1NiJ9.payload"}';
+  const jsonPayload =
+    '{"api_key": "abcdef1234567890", "auth": "Bearer eyJhbGciOiJIUzI1NiJ9.payload"}';
   const redactedJson = redactSecretsText(jsonPayload);
   const parsed = JSON.parse(redactedJson);
   assert.equal(parsed.api_key, "[REDACTED]");
@@ -375,30 +454,43 @@ test("redacts Stripe, Basic, URL credentials, and database connection keys witho
   assert.ok(!output.includes("QWxhZGRpbjpvcGVu"));
   assert.ok(output.includes("postgres://[REDACTED]:[REDACTED]@example.test/db"));
   assert.ok(output.includes("database_url=[REDACTED]"));
-  assert.equal(redactSecretsText("https://example.test/path user@example.test"), "https://example.test/path user@example.test");
+  assert.equal(
+    redactSecretsText("https://example.test/path user@example.test"),
+    "https://example.test/path user@example.test",
+  );
 });
 
 test("sanitizes subagent environment and reaps only verified local command", async () => {
   const { sanitizeSubagentEnv, reapOrphanedSubagentProcess } = await import("./subagentRunner.mjs");
-  const env = sanitizeSubagentEnv({ PATH: "/bin", HOME: "/tmp", W9_SECRET: "x", API_TOKEN: "y", NORMAL: "ok" }, { EXTRA: "yes", COOKIE: "no" });
+  const env = sanitizeSubagentEnv(
+    { PATH: "/bin", HOME: "/tmp", W9_SECRET: "x", API_TOKEN: "y", NORMAL: "ok" },
+    { EXTRA: "yes", COOKIE: "no" },
+  );
   assert.deepEqual(env, { PATH: "/bin", HOME: "/tmp", NORMAL: "ok", EXTRA: "yes" });
   const signals = [];
   const result = await reapOrphanedSubagentProcess(
     { pid: 123, pgid: -123, cwd: "/tmp", expectedCmd: "codex" },
-    { execFileFn: async () => ({ stdout: "123 codex exec --ephemeral" }), killFn: (pid, signal) => signals.push([pid, signal]) },
+    {
+      execFileFn: async () => ({ stdout: "123 codex exec --ephemeral" }),
+      killFn: (pid, signal) => signals.push([pid, signal]),
+    },
   );
   assert.equal(result.ok, true);
-  assert.deepEqual(signals, [[-123, "SIGTERM"], [-123, "SIGKILL"]]);
+  assert.deepEqual(signals, [
+    [-123, "SIGTERM"],
+    [-123, "SIGKILL"],
+  ]);
   const skipped = await reapOrphanedSubagentProcess(
     { pid: 123, cwd: "/tmp", expectedCmd: "claude" },
-    { execFileFn: async () => ({ stdout: "123 unrelated-process" }), killFn: () => { throw new Error("must not kill"); } },
+    {
+      execFileFn: async () => ({ stdout: "123 unrelated-process" }),
+      killFn: () => {
+        throw new Error("must not kill");
+      },
+    },
   );
   assert.equal(skipped.reason, "command_mismatch");
 });
-
-// ---------------------------------------------------------------------------
-// Nonce-guarded lockfile
-// ---------------------------------------------------------------------------
 
 async function makeLockDir(t, prefix = "w9-lock-") {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -409,7 +501,10 @@ async function makeLockDir(t, prefix = "w9-lock-") {
 test("lock defaults: 15s stale window and 16s max wait", () => {
   assert.equal(DEFAULT_LOCK_STALE_MS, 15_000);
   assert.equal(DEFAULT_LOCK_TIMEOUT_MS, 16_000);
-  assert.ok(DEFAULT_LOCK_TIMEOUT_MS > DEFAULT_LOCK_STALE_MS, "waiters must outlast the stale window");
+  assert.ok(
+    DEFAULT_LOCK_TIMEOUT_MS > DEFAULT_LOCK_STALE_MS,
+    "waiters must outlast the stale window",
+  );
 });
 
 test("acquireNonceFileLock writes pid/nonce/acquiredAt and releases only its own lock", async (t) => {
@@ -424,10 +519,18 @@ test("acquireNonceFileLock writes pid/nonce/acquiredAt and releases only its own
 
   // TOCTOU: simulate takeover by another holder (different nonce); the old
   // holder's release must NOT unlink the new holder's lock.
-  const foreign = JSON.stringify({ pid: 424242, nonce: "0123456789abcdef", acquiredAt: Date.now() });
+  const foreign = JSON.stringify({
+    pid: 424242,
+    nonce: "0123456789abcdef",
+    acquiredAt: Date.now(),
+  });
   await fsp.writeFile(lockPath, foreign, "utf8");
   await releaseA();
-  assert.equal(await fsp.readFile(lockPath, "utf8"), foreign, "stale holder must not delete the new holder's lock");
+  assert.equal(
+    await fsp.readFile(lockPath, "utf8"),
+    foreign,
+    "stale holder must not delete the new holder's lock",
+  );
   await releaseA(); // idempotent
   assert.equal(await fsp.readFile(lockPath, "utf8"), foreign);
 
@@ -524,8 +627,17 @@ test("acquireNonceFileLock times out on a fresh foreign lock and preserves it", 
 test("acquireNonceFileLock reclaims legacy timestamp-only and corrupt stale locks", async (t) => {
   const dir = await makeLockDir(t, "w9-lock-legacy-");
   const legacyPath = path.join(dir, "legacy.lock");
-  await fsp.writeFile(legacyPath, JSON.stringify({ pid: 12345, timestamp: Date.now() - 60_000 }), "utf8");
-  const releaseLegacy = await acquireNonceFileLock(legacyPath, { staleMs: 50, timeoutMs: 1000, pollMinMs: 5, pollMaxMs: 10 });
+  await fsp.writeFile(
+    legacyPath,
+    JSON.stringify({ pid: 12345, timestamp: Date.now() - 60_000 }),
+    "utf8",
+  );
+  const releaseLegacy = await acquireNonceFileLock(legacyPath, {
+    staleMs: 50,
+    timeoutMs: 1000,
+    pollMinMs: 5,
+    pollMaxMs: 10,
+  });
   await releaseLegacy();
   await assert.rejects(fsp.readFile(legacyPath, "utf8"), (error) => error.code === "ENOENT");
 
@@ -534,14 +646,15 @@ test("acquireNonceFileLock reclaims legacy timestamp-only and corrupt stale lock
   await fsp.writeFile(corruptPath, "{not-json", "utf8");
   const old = new Date(Date.now() - 60_000);
   await fsp.utimes(corruptPath, old, old);
-  const releaseCorrupt = await acquireNonceFileLock(corruptPath, { staleMs: 50, timeoutMs: 1000, pollMinMs: 5, pollMaxMs: 10 });
+  const releaseCorrupt = await acquireNonceFileLock(corruptPath, {
+    staleMs: 50,
+    timeoutMs: 1000,
+    pollMinMs: 5,
+    pollMaxMs: 10,
+  });
   await releaseCorrupt();
   await assert.rejects(fsp.readFile(corruptPath, "utf8"), (error) => error.code === "ENOENT");
 });
-
-// ---------------------------------------------------------------------------
-// Structured silent reports
-// ---------------------------------------------------------------------------
 
 test("structured silence: JSON and fenced-JSON silent receipts are suppressed", () => {
   const positives = [
@@ -566,7 +679,10 @@ test("structured silence: JSON and fenced-JSON silent receipts are suppressed", 
     const decision = shouldSuppressSilentReport(text);
     assert.equal(decision.suppress, true, text);
     assert.equal(decision.cleaned, "", text);
-    assert.ok(decision.reason === "structured_json" || decision.reason === "fenced_json", decision.reason);
+    assert.ok(
+      decision.reason === "structured_json" || decision.reason === "fenced_json",
+      decision.reason,
+    );
     // isQuietNoUpdateReply (used by server.mjs proactive reporting) agrees.
     assert.deepEqual(isQuietNoUpdateReply(text), { quiet: true, cleaned: "" }, text);
   }
@@ -623,8 +739,8 @@ test("structured silence: failure/alert/content payloads are never swallowed wit
     "NO_REPLY，已完成",
     "任务已完成，如果下次无需通知请输出 [[no-update]]",
     "已完成迁移并推送，无异常。",
-    "结果如下：\n```json\n{\"silent\":true}\n```",
-    "说明：{\"silent\":true}",
+    '结果如下：\n```json\n{"silent":true}\n```',
+    '说明：{"silent":true}',
     '["silent"]',
     "null",
     "",
@@ -632,24 +748,35 @@ test("structured silence: failure/alert/content payloads are never swallowed wit
     undefined,
   ];
   for (const text of negatives) {
-    assert.equal(isStructuredSilentReport(text), false, `must not suppress: ${JSON.stringify(text)}`);
+    assert.equal(
+      isStructuredSilentReport(text),
+      false,
+      `must not suppress: ${JSON.stringify(text)}`,
+    );
     const decision = shouldSuppressSilentReport(text);
     assert.equal(decision.suppress, false, `must not suppress: ${JSON.stringify(text)}`);
-    assert.equal(decision.cleaned, typeof text === "string" ? text.trim() : "", "non-silent text stays intact");
-    assert.equal(isQuietNoUpdateReply(text).quiet, false, `must not suppress: ${JSON.stringify(text)}`);
+    assert.equal(
+      decision.cleaned,
+      typeof text === "string" ? text.trim() : "",
+      "non-silent text stays intact",
+    );
+    assert.equal(
+      isQuietNoUpdateReply(text).quiet,
+      false,
+      `must not suppress: ${JSON.stringify(text)}`,
+    );
   }
 });
 
 test("structured silence: options can disable structured or marker detection", () => {
-  assert.equal(shouldSuppressSilentReport('{"silent":true}', { structured: false }).suppress, false);
+  assert.equal(
+    shouldSuppressSilentReport('{"silent":true}', { structured: false }).suppress,
+    false,
+  );
   assert.equal(shouldSuppressSilentReport("[SILENT]", { markers: false }).suppress, false);
   assert.equal(shouldSuppressSilentReport("[SILENT]", { structured: false }).suppress, true);
   assert.equal(shouldSuppressSilentReport('{"silent":true}', { markers: false }).suppress, true);
 });
-
-// ---------------------------------------------------------------------------
-// Subagent environment passthrough allowlist
-// ---------------------------------------------------------------------------
 
 test("subagent env passthrough: W9_SUBAGENT_PASSTHROUGH_ENV forwards allowlisted vars only", async () => {
   const { sanitizeSubagentEnv, parseSubagentPassthroughEnv } = await import("./subagentRunner.mjs");
@@ -672,7 +799,8 @@ test("subagent env passthrough: W9_SUBAGENT_PASSTHROUGH_ENV forwards allowlisted
   const baseEnv = {
     PATH: "/bin",
     HOME: "/tmp",
-    W9_SUBAGENT_PASSTHROUGH_ENV: "HTTP_PROXY,HTTPS_PROXY,NO_PROXY,FOO_BAR,MY_API_KEY,DB_SECRET,BAD-NAME,W9_INTERNAL",
+    W9_SUBAGENT_PASSTHROUGH_ENV:
+      "HTTP_PROXY,HTTPS_PROXY,NO_PROXY,FOO_BAR,MY_API_KEY,DB_SECRET,BAD-NAME,W9_INTERNAL",
     HTTP_PROXY: "http://127.0.0.1:7890",
     HTTPS_PROXY: "http://127.0.0.1:7890",
     NO_PROXY: "localhost,127.0.0.1",
@@ -690,15 +818,30 @@ test("subagent env passthrough: W9_SUBAGENT_PASSTHROUGH_ENV forwards allowlisted
   assert.equal(env.FOO_BAR, "1");
   assert.equal(env.NORMAL, "ok");
   assert.equal(env.PATH, "/bin");
-  assert.equal(env.MY_API_KEY, "allowlisted-non-hard-denied", "explicit allowlist overrides heuristic api_key filter");
+  assert.equal(
+    env.MY_API_KEY,
+    "allowlisted-non-hard-denied",
+    "explicit allowlist overrides heuristic api_key filter",
+  );
   assert.equal(env.UNLISTED_API_KEY, undefined, "non-allowlisted api_key stays stripped");
   assert.equal(env.DB_SECRET, undefined, "hard-denied SECRET never passes through");
   assert.equal(env.W9_INTERNAL, undefined, "W9_* is never passed through");
-  assert.equal(env.W9_SUBAGENT_PASSTHROUGH_ENV, undefined, "the allowlist variable itself is not forwarded");
+  assert.equal(
+    env.W9_SUBAGENT_PASSTHROUGH_ENV,
+    undefined,
+    "the allowlist variable itself is not forwarded",
+  );
   assert.equal(Object.hasOwn(env, "BAD-NAME"), false);
 
   // No allowlist -> existing strict behavior is unchanged.
-  const strict = sanitizeSubagentEnv({ PATH: "/bin", HTTP_PROXY: "http://p", MY_API_KEY: "x", API_TOKEN: "y", W9_SECRET: "z", NORMAL: "ok" });
+  const strict = sanitizeSubagentEnv({
+    PATH: "/bin",
+    HTTP_PROXY: "http://p",
+    MY_API_KEY: "x",
+    API_TOKEN: "y",
+    W9_SECRET: "z",
+    NORMAL: "ok",
+  });
   assert.deepEqual(strict, { PATH: "/bin", HTTP_PROXY: "http://p", NORMAL: "ok" });
 
   // Explicit options override and whitespace-separated allowlist.
@@ -720,7 +863,12 @@ test("subagent env passthrough: W9_SUBAGENT_PASSTHROUGH_ENV forwards allowlisted
 test("subagent command spec reads W9_SUBAGENT_PASSTHROUGH_ENV from process.env", async () => {
   const { buildSubagentCommandSpec } = await import("./subagentRunner.mjs");
   const saved = {};
-  const keys = ["W9_SUBAGENT_PASSTHROUGH_ENV", "W9_TEST_PROXY_URL", "W9_TEST_TOKEN", "W9_TEST_UNLISTED"];
+  const keys = [
+    "W9_SUBAGENT_PASSTHROUGH_ENV",
+    "W9_TEST_PROXY_URL",
+    "W9_TEST_TOKEN",
+    "W9_TEST_UNLISTED",
+  ];
   for (const key of keys) saved[key] = process.env[key];
   try {
     process.env.W9_SUBAGENT_PASSTHROUGH_ENV = "W9_TEST_PROXY_URL, W9_TEST_TOKEN";

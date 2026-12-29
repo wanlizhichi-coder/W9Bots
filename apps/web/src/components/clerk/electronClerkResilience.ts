@@ -5,10 +5,10 @@ const CACHE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const CACHE_FUTURE_SKEW_MS = 60 * 1000;
 const PLACEHOLDER_CLIENT_IDS = new Set(["client_init", "client_DUMMY_ID"]);
 
-export const CLERK_RECOVERY_DELAYS_MS = [1_500, 3_000, 5_000, 10_000, 15_000] as const;
-export const CLERK_DEGRADED_RECOVERY_DELAYS_MS = [2_000, 4_000, 8_000, 15_000] as const;
-export const CLERK_LOADING_WATCHDOG_MS = 10_000;
-export const CLERK_UI_SCRIPT_TIMEOUT_MS = 15_000;
+const CLERK_RECOVERY_DELAYS_MS = [1_500, 3_000, 5_000, 10_000, 15_000] as const;
+const CLERK_DEGRADED_RECOVERY_DELAYS_MS = [2_000, 4_000, 8_000, 15_000] as const;
+const CLERK_LOADING_WATCHDOG_MS = 10_000;
+const CLERK_UI_SCRIPT_TIMEOUT_MS = 15_000;
 
 export interface CachedClerkResources {
   readonly environment: Record<string, unknown>;
@@ -43,7 +43,11 @@ export interface RecoverableClerkLike {
     readonly __internal_toSnapshot?: () => unknown;
   } | null;
   readonly user?: { readonly id?: string } | null;
-  on?: (event: string, listener: (payload: unknown) => void, options?: { notify?: boolean }) => void;
+  on?: (
+    event: string,
+    listener: (payload: unknown) => void,
+    options?: { notify?: boolean },
+  ) => void;
   off?: (event: string, listener: (payload: unknown) => void) => void;
   __internal_reloadInitialResources?: () => Promise<void>;
 }
@@ -74,7 +78,7 @@ export function fingerprintToken(token: string): string {
   return `${token.length}:${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
 }
 
-export function isRealClerkClientId(id: unknown): id is string {
+function isRealClerkClientId(id: unknown): id is string {
   return typeof id === "string" && id.length > 0 && !PLACEHOLDER_CLIENT_IDS.has(id);
 }
 
@@ -134,6 +138,7 @@ export function saveCachedClerkResources(input: {
     clearCachedClerkResources(input.publishableKey, storage);
     return false;
   }
+  // oxlint-disable-next-line t3code/no-rpc-permission-bypass -- Clerk client snapshot object, not a T3 environment RPC client
   const sanitizedClient = sanitizeClientSnapshot(input.client);
   if (!sanitizedClient || !isRecord(input.environment)) {
     return false;
@@ -192,6 +197,7 @@ export function loadCachedClerkResources(input: {
       clearCachedClerkResources(input.publishableKey, storage);
       return null;
     }
+    // oxlint-disable-next-line t3code/no-rpc-permission-bypass -- Clerk client snapshot object, not a T3 environment RPC client
     const sanitizedClient = sanitizeClientSnapshot(parsed.client);
     if (!sanitizedClient || !isRecord(parsed.environment)) {
       clearCachedClerkResources(input.publishableKey, storage);
@@ -207,7 +213,7 @@ export function loadCachedClerkResources(input: {
   }
 }
 
-export function computeBackoffDelay(
+function computeBackoffDelay(
   attempt: number,
   ladder: readonly number[] = CLERK_RECOVERY_DELAYS_MS,
 ): number {
@@ -222,6 +228,7 @@ export function persistClerkSnapshotIfEligible(input: {
   readonly token: string | null;
   readonly storage?: SnapshotStorage | null;
 }): void {
+  // oxlint-disable-next-line t3code/no-rpc-permission-bypass -- Clerk SDK client state, not a T3 environment RPC client
   const clientId = input.clerk.client?.id;
   if (!isRealClerkClientId(clientId)) return;
   if (!input.clerk.user?.id) {
@@ -229,6 +236,7 @@ export function persistClerkSnapshotIfEligible(input: {
     return;
   }
   const environmentSnapshot = input.clerk.environment?.__internal_toSnapshot?.();
+  // oxlint-disable-next-line t3code/no-rpc-permission-bypass -- Clerk SDK client state, not a T3 environment RPC client
   const clientSnapshot = input.clerk.client?.__internal_toSnapshot?.();
   if (environmentSnapshot && clientSnapshot) {
     saveCachedClerkResources({
@@ -236,7 +244,7 @@ export function persistClerkSnapshotIfEligible(input: {
       token: input.token,
       environment: environmentSnapshot,
       client: clientSnapshot,
-      storage: input.storage,
+      ...(input.storage !== undefined ? { storage: input.storage } : {}),
     });
   }
 }
@@ -423,7 +431,10 @@ function readGlobalClerkUICtor(): ClerkUIConstructor | null {
   return typeof ctor === "function" ? ctor : null;
 }
 
-function loadClerkUIScriptOnce(options: ClerkUIScriptOptions, timeoutMs: number): Promise<ClerkUIConstructor> {
+function loadClerkUIScriptOnce(
+  options: ClerkUIScriptOptions,
+  timeoutMs: number,
+): Promise<ClerkUIConstructor> {
   const existingCtor = readGlobalClerkUICtor();
   if (existingCtor) return Promise.resolve(existingCtor);
   if (typeof document === "undefined") {

@@ -1,17 +1,4 @@
-/**
- * W9Bots v3 — Unified HTTP/SSE Router (Wave B / W-B2)
- *
- * Wires every v3 subsystem behind a single `handleRequest(req, res, urlObj)`
- * dispatcher that mounts under:
- *   - /api/v3/*
- *   - /.well-known/agent-card.json
- *   - /a2a/*
- *
- * Any other path returns `false` without touching the response so the host
- * `server.mjs` can continue serving the legacy v2 routes unchanged.
- *
- * Clean-room implementation using Node.js built-ins only.
- */
+/** W9Bots v3 — Unified HTTP/SSE Router (Wave B / W-B2) */
 
 import { W9Error, W9_V3_VERSION, PRINCIPAL_ROLES, scrubSecrets, randomId } from "./contracts.mjs";
 import { openV3Database } from "./db.mjs";
@@ -47,7 +34,13 @@ import {
 const MAX_JSON_BODY_BYTES = 4 * 1024 * 1024;
 const APPROVAL_STREAM_HEARTBEAT_MS = 15_000;
 const VALID_PRINCIPAL_ROLES = new Set(Object.values(PRINCIPAL_ROLES));
-const VALID_BOT_STATUSES = new Set(["pending_approval", "ready", "paused_budget", "paused", "terminated"]);
+const VALID_BOT_STATUSES = new Set([
+  "pending_approval",
+  "ready",
+  "paused_budget",
+  "paused",
+  "terminated",
+]);
 const VALID_SIGNAL_COVERAGE = new Set(["none", "partial", "complete"]);
 const HUMAN_ROLES = new Set(["human", "operator", "admin", "operator-ui"]);
 // Machine principals that must never claim a human identity or mint privileged
@@ -78,10 +71,6 @@ const MEMORY_PROPOSAL_STATUSES = new Set(["pending", "accepted", "rejected", "me
  */
 const SENSITIVE_KEY_RE =
   /(token|secret|password|passwd|passphrase|privatekey|apikey|authorization|cookie|credentials?|ticket|encryptkey|encodingaeskey|signingkey)$/i;
-
-// ---------------------------------------------------------------------------
-// Small pure helpers
-// ---------------------------------------------------------------------------
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -187,10 +176,16 @@ function mapError(err) {
     typeof err?.code === "string" && /^[A-Z][A-Z0-9_]*$/.test(err.code) ? err.code : null;
 
   if (explicitCode === "MEMORY_VERSION_CONFLICT" || message === "MEMORY_VERSION_CONFLICT") {
-    return { status: 409, body: { error: "room memory version conflict", code: "MEMORY_VERSION_CONFLICT" } };
+    return {
+      status: 409,
+      body: { error: "room memory version conflict", code: "MEMORY_VERSION_CONFLICT" },
+    };
   }
   if (explicitCode === "MEMORY_TOO_LARGE" || message === "MEMORY_TOO_LARGE") {
-    return { status: 413, body: { error: "room memory exceeds the size limit", code: "MEMORY_TOO_LARGE" } };
+    return {
+      status: 413,
+      body: { error: "room memory exceeds the size limit", code: "MEMORY_TOO_LARGE" },
+    };
   }
   if (message === "ROOM_NOT_FOUND") {
     return { status: 404, body: { error: "room not found", code: "ROOM_NOT_FOUND" } };
@@ -200,15 +195,24 @@ function mapError(err) {
   }
   if (
     explicitCode === "HANDLE_CONFLICT" ||
-    /UNIQUE constraint failed:\s*group_room_members\.room_id,\s*group_room_members\.handle/i.test(message)
+    /UNIQUE constraint failed:\s*group_room_members\.room_id,\s*group_room_members\.handle/i.test(
+      message,
+    )
   ) {
-    return { status: 409, body: { error: "room member handle conflicts with an active member", code: "HANDLE_CONFLICT" } };
+    return {
+      status: 409,
+      body: {
+        error: "room member handle conflicts with an active member",
+        code: "HANDLE_CONFLICT",
+      },
+    };
   }
   if (err instanceof TypeError || err instanceof RangeError) {
     return { status: 400, body: { error: message, code: "INVALID_ARGUMENT" } };
   }
   if (explicitCode) {
-    const status = Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599 ? err.status : 400;
+    const status =
+      Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599 ? err.status : 400;
     return { status, body: { error: message, code: explicitCode } };
   }
   return { status: 500, body: { error: "internal server error", code: "INTERNAL_ERROR" } };
@@ -311,17 +315,7 @@ function mapBotRowPublic(row) {
   };
 }
 
-/**
- * Idempotently register a bot in `v3_bots` so group-room mentions can be woken.
- *
- * Call as `ensureBotRegistered(store, { botId, name, role, model, hostId, status })`
- * (a single options object carrying `store`/`db` is also accepted). The first
- * call inserts the row (`INSERT OR IGNORE`); later calls only refresh name/role
- * and the adapter model/hostId when non-empty values are supplied. Existing
- * status, budgets and concurrency limits are never overwritten.
- *
- * @returns {object|null} the camelCase bot row
- */
+/** Idempotently register a bot in `v3_bots` so group-room mentions can be woken. */
 export function ensureBotRegistered(storeOrOptions, maybeOptions) {
   let store = null;
   let opts = {};
@@ -346,9 +340,12 @@ export function ensureBotRegistered(storeOrOptions, maybeOptions) {
   const roleProvided = typeof opts.role === "string" && opts.role.trim().length > 0;
   const role = roleProvided ? opts.role.trim().slice(0, 200) : "";
   const model =
-    typeof opts.model === "string" && opts.model.trim().length > 0 ? opts.model.trim().slice(0, 200) : null;
+    typeof opts.model === "string" && opts.model.trim().length > 0
+      ? opts.model.trim().slice(0, 200)
+      : null;
   const hostIdRaw = pick(opts, "hostId", "host_id");
-  const hostId = typeof hostIdRaw === "string" && hostIdRaw.trim().length > 0 ? hostIdRaw.trim() : null;
+  const hostId =
+    typeof hostIdRaw === "string" && hostIdRaw.trim().length > 0 ? hostIdRaw.trim() : null;
   const statusRaw = pick(opts, "status");
   const status = VALID_BOT_STATUSES.has(statusRaw) ? statusRaw : "ready";
   const nowRaw = Number(pick(opts, "nowMs", "now_ms") ?? NaN);
@@ -388,7 +385,13 @@ export function ensureBotRegistered(storeOrOptions, maybeOptions) {
       if (nextName !== row.name || nextRole !== row.role || configChanged) {
         db.prepare(
           "UPDATE v3_bots SET name = ?, role = ?, adapter_config_json = ?, updated_at_ms = ? WHERE bot_id = ?",
-        ).run(nextName, nextRole, configChanged ? JSON.stringify(config) : row.adapter_config_json, ts, botId);
+        ).run(
+          nextName,
+          nextRole,
+          configChanged ? JSON.stringify(config) : row.adapter_config_json,
+          ts,
+          botId,
+        );
       }
     }
     return mapBotRowPublic(db.prepare("SELECT * FROM v3_bots WHERE bot_id = ?").get(botId));
@@ -407,7 +410,11 @@ function botScopeCovers(callerPattern, requestedPattern) {
 }
 
 /** Validate a non-empty string field and return the trimmed-free original value. */
-function requireRoomString(value, field, { required = true, maxLength = MAX_ROOM_FIELD_LENGTH } = {}) {
+function requireRoomString(
+  value,
+  field,
+  { required = true, maxLength = MAX_ROOM_FIELD_LENGTH } = {},
+) {
   if (value === undefined || value === null) {
     if (!required) return undefined;
     throw new W9Error("INVALID_INPUT", `${field} must be a non-empty string`, 400);
@@ -446,46 +453,11 @@ function makeRoute(method, pattern, handler, paramNames = null) {
   return { method: String(method).toUpperCase(), regex, names, handler };
 }
 
-// ---------------------------------------------------------------------------
-// Runtime factory
-// ---------------------------------------------------------------------------
-
-/**
- * Create the unified v3 runtime.
- *
- * @param {object} [options]
- * @param {string} [options.dbPath=":memory:"]
- * @param {string|Buffer} [options.signingSecret]
- * @param {string|Buffer} [options.masterSecret]
- * @param {string[]} [options.allowedOrigins]
- * @param {"permissive"|"enforce"} [options.authMode="permissive"]
- * @param {string} [options.localHostName]
- * @param {string} [options.localFingerprint]
- * @param {object|Function|null} [options.syncAndPerf] Optional incremental-sync/metrics hooks.
- *   Either an object `{ messageStore, metrics, agentPool, ... }` or a factory
- *   `(runtime) => hooks` called after the store is opened. When provided, the router
- *   mounts `GET /api/v3/bots/:botKey/messages/delta` and `GET /api/v3/metrics`.
- * @param {() => number} [options.now]
- * @param {Function|null} [options.executeRoomWakeup] Optional async room-wakeup executor
- *   `async ({ roomId, member, botId, wakeId, runId, message, contextText }) => ({ replyText, model?, usage? } | null)`.
- *   When provided, queued `@Bot` room wakeups are drained in the background and the reply is posted back.
- * @param {Function|null} [options.executeMemoryDream] Optional async dream planner
- *   `async ({ botKey, namespace, trigger, messages, activeFacts, pendingProposals }) => plan`.
- *   When provided, `POST /api/v3/memory/dream` without an inline `plan` runs real consolidation.
- * @param {boolean} [options.enableBackgroundLoops=false] Opt-in periodic maintenance loop
- *   (watchdog sweep, routine ticks, lease reclaim, budget enforcement sweep).
- * @param {number} [options.backgroundLoopIntervalMs=60000] Interval for the maintenance loop.
- * @param {{warn?: Function, error?: Function, info?: Function}|null} [options.logger=console]
- *   Logger used for maintenance failures and non-canonical botKey warnings.
- * @param {() => unknown[]|null} [options.getAbnormalBots] Optional supplier of abnormal bot
- *   summaries surfaced on `GET /api/v3/status` (`counts.abnormalBots` + `abnormalBots`).
- * @param {number} [options.maxSseConnections=64] Maximum concurrent v3 SSE connections (503 beyond).
- * @param {number} [options.maxSseBufferedBytes=1048576] Slow-client backpressure threshold.
- */
+/** Create the unified v3 runtime. */
 export function createV3Runtime({
   dbPath = ":memory:",
   signingSecret,
-  masterSecret,
+  masterSecret: _masterSecret,
   allowedOrigins = [],
   authMode = "permissive",
   localHostName = "w9-gateway",
@@ -508,13 +480,19 @@ export function createV3Runtime({
   const roomWakeupExecutor = typeof executeRoomWakeup === "function" ? executeRoomWakeup : null;
   const memoryDreamExecutor = typeof executeMemoryDream === "function" ? executeMemoryDream : null;
   const backgroundLoopsEnabled = enableBackgroundLoops === true;
-  const loopIntervalMs = Math.max(10, toInt(backgroundLoopIntervalMs, DEFAULT_BACKGROUND_LOOP_INTERVAL_MS));
+  const loopIntervalMs = Math.max(
+    10,
+    toInt(backgroundLoopIntervalMs, DEFAULT_BACKGROUND_LOOP_INTERVAL_MS),
+  );
   const effectiveAuthMode = authMode === "enforce" ? "enforce" : "permissive";
   const startedAtMs = Number(now()) || 0;
   const effectiveLogger = logger && typeof logger === "object" ? logger : null;
   const abnormalBotsSupplier = typeof getAbnormalBots === "function" ? getAbnormalBots : null;
   const sseConnectionLimit = Math.max(1, toInt(maxSseConnections, DEFAULT_MAX_SSE_CONNECTIONS));
-  const sseBufferedByteLimit = Math.max(1024, toInt(maxSseBufferedBytes, DEFAULT_MAX_SSE_BUFFERED_BYTES));
+  const sseBufferedByteLimit = Math.max(
+    1024,
+    toInt(maxSseBufferedBytes, DEFAULT_MAX_SSE_BUFFERED_BYTES),
+  );
 
   // Runtime lifecycle flags: once `closed`, background drains / loops stop touching the store.
   let closed = false;
@@ -530,7 +508,6 @@ export function createV3Runtime({
       ? Math.trunc(Number(orphanQueuedRunTimeoutMs))
       : 10 * 60 * 1000;
 
-  // ---- Database & subsystems ------------------------------------------------
   const store = openV3Database(dbPath);
   const security = createSecurityManager({
     store,
@@ -575,7 +552,6 @@ export function createV3Runtime({
   const adapters = createAdapterRegistry();
   const channelRouter = createChannelRouter({ store, now });
 
-  // ---- Optional incremental sync / perf hook (never a hard dependency) -----
   const runtime = {
     store,
     security,
@@ -602,7 +578,7 @@ export function createV3Runtime({
     close,
     whenIdle,
     runMaintenancePass,
-    ensureBotRegistered: (opts) => ensureBotRegistered(store, { nowMs: Number(now()), ...(opts || {}) }),
+    ensureBotRegistered: (opts) => ensureBotRegistered(store, { nowMs: Number(now()), ...opts }),
   };
 
   let syncHooks = null;
@@ -652,15 +628,12 @@ export function createV3Runtime({
     return out;
   }
 
-  // ---- SSE client registry (for clean shutdown) -----------------------------
   const sseClients = new Set();
 
   function trackSseClient(client) {
     sseClients.add(client);
     return () => sseClients.delete(client);
   }
-
-  // ---- Response helpers -----------------------------------------------------
 
   function sendJson(res, status, data, { raw = false, headers = {} } = {}) {
     if (!res || res.writableEnded || res.destroyed) return;
@@ -680,7 +653,9 @@ export function createV3Runtime({
       if (!res.writableEnded) {
         try {
           res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ error: "response serialization failed", code: "INTERNAL_ERROR" }));
+          res.end(
+            JSON.stringify({ error: "response serialization failed", code: "INTERNAL_ERROR" }),
+          );
         } catch {
           // ignore
         }
@@ -693,8 +668,6 @@ export function createV3Runtime({
     if (details !== undefined) body.details = details;
     sendJson(res, status, body, { headers: extraHeaders });
   }
-
-  // ---- DB row mappers -------------------------------------------------------
 
   function mapBotRow(row) {
     if (!row) return null;
@@ -720,11 +693,6 @@ export function createV3Runtime({
       .prepare("SELECT * FROM v3_bots ORDER BY created_at_ms ASC, bot_id ASC")
       .all()
       .map(mapBotRow);
-  }
-
-  function getBot(botId) {
-    const row = store.db.prepare("SELECT * FROM v3_bots WHERE bot_id = ?").get(String(botId));
-    return mapBotRow(row);
   }
 
   function mapRoomMessageRow(row) {
@@ -797,7 +765,8 @@ export function createV3Runtime({
     };
   }
 
-  function countRows(sql) {    try {
+  function countRows(sql) {
+    try {
       return Number(store.db.prepare(sql).get()?.c ?? 0);
     } catch {
       return 0;
@@ -833,8 +802,6 @@ export function createV3Runtime({
     };
   }
 
-  // ---- Auth helpers ---------------------------------------------------------
-
   function extractAuthBotKey(method, pathname, url, body) {
     let m = pathname.match(/^\/api\/v3\/actor\/([^/]+)\/jobs(?:\/[^/]*)?$/);
     if (m) return safeDecode(m[1]);
@@ -857,26 +824,29 @@ export function createV3Runtime({
     return undefined;
   }
 
-  function resolveActorIdentity(principal, body, { fallbackRole = "operator-ui", fallbackId = "local-operator" } = {}) {
-    if (principal && principal.authenticated === true && principal.role && principal.role !== "anonymous") {
+  function resolveActorIdentity(
+    principal,
+    body,
+    { fallbackRole = "operator-ui", fallbackId = "local-operator" } = {},
+  ) {
+    if (
+      principal &&
+      principal.authenticated === true &&
+      principal.role &&
+      principal.role !== "anonymous"
+    ) {
       const id =
-        (principal.label && String(principal.label).trim()) ||
-        principal.deviceId ||
-        principal.role;
+        (principal.label && String(principal.label).trim()) || principal.deviceId || principal.role;
       return { resolvedBy: String(id), resolvedRole: String(principal.role) };
     }
     const resolvedRole =
       pick(body, "resolvedRole", "resolved_role", "actorRole", "actor_role") ?? fallbackRole;
-    const resolvedBy =
-      pick(body, "resolvedBy", "resolved_by", "actorId", "actor_id") ?? fallbackId;
-    return { resolvedBy: String(resolvedBy || fallbackId), resolvedRole: String(resolvedRole || fallbackRole) };
+    const resolvedBy = pick(body, "resolvedBy", "resolved_by", "actorId", "actor_id") ?? fallbackId;
+    return {
+      resolvedBy: String(resolvedBy || fallbackId),
+      resolvedRole: String(resolvedRole || fallbackRole),
+    };
   }
-
-  // ==========================================================================
-  // Route handlers
-  // ==========================================================================
-
-  // ---- 1. Auth & Security ---------------------------------------------------
 
   async function handlePairCode(ctx) {
     // [P1-5] Pairing-code issuance is privileged: only a genuine loopback peer
@@ -887,10 +857,10 @@ export function createV3Runtime({
     const isLoopback = isLoopbackRemote(ctx.req);
     const authenticatedOperator = Boolean(
       caller &&
-        caller.authenticated === true &&
-        caller.role &&
-        caller.role !== "anonymous" &&
-        PAIR_CODE_ALLOWED_ROLES.has(String(caller.role)),
+      caller.authenticated === true &&
+      caller.role &&
+      caller.role !== "anonymous" &&
+      PAIR_CODE_ALLOWED_ROLES.has(String(caller.role)),
     );
     if (!isLoopback && !authenticatedOperator) {
       throw new W9Error(
@@ -919,7 +889,10 @@ export function createV3Runtime({
             { role, callerRole: caller?.role ?? null },
           );
         }
-      } else if (MACHINE_PRINCIPAL_ROLES.has(role) && !PAIR_CODE_ALLOWED_ROLES.has(String(caller?.role))) {
+      } else if (
+        MACHINE_PRINCIPAL_ROLES.has(role) &&
+        !PAIR_CODE_ALLOWED_ROLES.has(String(caller?.role))
+      ) {
         throw new W9Error(
           "PAIR_CODE_FORBIDDEN",
           "machine-role pairing codes require loopback or a wildcard operator",
@@ -971,8 +944,16 @@ export function createV3Runtime({
     if (!result.ok) {
       const status = Number.isInteger(result.status) ? result.status : 401;
       const headers = {};
-      if (result.retryAfterMs) headers["Retry-After"] = String(Math.ceil(result.retryAfterMs / 1000));
-      sendError(ctx.res, status, result.code || "PAIRING_INVALID", "pairing failed", undefined, headers);
+      if (result.retryAfterMs)
+        headers["Retry-After"] = String(Math.ceil(result.retryAfterMs / 1000));
+      sendError(
+        ctx.res,
+        status,
+        result.code || "PAIRING_INVALID",
+        "pairing failed",
+        undefined,
+        headers,
+      );
       return;
     }
     const { ok: _ok, ...issued } = result;
@@ -982,9 +963,10 @@ export function createV3Runtime({
   async function handleSseTicket(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
     const ttlMs = toInt(pick(body, "ttlMs", "ttl_ms"), 60_000);
-    const principal = ctx.principal && ctx.principal.authenticated
-      ? ctx.principal
-      : { role: "anonymous", allowedBots: [], authenticated: false };
+    const principal =
+      ctx.principal && ctx.principal.authenticated
+        ? ctx.principal
+        : { role: "anonymous", allowedBots: [], authenticated: false };
     const issued = security.issueSseTicket(principal, { clientIp: ctx.clientIp, ttlMs });
     sendJson(ctx.res, 201, issued, { raw: true });
   }
@@ -997,10 +979,10 @@ export function createV3Runtime({
     const isLoopback = isLoopbackRemote(ctx.req);
     const authenticatedOperator = Boolean(
       caller &&
-        caller.authenticated === true &&
-        caller.role &&
-        caller.role !== "anonymous" &&
-        PAIR_CODE_ALLOWED_ROLES.has(String(caller.role)),
+      caller.authenticated === true &&
+      caller.role &&
+      caller.role !== "anonymous" &&
+      PAIR_CODE_ALLOWED_ROLES.has(String(caller.role)),
     );
     if (!isLoopback && !authenticatedOperator) {
       throw new W9Error(
@@ -1054,15 +1036,14 @@ export function createV3Runtime({
     sendJson(ctx.res, 200, security.revokeDevice(targetId));
   }
 
-  // ---- 2. Resumable Streams & Actor ----------------------------------------
-
   async function handleCreateStream(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
     const streamId = String(pick(body, "streamId", "stream_id") ?? randomId("str", 10));
     const botKey = pick(body, "botKey", "bot_key");
     const sessionId = pick(body, "sessionId", "session_id") ?? "default";
     const metadata = pick(body, "metadata") ?? {};
-    if (!isPlainObject(metadata)) throw new W9Error("INVALID_ARGUMENT", "metadata must be an object", 400);
+    if (!isPlainObject(metadata))
+      throw new W9Error("INVALID_ARGUMENT", "metadata must be an object", 400);
     const stream = streams.createStream({ streamId, botKey, sessionId, metadata });
     sendJson(ctx.res, 201, { stream });
   }
@@ -1070,13 +1051,14 @@ export function createV3Runtime({
   async function handleActiveStream(ctx) {
     const botKey = ctx.url.searchParams.get("botKey") || ctx.url.searchParams.get("bot_key");
     if (!botKey) throw new W9Error("INVALID_ARGUMENT", "botKey is required", 400);
-    const sessionId = ctx.url.searchParams.get("sessionId") || ctx.url.searchParams.get("session_id") || "default";
+    const sessionId =
+      ctx.url.searchParams.get("sessionId") || ctx.url.searchParams.get("session_id") || "default";
     const stream = streams.getActiveStream(botKey, sessionId);
     sendJson(ctx.res, 200, { stream: stream ?? null });
   }
 
   async function handleAppendStreamEvent(ctx) {
-    const body = isPlainObject(ctx.body) ? ctx.body : ctx.body ?? {};
+    const body = isPlainObject(ctx.body) ? ctx.body : (ctx.body ?? {});
     const frame = streams.appendEvent(ctx.params.streamId, body);
     sendJson(ctx.res, 201, { event: frame, seq: frame.seq });
   }
@@ -1094,7 +1076,11 @@ export function createV3Runtime({
     const stream = streams.getStream(streamId);
     if (!stream) throw new W9Error("STREAM_NOT_FOUND", `stream not found: ${streamId}`, 404);
     if (sseClients.size >= sseConnectionLimit) {
-      throw new W9Error("SSE_CAPACITY_EXCEEDED", `too many SSE connections (limit ${sseConnectionLimit})`, 503);
+      throw new W9Error(
+        "SSE_CAPACITY_EXCEEDED",
+        `too many SSE connections (limit ${sseConnectionLimit})`,
+        503,
+      );
     }
     // The stream manager writes SSE frames itself, so wrap res.write to run the
     // same sensitive-field redaction as every JSON response on each `data:` line.
@@ -1102,7 +1088,11 @@ export function createV3Runtime({
     ctx.res.write = function redactingWrite(chunk, ...rest) {
       try {
         const text =
-          typeof chunk === "string" ? chunk : Buffer.isBuffer(chunk) ? chunk.toString("utf8") : null;
+          typeof chunk === "string"
+            ? chunk
+            : Buffer.isBuffer(chunk)
+              ? chunk.toString("utf8")
+              : null;
         if (text && text.includes("data: ")) {
           const redacted = text.replace(/^data: (.*)$/m, (match, json) => {
             try {
@@ -1169,8 +1159,6 @@ export function createV3Runtime({
     sendJson(ctx.res, 200, { botKey: ctx.params.botKey, jobs });
   }
 
-  // ---- 3. Bots / Wakeups / Budget / Routines --------------------------------
-
   async function handleCreateBot(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
     const botId = String(pick(body, "botId", "bot_id") ?? "").trim();
@@ -1179,16 +1167,21 @@ export function createV3Runtime({
     if (!name) throw new W9Error("INVALID_BOT_NAME", "name is required", 400);
     const role = String(pick(body, "role") ?? "").trim();
     const reportsToRaw = pick(body, "reportsTo", "reports_to");
-    const reportsTo = reportsToRaw === undefined || reportsToRaw === null || reportsToRaw === "" ? null : String(reportsToRaw);
+    const reportsTo =
+      reportsToRaw === undefined || reportsToRaw === null || reportsToRaw === ""
+        ? null
+        : String(reportsToRaw);
     const adapterType = String(pick(body, "adapterType", "adapter_type") ?? "t3_thread");
     const adapterConfig = pick(body, "adapterConfig", "adapter_config") ?? {};
-    if (!isPlainObject(adapterConfig)) throw new W9Error("INVALID_ARGUMENT", "adapterConfig must be an object", 400);
+    if (!isPlainObject(adapterConfig))
+      throw new W9Error("INVALID_ARGUMENT", "adapterConfig must be an object", 400);
     const status = String(pick(body, "status") ?? "ready");
     if (!VALID_BOT_STATUSES.has(status)) {
       throw new W9Error("INVALID_BOT_STATUS", `unsupported bot status: ${status}`, 400);
     }
     const maxConcurrentRuns = toInt(pick(body, "maxConcurrentRuns", "max_concurrent_runs"), 1);
-    if (maxConcurrentRuns < 1) throw new W9Error("INVALID_ARGUMENT", "maxConcurrentRuns must be >= 1", 400);
+    if (maxConcurrentRuns < 1)
+      throw new W9Error("INVALID_ARGUMENT", "maxConcurrentRuns must be >= 1", 400);
     const dailyBudgetCents = toInt(pick(body, "dailyBudgetCents", "daily_budget_cents"), 0);
     const monthlyBudgetCents = toInt(pick(body, "monthlyBudgetCents", "monthly_budget_cents"), 0);
     if (dailyBudgetCents < 0 || monthlyBudgetCents < 0) {
@@ -1196,7 +1189,11 @@ export function createV3Runtime({
     }
     const signalCoverage = String(pick(body, "signalCoverage", "signal_coverage") ?? "partial");
     if (!VALID_SIGNAL_COVERAGE.has(signalCoverage)) {
-      throw new W9Error("INVALID_SIGNAL_COVERAGE", `unsupported signalCoverage: ${signalCoverage}`, 400);
+      throw new W9Error(
+        "INVALID_SIGNAL_COVERAGE",
+        `unsupported signalCoverage: ${signalCoverage}`,
+        400,
+      );
     }
     const created = store.withWriteTx((db) => {
       if (db.prepare("SELECT bot_id FROM v3_bots WHERE bot_id = ?").get(botId)) {
@@ -1283,7 +1280,10 @@ export function createV3Runtime({
 
   async function handleListRoutines(ctx) {
     const botId = ctx.url.searchParams.get("botId") || ctx.url.searchParams.get("bot_id") || null;
-    const enabledOnly = toBool(ctx.url.searchParams.get("enabledOnly") ?? ctx.url.searchParams.get("enabled_only"), false);
+    const enabledOnly = toBool(
+      ctx.url.searchParams.get("enabledOnly") ?? ctx.url.searchParams.get("enabled_only"),
+      false,
+    );
     sendJson(ctx.res, 200, { routines: routines.listRoutines({ botId, enabledOnly }) });
   }
 
@@ -1291,8 +1291,6 @@ export function createV3Runtime({
     const result = await routines.tickDueRoutines();
     sendJson(ctx.res, 200, result);
   }
-
-  // ---- 4. Approvals & Lineage & Checkpointer --------------------------------
 
   async function handleCreateApproval(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
@@ -1383,19 +1381,28 @@ export function createV3Runtime({
 
   async function handleDecideApproval(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
-    const humanActor = isPlainObject(body.humanActor) ? body.humanActor : isPlainObject(body.human_actor) ? body.human_actor : null;
+    const humanActor = isPlainObject(body.humanActor)
+      ? body.humanActor
+      : isPlainObject(body.human_actor)
+        ? body.human_actor
+        : null;
     // [P1 security] Only a human actor may decide approvals.
     //  - enforce mode: a strictly authenticated human-role principal is required.
     //  - permissive mode: anonymous callers are only accepted from loopback or
-    //    Tailscale CGNAT (the local dashboards); external anonymous callers get 403.
-    //  - authenticated machine roles (env-worker/server-poller/bench-runner) can
-    //    never decide approvals, whatever the body claims.
     const principal = ctx.principal;
     const authenticated = principal?.authenticated === true;
     const principalRole = authenticated ? String(principal.role ?? "") : "";
     const authenticatedHuman =
-      authenticated && principalRole && principalRole !== "anonymous" && HUMAN_ROLES.has(principalRole);
-    if (authenticated && principalRole && principalRole !== "anonymous" && !HUMAN_ROLES.has(principalRole)) {
+      authenticated &&
+      principalRole &&
+      principalRole !== "anonymous" &&
+      HUMAN_ROLES.has(principalRole);
+    if (
+      authenticated &&
+      principalRole &&
+      principalRole !== "anonymous" &&
+      !HUMAN_ROLES.has(principalRole)
+    ) {
       throw new W9Error(
         "HUMAN_ACTOR_REQUIRED",
         `role ${principalRole || "unknown"} may not decide approvals`,
@@ -1423,17 +1430,23 @@ export function createV3Runtime({
     if (authenticatedHuman) {
       const role = principalRole;
       const actorId = String(
-        (principal.label && String(principal.label).trim()) ||
-          principal.deviceId ||
-          role,
+        (principal.label && String(principal.label).trim()) || principal.deviceId || role,
       );
       const result = approvals.decideApproval({
         approvalId: ctx.params.id,
         decision: pick(body, "decision"),
         resolvedBy: actorId,
         resolvedRole: role,
-        expectedRequestBinding: pick(body, "expectedRequestBinding", "expected_request_binding") ?? null,
-        expectedRuntimeEpoch: pick(body, "expectedRuntimeEpoch", "expected_runtime_epoch", "expectedVersion", "expected_version") ?? null,
+        expectedRequestBinding:
+          pick(body, "expectedRequestBinding", "expected_request_binding") ?? null,
+        expectedRuntimeEpoch:
+          pick(
+            body,
+            "expectedRuntimeEpoch",
+            "expected_runtime_epoch",
+            "expectedVersion",
+            "expected_version",
+          ) ?? null,
         terminalReason: pick(body, "terminalReason", "terminal_reason") ?? null,
       });
       return sendDecideApprovalResult(ctx, result);
@@ -1472,8 +1485,16 @@ export function createV3Runtime({
       decision: pick(body, "decision"),
       resolvedBy,
       resolvedRole,
-      expectedRequestBinding: pick(body, "expectedRequestBinding", "expected_request_binding") ?? null,
-      expectedRuntimeEpoch: pick(body, "expectedRuntimeEpoch", "expected_runtime_epoch", "expectedVersion", "expected_version") ?? null,
+      expectedRequestBinding:
+        pick(body, "expectedRequestBinding", "expected_request_binding") ?? null,
+      expectedRuntimeEpoch:
+        pick(
+          body,
+          "expectedRuntimeEpoch",
+          "expected_runtime_epoch",
+          "expectedVersion",
+          "expected_version",
+        ) ?? null,
       terminalReason: pick(body, "terminalReason", "terminal_reason") ?? null,
     });
     return sendDecideApprovalResult(ctx, result);
@@ -1518,7 +1539,7 @@ export function createV3Runtime({
     const consumedBy =
       ctx.principal?.authenticated === true
         ? identity.resolvedBy
-        : pick(body, "consumedBy", "consumed_by") ?? identity.resolvedBy;
+        : (pick(body, "consumedBy", "consumed_by") ?? identity.resolvedBy);
     const expectedRequestBinding = pick(
       body,
       "expectedRequestBinding",
@@ -1526,7 +1547,10 @@ export function createV3Runtime({
       "requestBinding",
       "request_binding",
     );
-    const result = approvals.consumeAllowOnce(ctx.params.id, { consumedBy, expectedRequestBinding });
+    const result = approvals.consumeAllowOnce(ctx.params.id, {
+      consumedBy,
+      expectedRequestBinding,
+    });
     const outcome = result?.outcome;
     if (outcome === "consumed") {
       sendJson(ctx.res, 200, result);
@@ -1542,10 +1566,15 @@ export function createV3Runtime({
   }
 
   async function handleApprovalsStreamSse(ctx) {
-    const sessionKey = ctx.url.searchParams.get("sessionKey") || ctx.url.searchParams.get("session_key");
+    const sessionKey =
+      ctx.url.searchParams.get("sessionKey") || ctx.url.searchParams.get("session_key");
     if (!sessionKey) throw new W9Error("INVALID_ARGUMENT", "sessionKey is required", 400);
     if (sseClients.size >= sseConnectionLimit) {
-      throw new W9Error("SSE_CAPACITY_EXCEEDED", `too many SSE connections (limit ${sseConnectionLimit})`, 503);
+      throw new W9Error(
+        "SSE_CAPACITY_EXCEEDED",
+        `too many SSE connections (limit ${sseConnectionLimit})`,
+        503,
+      );
     }
     const res = ctx.res;
     res.writeHead(200, {
@@ -1637,17 +1666,23 @@ export function createV3Runtime({
     }
     if (typeof ctx.req.on === "function") ctx.req.on("aborted", close);
 
-    unsubscribe = approvals.subscribeApprovals(sessionKey, (event) => {
-      if (closed || res.writableEnded || res.destroyed) return;
-      try {
-        const payload = redactValue(event);
-        const idPart = `${event.approvalId ?? "approval"}:${event.revision ?? 0}`;
-        res.write(`id: ${idPart}\nevent: ${event.type || "session.approval"}\ndata: ${JSON.stringify(payload)}\n\n`);
-        if (isSlowClient()) dropSlowClient();
-      } catch {
-        // A broken socket must never break other subscribers.
-      }
-    }, { replay: false });
+    unsubscribe = approvals.subscribeApprovals(
+      sessionKey,
+      (event) => {
+        if (closed || res.writableEnded || res.destroyed) return;
+        try {
+          const payload = redactValue(event);
+          const idPart = `${event.approvalId ?? "approval"}:${event.revision ?? 0}`;
+          res.write(
+            `id: ${idPart}\nevent: ${event.type || "session.approval"}\ndata: ${JSON.stringify(payload)}\n\n`,
+          );
+          if (isSlowClient()) dropSlowClient();
+        } catch {
+          // A broken socket must never break other subscribers.
+        }
+      },
+      { replay: false },
+    );
   }
 
   async function handleResumeCheckpoint(ctx) {
@@ -1661,8 +1696,6 @@ export function createV3Runtime({
     });
     sendJson(ctx.res, 200, result);
   }
-
-  // ---- Group-room wakeup consumer (background, non-blocking) ----------------
 
   /**
    * Schedule a non-blocking drain of one queued room wakeup. The promise is
@@ -1753,7 +1786,8 @@ export function createV3Runtime({
    * concurrent @mention would sit in `queued` forever.
    */
   function schedulePromotedRoomWakeup(promoted, fallback = {}) {
-    if (closed || !promoted || !promoted.wakeup || promoted.wakeup.reason !== "room_mention") return false;
+    if (closed || !promoted || !promoted.wakeup || promoted.wakeup.reason !== "room_mention")
+      return false;
     const wakeup = promoted.wakeup;
     const payload = parseJsonSafe(wakeup.payload_json, {});
     const roomId = payload?.roomId ?? fallback.roomId ?? null;
@@ -1800,7 +1834,7 @@ export function createV3Runtime({
   /** Wait until every in-flight background room drain (including chained hops) settles. */
   async function whenIdle() {
     while (activeDrains.size > 0) {
-      await Promise.allSettled([...activeDrains]);
+      await Promise.allSettled(activeDrains);
     }
   }
 
@@ -1820,7 +1854,8 @@ export function createV3Runtime({
     chainId = null,
     hopCount = 0,
   }) {
-    if (closed || !roomWakeupExecutor) return { runId, status: "skipped", reason: "closed_or_unwired" };
+    if (closed || !roomWakeupExecutor)
+      return { runId, status: "skipped", reason: "closed_or_unwired" };
     try {
       wakeQueue.markRunRunning(runId);
     } catch {
@@ -1850,7 +1885,8 @@ export function createV3Runtime({
       if (!closed) {
         try {
           const bstatus = budget.getBudgetStatus(botId);
-          const hasCap = Number(bstatus?.dailyBudgetCents) > 0 || Number(bstatus?.monthlyBudgetCents) > 0;
+          const hasCap =
+            Number(bstatus?.dailyBudgetCents) > 0 || Number(bstatus?.monthlyBudgetCents) > 0;
           if (hasCap) {
             const reserve = budget.reserveBudget({ botId, runId });
             if (reserve?.allowed) budgetReserved = true;
@@ -1943,7 +1979,8 @@ export function createV3Runtime({
         outcomeStatus = "suppressed";
         outcomeReason = "no_reply_marker";
       } else {
-        const nextHop = (Number.isInteger(Number(hopCount)) && Number(hopCount) >= 0 ? Number(hopCount) : 0) + 1;
+        const nextHop =
+          (Number.isInteger(Number(hopCount)) && Number(hopCount) >= 0 ? Number(hopCount) : 0) + 1;
         const effectiveChainId =
           typeof chainId === "string" && chainId.trim() ? chainId.trim() : String(roomId);
         const postResult = groupRooms.postMessage(roomId, {
@@ -2009,7 +2046,11 @@ export function createV3Runtime({
         const hasCost = costUsdRaw !== undefined && costUsdRaw !== null && Number.isFinite(costUsd);
         const inputTokens =
           Number(
-            usage.inputTokens ?? usage.input_tokens ?? usage.promptTokens ?? usage.prompt_tokens ?? 0,
+            usage.inputTokens ??
+              usage.input_tokens ??
+              usage.promptTokens ??
+              usage.prompt_tokens ??
+              0,
           ) || 0;
         const outputTokens =
           Number(
@@ -2021,7 +2062,9 @@ export function createV3Runtime({
           ) || 0;
         const costCentsRaw = usage.costCents ?? usage.cost_cents;
         const costCents =
-          costCentsRaw !== undefined && costCentsRaw !== null && Number.isFinite(Number(costCentsRaw))
+          costCentsRaw !== undefined &&
+          costCentsRaw !== null &&
+          Number.isFinite(Number(costCentsRaw))
             ? Math.max(0, Math.round(Number(costCentsRaw)))
             : hasCost
               ? Math.max(0, Math.round(costUsd * 100))
@@ -2056,7 +2099,9 @@ export function createV3Runtime({
     // Guarantee the pre-flight reservation never lingers on the run row even if
     // releaseAndDrain failed (e.g. the run was finalized by another path).
     try {
-      store.db.prepare("UPDATE bot_runs SET reserved_cents = 0 WHERE run_id = ? AND reserved_cents <> 0").run(runId);
+      store.db
+        .prepare("UPDATE bot_runs SET reserved_cents = 0 WHERE run_id = ? AND reserved_cents <> 0")
+        .run(runId);
     } catch {
       // Best-effort: never break the drain result.
     }
@@ -2071,10 +2116,15 @@ export function createV3Runtime({
     }
     if (pendingHop && !closed) {
       try {
-        await enqueueRoomWakeups(roomId, pendingHop.postResult, { autoWake: true }, {
-          chainId: pendingHop.chainId,
-          hopCount: pendingHop.hopCount,
-        });
+        await enqueueRoomWakeups(
+          roomId,
+          pendingHop.postResult,
+          { autoWake: true },
+          {
+            chainId: pendingHop.chainId,
+            hopCount: pendingHop.hopCount,
+          },
+        );
       } catch {
         // Chained hop admission failure must not fail the completed run.
       }
@@ -2083,15 +2133,14 @@ export function createV3Runtime({
     return { runId, status: finalStatus, error: errorText, postedSeq, budgetReserved, released };
   }
 
-  // ---- 5. Group Rooms & Loop Guard ------------------------------------------
-
   async function enqueueRoomWakeups(roomId, postResult, body, chainMeta = {}) {
     const meta = isPlainObject(chainMeta) ? chainMeta : {};
     if (toBool(pick(body, "autoWake", "auto_wake"), true) === false) return [];
     const targets = Array.isArray(postResult?.wakeTargets) ? postResult.wakeTargets : [];
     if (targets.length === 0) return [];
     const chainIdRaw = pick(meta, "chainId") ?? pick(body, "chainId", "chain_id");
-    const chainId = typeof chainIdRaw === "string" && chainIdRaw.trim() ? chainIdRaw.trim() : String(roomId);
+    const chainId =
+      typeof chainIdRaw === "string" && chainIdRaw.trim() ? chainIdRaw.trim() : String(roomId);
     const hopRaw = Number(meta.hopCount ?? 0);
     const hopCount = Number.isInteger(hopRaw) && hopRaw >= 0 ? hopRaw : 0;
     const triggerMessage = postResult?.message ?? null;
@@ -2113,7 +2162,9 @@ export function createV3Runtime({
           hostId: member.host_id ?? null,
           nowMs: Number(now()),
         });
-        const bot = store.db.prepare("SELECT bot_id FROM v3_bots WHERE bot_id = ?").get(member.bot_id);
+        const bot = store.db
+          .prepare("SELECT bot_id FROM v3_bots WHERE bot_id = ?")
+          .get(member.bot_id);
         if (!bot) continue;
         const wake = wakeQueue.enqueueWakeup({
           botId: member.bot_id,
@@ -2219,21 +2270,35 @@ export function createV3Runtime({
     const memberId = requireRoomString(pick(body, "memberId", "member_id"), "memberId");
     const threadId = requireRoomString(pick(body, "threadId", "thread_id"), "threadId");
     const botId = requireRoomString(pick(body, "botId", "bot_id"), "botId");
-    const displayName = requireRoomString(pick(body, "displayName", "display_name"), "displayName", {
-      required: false,
-      maxLength: MAX_ROOM_DISPLAY_NAME_LENGTH,
-    });
+    const displayName = requireRoomString(
+      pick(body, "displayName", "display_name"),
+      "displayName",
+      {
+        required: false,
+        maxLength: MAX_ROOM_DISPLAY_NAME_LENGTH,
+      },
+    );
     const handle = requireRoomString(pick(body, "handle"), "handle", {
       required: false,
       maxLength: MAX_ROOM_DISPLAY_NAME_LENGTH,
     });
-    const hostId = requireRoomString(pick(body, "hostId", "host_id"), "hostId", { required: false });
-    const roleSnapshot = requireRoomString(pick(body, "roleSnapshot", "role_snapshot"), "roleSnapshot", {
+    const hostId = requireRoomString(pick(body, "hostId", "host_id"), "hostId", {
       required: false,
-      maxLength: MAX_ROOM_FIELD_LENGTH,
     });
+    const roleSnapshot = requireRoomString(
+      pick(body, "roleSnapshot", "role_snapshot"),
+      "roleSnapshot",
+      {
+        required: false,
+        maxLength: MAX_ROOM_FIELD_LENGTH,
+      },
+    );
     const powerLevelRaw = pick(body, "powerLevel", "power_level");
-    if (powerLevelRaw !== undefined && powerLevelRaw !== null && !Number.isFinite(Number(powerLevelRaw))) {
+    if (
+      powerLevelRaw !== undefined &&
+      powerLevelRaw !== null &&
+      !Number.isFinite(Number(powerLevelRaw))
+    ) {
       throw new W9Error("INVALID_INPUT", "powerLevel must be a finite number", 400);
     }
     // Non-canonical botKey (no `bot:`-style prefix) that is not yet registered:
@@ -2307,7 +2372,10 @@ export function createV3Runtime({
     }
     // [P2-6] Strict field validation → 400 INVALID_INPUT instead of SQLite errors.
     const senderTypeRaw = pick(body, "senderType", "sender_type");
-    if (typeof senderTypeRaw !== "string" || !["human", "agent", "system"].includes(senderTypeRaw)) {
+    if (
+      typeof senderTypeRaw !== "string" ||
+      !["human", "agent", "system"].includes(senderTypeRaw)
+    ) {
       throw new W9Error("INVALID_INPUT", "senderType must be one of human, agent, system", 400);
     }
     const senderType = senderTypeRaw;
@@ -2329,15 +2397,22 @@ export function createV3Runtime({
       throw new W9Error("INVALID_INPUT", "content must be a string", 400);
     }
     if (contentRaw.length > MAX_ROOM_CONTENT_LENGTH) {
-      throw new W9Error("INVALID_INPUT", `content exceeds maximum length ${MAX_ROOM_CONTENT_LENGTH}`, 400);
+      throw new W9Error(
+        "INVALID_INPUT",
+        `content exceeds maximum length ${MAX_ROOM_CONTENT_LENGTH}`,
+        400,
+      );
     }
     const senderMemberIdRaw = pick(body, "senderMemberId", "sender_member_id");
-    const senderMemberId = senderMemberIdRaw == null
-      ? null
-      : requireRoomString(senderMemberIdRaw, "senderMemberId");
+    const senderMemberId =
+      senderMemberIdRaw == null ? null : requireRoomString(senderMemberIdRaw, "senderMemberId");
     const senderNameRaw = pick(body, "senderName", "sender_name") ?? "";
     if (typeof senderNameRaw !== "string" || senderNameRaw.length > MAX_ROOM_FIELD_LENGTH) {
-      throw new W9Error("INVALID_INPUT", `senderName must be a string up to ${MAX_ROOM_FIELD_LENGTH} chars`, 400);
+      throw new W9Error(
+        "INVALID_INPUT",
+        `senderName must be a string up to ${MAX_ROOM_FIELD_LENGTH} chars`,
+        400,
+      );
     }
     const replyToSeqRaw = pick(body, "replyToSeq", "reply_to_seq");
     let replyToSeq = null;
@@ -2371,7 +2446,11 @@ export function createV3Runtime({
     let visibleToMemberIds = null;
     if (visibleRaw !== undefined && visibleRaw !== null) {
       if (!Array.isArray(visibleRaw) || visibleRaw.some((v) => typeof v !== "string" || !v)) {
-        throw new W9Error("INVALID_INPUT", "visibleToMemberIds must be an array of non-empty strings", 400);
+        throw new W9Error(
+          "INVALID_INPUT",
+          "visibleToMemberIds must be an array of non-empty strings",
+          400,
+        );
       }
       visibleToMemberIds = visibleRaw;
     }
@@ -2396,7 +2475,8 @@ export function createV3Runtime({
     };
     const result = groupRooms.postMessage(roomId, input);
     const chainIdRaw = pick(body, "chainId", "chain_id");
-    const chainId = typeof chainIdRaw === "string" && chainIdRaw.trim() ? chainIdRaw.trim() : String(roomId);
+    const chainId =
+      typeof chainIdRaw === "string" && chainIdRaw.trim() ? chainIdRaw.trim() : String(roomId);
     const resultHopRaw = Number(result?.message?.hopCount ?? result?.message?.hop_count ?? 0);
     const resultHop = Number.isInteger(resultHopRaw) && resultHopRaw >= 0 ? resultHopRaw : 0;
     const wakeupsQueued =
@@ -2435,7 +2515,9 @@ export function createV3Runtime({
       return;
     }
     const rows = store.db
-      .prepare("SELECT * FROM group_room_messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?")
+      .prepare(
+        "SELECT * FROM group_room_messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+      )
       .all(roomId, safeAfterSeq, limit);
     const messages = rows.map(mapRoomMessageRow);
     sendJson(ctx.res, 200, {
@@ -2480,7 +2562,11 @@ export function createV3Runtime({
       throw new W9Error("INVALID_INPUT", "title must be a non-empty string", 400);
     }
     if (typeof titleRaw === "string" && titleRaw.length > MAX_ROOM_FIELD_LENGTH) {
-      throw new W9Error("INVALID_INPUT", `title exceeds maximum length ${MAX_ROOM_FIELD_LENGTH}`, 400);
+      throw new W9Error(
+        "INVALID_INPUT",
+        `title exceeds maximum length ${MAX_ROOM_FIELD_LENGTH}`,
+        400,
+      );
     }
     const hopsRaw = pick(body, "maxAgentHops", "max_agent_hops");
     if (hopsRaw !== undefined && hopsRaw !== null) {
@@ -2526,7 +2612,9 @@ export function createV3Runtime({
         ...(replyPolicy !== undefined ? { replyPolicy } : {}),
         ...(unmentionedRaw !== undefined ? { unmentionedPolicy: unmentionedRaw } : {}),
         ...(leaderRaw !== undefined ? { leaderMemberId: leaderRaw } : {}),
-        ...(allowMentionsRaw !== undefined ? { allowAgentMentions: toBool(allowMentionsRaw, true) } : {}),
+        ...(allowMentionsRaw !== undefined
+          ? { allowAgentMentions: toBool(allowMentionsRaw, true) }
+          : {}),
       }),
     );
     sendJson(ctx.res, 200, { room, ...room });
@@ -2542,13 +2630,19 @@ export function createV3Runtime({
     const roomId = ctx.params.roomId;
     const room = groupRooms.getRoom(roomId);
     if (!room) throw new W9Error("ROOM_NOT_FOUND", `room not found: ${roomId}`, 404);
-    const modeRaw = String(
-      pick(body, "mode") ?? ctx.url.searchParams.get("mode") ?? "",
-    ).trim().toLowerCase();
-    const hard = toBool(
-      pick(body, "hard", "delete", "purge") ?? ctx.url.searchParams.get("hard") ?? ctx.url.searchParams.get("delete"),
-      false,
-    ) || modeRaw === "delete" || modeRaw === "hard" || modeRaw === "purge";
+    const modeRaw = String(pick(body, "mode") ?? ctx.url.searchParams.get("mode") ?? "")
+      .trim()
+      .toLowerCase();
+    const hard =
+      toBool(
+        pick(body, "hard", "delete", "purge") ??
+          ctx.url.searchParams.get("hard") ??
+          ctx.url.searchParams.get("delete"),
+        false,
+      ) ||
+      modeRaw === "delete" ||
+      modeRaw === "hard" ||
+      modeRaw === "purge";
     if (hard) {
       const deleted = groupRooms.deleteRoom(roomId);
       sendJson(ctx.res, 200, { deleted: Boolean(deleted), archived: false, hard: true, roomId });
@@ -2569,8 +2663,6 @@ export function createV3Runtime({
     });
   }
 
-  // ---- 6. Task Graph / Kanban / File Reservations ----------------------------
-
   async function handleCreateTask(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
     const taskId = pick(body, "taskId", "task_id") ?? randomId("task", 8);
@@ -2587,7 +2679,11 @@ export function createV3Runtime({
       throw new W9Error("INVALID_INPUT", "assignee/assigneeBotId must be a string", 400);
     }
     const priorityRaw = pick(body, "priority");
-    if (priorityRaw !== undefined && priorityRaw !== null && !Number.isFinite(Number(priorityRaw))) {
+    if (
+      priorityRaw !== undefined &&
+      priorityRaw !== null &&
+      !Number.isFinite(Number(priorityRaw))
+    ) {
       throw new W9Error("INVALID_INPUT", "priority must be a finite number", 400);
     }
     const task = taskGraph.createTask({
@@ -2619,17 +2715,26 @@ export function createV3Runtime({
     if (specRaw !== undefined && specRaw !== null && typeof specRaw !== "string") {
       throw new W9Error("INVALID_INPUT", "spec must be a string", 400);
     }
-    if (descriptionRaw !== undefined && descriptionRaw !== null && typeof descriptionRaw !== "string") {
+    if (
+      descriptionRaw !== undefined &&
+      descriptionRaw !== null &&
+      typeof descriptionRaw !== "string"
+    ) {
       throw new W9Error("INVALID_INPUT", "description must be a string", 400);
     }
     const priorityRaw = pick(body, "priority");
-    if (priorityRaw !== undefined && priorityRaw !== null && !Number.isFinite(Number(priorityRaw))) {
+    if (
+      priorityRaw !== undefined &&
+      priorityRaw !== null &&
+      !Number.isFinite(Number(priorityRaw))
+    ) {
       throw new W9Error("INVALID_INPUT", "priority must be a finite number", 400);
     }
-    const hasAssignee = Object.prototype.hasOwnProperty.call(body, "assignee")
-      || Object.prototype.hasOwnProperty.call(body, "assigneeBotId")
-      || Object.prototype.hasOwnProperty.call(body, "assignee_bot_id")
-      || Object.prototype.hasOwnProperty.call(body, "assignee_bot");
+    const hasAssignee =
+      Object.prototype.hasOwnProperty.call(body, "assignee") ||
+      Object.prototype.hasOwnProperty.call(body, "assigneeBotId") ||
+      Object.prototype.hasOwnProperty.call(body, "assignee_bot_id") ||
+      Object.prototype.hasOwnProperty.call(body, "assignee_bot");
     const assigneeRaw = pick(body, "assignee", "assigneeBotId", "assignee_bot_id", "assignee_bot");
     if (hasAssignee && assigneeRaw !== null && typeof assigneeRaw !== "string") {
       throw new W9Error("INVALID_INPUT", "assignee/assigneeBotId must be a string or null", 400);
@@ -2637,10 +2742,16 @@ export function createV3Runtime({
     const auth = ctx.principal?.authenticated === true ? ctx.principal : null;
     const task = taskGraph.updateTask(ctx.params.taskId, {
       ...(titleRaw !== undefined ? { title: titleRaw } : {}),
-      ...(specRaw !== undefined ? { spec: specRaw } : descriptionRaw !== undefined ? { description: descriptionRaw } : {}),
+      ...(specRaw !== undefined
+        ? { spec: specRaw }
+        : descriptionRaw !== undefined
+          ? { description: descriptionRaw }
+          : {}),
       ...(priorityRaw !== undefined && priorityRaw !== null ? { priority: priorityRaw } : {}),
       ...(hasAssignee ? { assignee: assigneeRaw ?? null } : {}),
-      actor: pick(body, "actor", "actorId", "actor_id") ?? (auth ? auth.label || auth.deviceId || auth.role : null),
+      actor:
+        pick(body, "actor", "actorId", "actor_id") ??
+        (auth ? auth.label || auth.deviceId || auth.role : null),
       actorRole: pick(body, "actorRole", "actor_role") ?? (auth ? auth.role : null),
       note: typeof pick(body, "note") === "string" ? pick(body, "note") : "",
     });
@@ -2652,7 +2763,9 @@ export function createV3Runtime({
     const body = isPlainObject(ctx.body) ? ctx.body : {};
     const auth = ctx.principal?.authenticated === true ? ctx.principal : null;
     const result = taskGraph.deleteTask(ctx.params.taskId, {
-      actor: pick(body, "actor", "actorId", "actor_id") ?? (auth ? auth.label || auth.deviceId || auth.role : null),
+      actor:
+        pick(body, "actor", "actorId", "actor_id") ??
+        (auth ? auth.label || auth.deviceId || auth.role : null),
       actorRole: pick(body, "actorRole", "actor_role") ?? (auth ? auth.role : null),
       reason: typeof pick(body, "reason", "note") === "string" ? pick(body, "reason", "note") : "",
     });
@@ -2718,7 +2831,9 @@ export function createV3Runtime({
     if (!task || typeof task !== "object") return false;
     const decision = task.decision_status ?? task.decisionStatus;
     const status = task.status;
-    return decision === "frozen" || decision === "blocked" || status === "frozen" || status === "blocked";
+    return (
+      decision === "frozen" || decision === "blocked" || status === "frozen" || status === "blocked"
+    );
   }
 
   async function handleKanban(ctx) {
@@ -2735,8 +2850,8 @@ export function createV3Runtime({
         const gateable = isTaskApprovalGateable(task);
         return {
           ...task,
-          pendingApprovalId: gateable ? pendingByTask.get(taskId) ?? null : null,
-          allowedApprovalId: gateable ? allowedByTask.get(taskId) ?? null : null,
+          pendingApprovalId: gateable ? (pendingByTask.get(taskId) ?? null) : null,
+          allowedApprovalId: gateable ? (allowedByTask.get(taskId) ?? null) : null,
         };
       });
     }
@@ -2745,7 +2860,14 @@ export function createV3Runtime({
 
   async function handleAddDependency(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
-    const dependsOnId = pick(body, "dependsOnId", "depends_on_id", "dependsOnTaskId", "dependsOn", "depends_on");
+    const dependsOnId = pick(
+      body,
+      "dependsOnId",
+      "depends_on_id",
+      "dependsOnTaskId",
+      "dependsOn",
+      "depends_on",
+    );
     const depType = pick(body, "depType", "dep_type") ?? "blocks";
     const dependency = taskGraph.addDependency({
       sourceId: ctx.params.taskId,
@@ -2856,11 +2978,8 @@ export function createV3Runtime({
         };
       } else {
         humanActor = {
-          id:
-            pick(body, "actorId", "actor_id", "humanId", "human_id") ??
-            "local-operator",
-          role:
-            pick(body, "role", "humanRole", "human_role") ?? "operator-ui",
+          id: pick(body, "actorId", "actor_id", "humanId", "human_id") ?? "local-operator",
+          role: pick(body, "role", "humanRole", "human_role") ?? "operator-ui",
         };
       }
       if (!humanActor || typeof humanActor.role !== "string" || !HUMAN_ROLES.has(humanActor.role)) {
@@ -2876,17 +2995,18 @@ export function createV3Runtime({
     const outcome = store.withWriteTx(() => {
       const existing = approvals.getApproval(approvalId);
       if (!existing) {
-        throw new W9Error("APPROVAL_NOT_FOUND", `approval ${approvalId} not found`, 404, { approvalId });
+        throw new W9Error("APPROVAL_NOT_FOUND", `approval ${approvalId} not found`, 404, {
+          approvalId,
+        });
       }
       // [P2-4] Only a `task.unfreeze` approval may release a frozen task; an
       // unrelated approved action on the same taskId must never unfreeze it.
       if (String(existing.kind ?? "") !== "task.unfreeze") {
-        throw new W9Error(
-          "APPROVAL_KIND_MISMATCH",
-          "Approval kind must be task.unfreeze",
-          403,
-          { approvalId, kind: existing.kind ?? null, expectedKind: "task.unfreeze" },
-        );
+        throw new W9Error("APPROVAL_KIND_MISMATCH", "Approval kind must be task.unfreeze", 403, {
+          approvalId,
+          kind: existing.kind ?? null,
+          expectedKind: "task.unfreeze",
+        });
       }
       if (existing.status !== "allowed") {
         throw new W9Error(
@@ -2913,12 +3033,10 @@ export function createV3Runtime({
         );
       }
       if (existing.expiresAtMs == null || Number(existing.expiresAtMs) < nowMs) {
-        throw new W9Error(
-          "APPROVAL_EXPIRED",
-          `approval ${approvalId} has expired`,
-          409,
-          { approvalId, expiresAtMs: existing.expiresAtMs ?? null },
-        );
+        throw new W9Error("APPROVAL_EXPIRED", `approval ${approvalId} has expired`, 409, {
+          approvalId,
+          expiresAtMs: existing.expiresAtMs ?? null,
+        });
       }
       const cas = store.db
         .prepare(
@@ -2932,16 +3050,25 @@ export function createV3Runtime({
         // Re-read to report the precise conflict if another writer raced us.
         const fresh = approvals.getApproval(approvalId);
         if (!fresh) {
-          throw new W9Error("APPROVAL_NOT_FOUND", `approval ${approvalId} not found`, 404, { approvalId });
-        }
-        if (fresh.consumedAtMs != null) {
-          throw new W9Error("APPROVAL_ALREADY_CONSUMED", `approval ${approvalId} was already consumed`, 409, {
+          throw new W9Error("APPROVAL_NOT_FOUND", `approval ${approvalId} not found`, 404, {
             approvalId,
-            consumedAtMs: fresh.consumedAtMs,
           });
         }
+        if (fresh.consumedAtMs != null) {
+          throw new W9Error(
+            "APPROVAL_ALREADY_CONSUMED",
+            `approval ${approvalId} was already consumed`,
+            409,
+            {
+              approvalId,
+              consumedAtMs: fresh.consumedAtMs,
+            },
+          );
+        }
         if (fresh.expiresAtMs == null || Number(fresh.expiresAtMs) < nowMs) {
-          throw new W9Error("APPROVAL_EXPIRED", `approval ${approvalId} has expired`, 409, { approvalId });
+          throw new W9Error("APPROVAL_EXPIRED", `approval ${approvalId} has expired`, 409, {
+            approvalId,
+          });
         }
         throw new W9Error("APPROVAL_NOT_ALLOWED", `approval ${approvalId} is not consumable`, 409, {
           approvalId,
@@ -2977,7 +3104,15 @@ export function createV3Runtime({
   /** `POST /api/v3/tasks/:taskId/transition` — explicit state-machine transition. */
   async function handleTransitionTask(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
-    const nextStatusRaw = pick(body, "status", "nextStatus", "next_status", "toStatus", "to_status", "to");
+    const nextStatusRaw = pick(
+      body,
+      "status",
+      "nextStatus",
+      "next_status",
+      "toStatus",
+      "to_status",
+      "to",
+    );
     const nextStatus = typeof nextStatusRaw === "string" ? nextStatusRaw.trim() : "";
     if (!nextStatus) {
       throw new W9Error("INVALID_ARGUMENT", "status (target task status) is required", 400);
@@ -2986,11 +3121,18 @@ export function createV3Runtime({
     if (patchRaw !== undefined && patchRaw !== null && !isPlainObject(patchRaw)) {
       throw new W9Error("INVALID_ARGUMENT", "patch must be an object", 400);
     }
-    const expectedRaw = pick(body, "expectedRowVersion", "expected_row_version", "expectedVersion", "expected_version");
+    const expectedRaw = pick(
+      body,
+      "expectedRowVersion",
+      "expected_row_version",
+      "expectedVersion",
+      "expected_version",
+    );
     let expectedRowVersion = null;
     if (expectedRaw !== undefined && expectedRaw !== null && expectedRaw !== "") {
       const n = Number(expectedRaw);
-      if (!Number.isFinite(n)) throw new W9Error("INVALID_ARGUMENT", "expectedRowVersion must be a number", 400);
+      if (!Number.isFinite(n))
+        throw new W9Error("INVALID_ARGUMENT", "expectedRowVersion must be a number", 400);
       expectedRowVersion = Math.trunc(n);
     }
     const auth = ctx.principal?.authenticated === true ? ctx.principal : null;
@@ -3015,18 +3157,26 @@ export function createV3Runtime({
     const workerIdRaw = pick(body, "workerId", "worker_id");
     const workerId = typeof workerIdRaw === "string" ? workerIdRaw.trim() : "";
     if (!workerId) throw new W9Error("WORKER_ID_REQUIRED", "workerId is required", 400);
-    const epochRaw = pick(body, "expectedClaimEpoch", "expected_claim_epoch", "claimEpoch", "claim_epoch");
+    const epochRaw = pick(
+      body,
+      "expectedClaimEpoch",
+      "expected_claim_epoch",
+      "claimEpoch",
+      "claim_epoch",
+    );
     let expectedClaimEpoch = null;
     if (epochRaw !== undefined && epochRaw !== null && epochRaw !== "") {
       const n = Number(epochRaw);
-      if (!Number.isFinite(n)) throw new W9Error("INVALID_ARGUMENT", "expectedClaimEpoch must be a number", 400);
+      if (!Number.isFinite(n))
+        throw new W9Error("INVALID_ARGUMENT", "expectedClaimEpoch must be a number", 400);
       expectedClaimEpoch = Math.trunc(n);
     }
     const args = { workerId, expectedClaimEpoch };
     const leaseRaw = pick(body, "leaseMs", "lease_ms");
     if (leaseRaw !== undefined && leaseRaw !== null && leaseRaw !== "") {
       const n = Number(leaseRaw);
-      if (!Number.isFinite(n) || n < 1) throw new W9Error("INVALID_ARGUMENT", "leaseMs must be a positive number", 400);
+      if (!Number.isFinite(n) || n < 1)
+        throw new W9Error("INVALID_ARGUMENT", "leaseMs must be a positive number", 400);
       args.leaseMs = Math.trunc(n);
     }
     const task = taskGraph.heartbeatTask(ctx.params.taskId, args);
@@ -3071,8 +3221,6 @@ export function createV3Runtime({
     const deleted = Number(target.clearBotMessages(botKey)) || 0;
     sendJson(ctx.res, 200, { ok: true, botKey, deleted, cleared: deleted });
   }
-
-  // ---- 7. Bi-Temporal Memory & Dream ----------------------------------------
 
   async function handleMemoryRemember(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
@@ -3143,7 +3291,8 @@ export function createV3Runtime({
     const facts = memory
       .queryActiveFacts({
         namespace,
-        includeTeamNamespace: includeTeam && includeTeam !== "true" && includeTeam !== "1" ? includeTeam : null,
+        includeTeamNamespace:
+          includeTeam && includeTeam !== "true" && includeTeam !== "1" ? includeTeam : null,
         query: q,
         limit,
       })
@@ -3153,7 +3302,11 @@ export function createV3Runtime({
 
   async function handleMemoryAsOf(ctx) {
     const namespace = ctx.url.searchParams.get("namespace");
-    const atIso = ctx.url.searchParams.get("atIso") ?? ctx.url.searchParams.get("at_iso") ?? ctx.url.searchParams.get("at") ?? "";
+    const atIso =
+      ctx.url.searchParams.get("atIso") ??
+      ctx.url.searchParams.get("at_iso") ??
+      ctx.url.searchParams.get("at") ??
+      "";
     const facts = memory.queryFactsAsOf({ namespace, atIso });
     sendJson(ctx.res, 200, { namespace, atIso, facts, count: facts.length });
   }
@@ -3202,7 +3355,11 @@ export function createV3Runtime({
       proposals = rows;
     }
     const mapped = proposals.map(mapMemoryProposalRow);
-    sendJson(ctx.res, 200, { namespace: namespace ?? null, proposals: mapped, count: mapped.length });
+    sendJson(ctx.res, 200, {
+      namespace: namespace ?? null,
+      proposals: mapped,
+      count: mapped.length,
+    });
   }
 
   async function handleMemoryDecideProposal(ctx) {
@@ -3210,8 +3367,20 @@ export function createV3Runtime({
     let accept = pick(body, "accept", "approve");
     if (typeof accept !== "boolean") {
       const decision = String(pick(body, "decision") ?? "").toLowerCase();
-      if (decision === "accept" || decision === "accepted" || decision === "approve" || decision === "approved") accept = true;
-      else if (decision === "reject" || decision === "rejected" || decision === "deny" || decision === "denied") accept = false;
+      if (
+        decision === "accept" ||
+        decision === "accepted" ||
+        decision === "approve" ||
+        decision === "approved"
+      )
+        accept = true;
+      else if (
+        decision === "reject" ||
+        decision === "rejected" ||
+        decision === "deny" ||
+        decision === "denied"
+      )
+        accept = false;
       else accept = Boolean(accept);
     }
     let reviewer = pick(body, "reviewer", "reviewerId", "reviewer_id");
@@ -3270,32 +3439,26 @@ export function createV3Runtime({
     }
   }
 
-  /**
-   * `POST /api/v3/memory/dream` — trigger Dream consolidation for a bot.
-   * Accepts the frontend payload `{ botKey, trigger: "manual" }`; scopes default
-   * to a per-bot private namespace so partial requests never crash.
-   *
-   * Consolidation sources, in order:
-   *  1. inline `plan` / `consolidatorFn` supplied by the caller;
-   *  2. the wired `executeMemoryDream` LLM hook (fed the bot's recent
-   *     `v3_bot_messages` rows when no inline `messages` are provided);
-   *  3. otherwise the request is honestly skipped with
-   *     `{ skipped: true, reason: "dream_llm_unconfigured" }` and the cursor is
-   *     never advanced.
-   */
+  /** `POST /api/v3/memory/dream` — trigger Dream consolidation for a bot. */
   async function handleMemoryDream(ctx) {
     const body = isPlainObject(ctx.body) ? ctx.body : {};
     const botKeyRaw = pick(body, "botKey", "bot_key", "botId", "bot_id");
     const botKey = typeof botKeyRaw === "string" ? botKeyRaw.trim() : "";
-    if (!botKey) throw new W9Error("MEMORY_INVALID_INPUT", "botKey must be a non-empty string", 400);
+    if (!botKey)
+      throw new W9Error("MEMORY_INVALID_INPUT", "botKey must be a non-empty string", 400);
     const triggerRaw = pick(body, "trigger") ?? "manual";
-    const trigger = typeof triggerRaw === "string" && triggerRaw.trim() ? triggerRaw.trim() : "manual";
+    const trigger =
+      typeof triggerRaw === "string" && triggerRaw.trim() ? triggerRaw.trim() : "manual";
     const namespaceRaw = pick(body, "namespace");
     const namespace =
-      typeof namespaceRaw === "string" && namespaceRaw.trim() ? namespaceRaw.trim() : `private:${botKey}`;
+      typeof namespaceRaw === "string" && namespaceRaw.trim()
+        ? namespaceRaw.trim()
+        : `private:${botKey}`;
     const teamNamespaceRaw = pick(body, "teamNamespace", "team_namespace");
     const teamNamespace =
-      typeof teamNamespaceRaw === "string" && teamNamespaceRaw.trim() ? teamNamespaceRaw.trim() : undefined;
+      typeof teamNamespaceRaw === "string" && teamNamespaceRaw.trim()
+        ? teamNamespaceRaw.trim()
+        : undefined;
 
     const inlinePlan = pick(body, "plan", "output");
     const hasInlinePlan = isPlainObject(inlinePlan);
@@ -3346,7 +3509,11 @@ export function createV3Runtime({
       throw new W9Error("MEMORY_INVALID_INPUT", "retracts must be an array", 400);
     }
     const proposalDecisionsRaw = pick(body, "proposalDecisions", "proposal_decisions");
-    if (proposalDecisionsRaw !== undefined && proposalDecisionsRaw !== null && !Array.isArray(proposalDecisionsRaw)) {
+    if (
+      proposalDecisionsRaw !== undefined &&
+      proposalDecisionsRaw !== null &&
+      !Array.isArray(proposalDecisionsRaw)
+    ) {
       throw new W9Error("MEMORY_INVALID_INPUT", "proposalDecisions must be an array", 400);
     }
     const result = await memory.runDreamConsolidation({
@@ -3367,17 +3534,22 @@ export function createV3Runtime({
       trigger: result?.trigger ?? trigger,
       botKey,
       namespace: result?.namespace ?? namespace,
-      dreamLlm: hasDreamLlm ? "active" : hasInlinePlan || hasInlineConsolidator ? "inline" : "unwired",
+      dreamLlm: hasDreamLlm
+        ? "active"
+        : hasInlinePlan || hasInlineConsolidator
+          ? "inline"
+          : "unwired",
       summary: result,
       ...result,
     });
   }
 
-  // ---- 8. A2A-lite / Federation / Multi-IM ----------------------------------
-
   function requestBaseUrl(req) {
     const host = req?.headers?.host || "127.0.0.1";
-    const forwarded = String(req?.headers?.["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+    const forwarded = String(req?.headers?.["x-forwarded-proto"] || "")
+      .split(",")[0]
+      .trim()
+      .toLowerCase();
     const proto = forwarded === "https" ? "https" : "http";
     return `${proto}://${host}`;
   }
@@ -3412,15 +3584,41 @@ export function createV3Runtime({
       const meta = isPlainObject(p.metadata) ? p.metadata : {};
       const config = isPlainObject(p.configuration) ? p.configuration : {};
       args = {
-        taskId: pick(p, "taskId", "task_id") ?? pick(message, "taskId", "task_id") ?? pick(meta, "taskId", "task_id"),
-        contextId: pick(p, "contextId", "context_id") ?? pick(message, "contextId", "context_id") ?? pick(meta, "contextId", "context_id"),
-        targetBotId: pick(meta, "targetBotId", "target_bot_id") ?? pick(p, "targetBotId", "target_bot_id") ?? pick(message, "targetBotId", "target_bot_id"),
-        sourcePeerId: pick(meta, "sourcePeerId", "source_peer_id") ?? pick(p, "sourcePeerId", "source_peer_id") ?? null,
+        taskId:
+          pick(p, "taskId", "task_id") ??
+          pick(message, "taskId", "task_id") ??
+          pick(meta, "taskId", "task_id"),
+        contextId:
+          pick(p, "contextId", "context_id") ??
+          pick(message, "contextId", "context_id") ??
+          pick(meta, "contextId", "context_id"),
+        targetBotId:
+          pick(meta, "targetBotId", "target_bot_id") ??
+          pick(p, "targetBotId", "target_bot_id") ??
+          pick(message, "targetBotId", "target_bot_id"),
+        sourcePeerId:
+          pick(meta, "sourcePeerId", "source_peer_id") ??
+          pick(p, "sourcePeerId", "source_peer_id") ??
+          null,
         message,
-        webhookUrl: pick(config, "webhookUrl", "webhook_url") ?? pick(meta, "webhookUrl", "webhook_url") ?? pick(p, "webhookUrl", "webhook_url") ?? null,
-        webhookSecret: pick(config, "webhookSecret", "webhook_secret") ?? pick(meta, "webhookSecret", "webhook_secret") ?? pick(p, "webhookSecret", "webhook_secret") ?? null,
-        returnImmediately: config.blocking === true ? false : pick(p, "returnImmediately", "return_immediately") !== false,
-        waitTimeoutMs: pick(config, "waitTimeoutMs", "wait_timeout_ms") ?? pick(p, "waitTimeoutMs", "wait_timeout_ms") ?? 30_000,
+        webhookUrl:
+          pick(config, "webhookUrl", "webhook_url") ??
+          pick(meta, "webhookUrl", "webhook_url") ??
+          pick(p, "webhookUrl", "webhook_url") ??
+          null,
+        webhookSecret:
+          pick(config, "webhookSecret", "webhook_secret") ??
+          pick(meta, "webhookSecret", "webhook_secret") ??
+          pick(p, "webhookSecret", "webhook_secret") ??
+          null,
+        returnImmediately:
+          config.blocking === true
+            ? false
+            : pick(p, "returnImmediately", "return_immediately") !== false,
+        waitTimeoutMs:
+          pick(config, "waitTimeoutMs", "wait_timeout_ms") ??
+          pick(p, "waitTimeoutMs", "wait_timeout_ms") ??
+          30_000,
       };
     } else {
       args = {
@@ -3431,13 +3629,17 @@ export function createV3Runtime({
         message: pick(body, "message", "text", "content"),
         webhookUrl: pick(body, "webhookUrl", "webhook_url") ?? null,
         webhookSecret: pick(body, "webhookSecret", "webhook_secret") ?? null,
-        returnImmediately: !(pick(body, "returnImmediately", "return_immediately") === false || body.blocking === true),
+        returnImmediately: !(
+          pick(body, "returnImmediately", "return_immediately") === false || body.blocking === true
+        ),
         waitTimeoutMs: pick(body, "waitTimeoutMs", "wait_timeout_ms") ?? 30_000,
       };
     }
     if (args.taskId === undefined || args.taskId === null || args.taskId === "") delete args.taskId;
-    if (args.contextId === undefined || args.contextId === null || args.contextId === "") delete args.contextId;
-    if (args.waitTimeoutMs === undefined || args.waitTimeoutMs === null) args.waitTimeoutMs = 30_000;
+    if (args.contextId === undefined || args.contextId === null || args.contextId === "")
+      delete args.contextId;
+    if (args.waitTimeoutMs === undefined || args.waitTimeoutMs === null)
+      args.waitTimeoutMs = 30_000;
     if (args.webhookUrl !== undefined && args.webhookUrl !== null && args.webhookUrl !== "") {
       const trustedPeers = Array.isArray(trustedWebhookPeers)
         ? [...trustedWebhookPeers]
@@ -3445,7 +3647,9 @@ export function createV3Runtime({
           ? [trustedWebhookPeers]
           : [];
       try {
-        const rows = store.db.prepare("SELECT endpoint_url FROM peer_links WHERE status = 'active'").all();
+        const rows = store.db
+          .prepare("SELECT endpoint_url FROM peer_links WHERE status = 'active'")
+          .all();
         for (const row of rows) {
           if (row?.endpoint_url) trustedPeers.push(row.endpoint_url);
         }
@@ -3485,7 +3689,8 @@ export function createV3Runtime({
       label: pick(body, "label"),
       endpointUrl: pick(body, "endpointUrl", "endpoint_url"),
       peerFingerprint: pick(body, "peerFingerprint", "peer_fingerprint"),
-      homeFingerprint: pick(body, "homeFingerprint", "home_fingerprint", "localFingerprint") ?? localFingerprint,
+      homeFingerprint:
+        pick(body, "homeFingerprint", "home_fingerprint", "localFingerprint") ?? localFingerprint,
       skills: pick(body, "skills") ?? [],
     });
     sendJson(ctx.res, 201, result);
@@ -3529,8 +3734,6 @@ export function createV3Runtime({
     });
     sendJson(ctx.res, 200, result);
   }
-
-  // ---- 9. Status & optional incremental sync hooks ---------------------------
 
   /** Collect abnormal-bot summaries without ever letting the supplier break /status. */
   function collectAbnormalBots() {
@@ -3625,7 +3828,12 @@ export function createV3Runtime({
       ctx.res.end();
       return;
     }
-    sendJson(ctx.res, 200, { botKey, ...delta }, { headers: delta?.etag ? { ETag: delta.etag } : {} });
+    sendJson(
+      ctx.res,
+      200,
+      { botKey, ...delta },
+      { headers: delta?.etag ? { ETag: delta.etag } : {} },
+    );
   }
 
   async function handleMetrics(ctx) {
@@ -3638,10 +3846,6 @@ export function createV3Runtime({
       counts: collectCounts(),
     });
   }
-
-  // ==========================================================================
-  // Route table
-  // ==========================================================================
 
   const routes = [
     // 1. Auth & security
@@ -3740,10 +3944,6 @@ export function createV3Runtime({
     makeRoute("GET", "/api/v3/metrics", handleMetrics),
   ];
 
-  // ==========================================================================
-  // Dispatcher
-  // ==========================================================================
-
   function wantsHandling(pathname) {
     return (
       pathname === "/.well-known/agent-card.json" ||
@@ -3754,20 +3954,16 @@ export function createV3Runtime({
     );
   }
 
-  /**
-   * Handle a request if it belongs to the v3 surface.
-   * Returns `true` when handled (response written) and `false` otherwise.
-   *
-   * @param {import("node:http").IncomingMessage} req
-   * @param {import("node:http").ServerResponse} res
-   * @param {URL|object} [urlObj]
-   * @returns {Promise<boolean>}
-   */
+  /** Handle a request if it belongs to the v3 surface. */
   async function handleRequest(req, res, urlObj) {
     let url;
     if (urlObj instanceof URL) {
       url = urlObj;
-    } else if (urlObj && typeof urlObj.pathname === "string" && !/^[a-z][a-z0-9+.-]*:\/\//i.test(String(req?.url || ""))) {
+    } else if (
+      urlObj &&
+      typeof urlObj.pathname === "string" &&
+      !/^[a-z][a-z0-9+.-]*:\/\//i.test(String(req?.url || ""))
+    ) {
       try {
         url = new URL(`${urlObj.pathname}${urlObj.search || ""}`, "http://w9.local");
       } catch {
@@ -3788,10 +3984,14 @@ export function createV3Runtime({
       method === "DELETE" && /^\/api\/bots\/[^/]+\/messages$/.test(pathname);
     if (!wantsHandling(pathname) && !legacyClearMessages) return false;
 
-    // --- Security headers / CORS preflight --------------------------------
     const originState = security.applySecurityHeaders(req, res, { allowCredentials: true });
     if (!originState.ok) {
-      sendError(res, originState.status || 403, originState.code || "ORIGIN_FORBIDDEN", "origin forbidden");
+      sendError(
+        res,
+        originState.status || 403,
+        originState.code || "ORIGIN_FORBIDDEN",
+        "origin forbidden",
+      );
       return true;
     }
     const originHeader = req?.headers?.origin;
@@ -3812,7 +4012,6 @@ export function createV3Runtime({
       return true;
     }
 
-    // --- Route matching (before body read) ---------------------------------
     let routeMatch = null;
     let params = null;
     const otherMethods = new Set();
@@ -3834,16 +4033,22 @@ export function createV3Runtime({
     if (!routeMatch) {
       if (otherMethods.size > 0) {
         const allow = [...otherMethods, "OPTIONS"].join(", ");
-        sendError(res, 405, "METHOD_NOT_ALLOWED", `method ${method} not allowed for ${pathname}`, undefined, {
-          Allow: allow,
-        });
+        sendError(
+          res,
+          405,
+          "METHOD_NOT_ALLOWED",
+          `method ${method} not allowed for ${pathname}`,
+          undefined,
+          {
+            Allow: allow,
+          },
+        );
       } else {
         sendError(res, 404, "NOT_FOUND", `no v3 route for ${method} ${pathname}`);
       }
       return true;
     }
 
-    // --- Authentication & principal ACL (before body collection) ----------
     const exempt =
       (method === "POST" && pathname === "/api/v3/auth/pair") ||
       (method === "GET" && pathname === "/.well-known/agent-card.json");
@@ -3893,7 +4098,6 @@ export function createV3Runtime({
       authDeferredOperatorScope = auth.deferred === true;
     }
 
-    // --- Body collection (only after route + origin + auth checks) ---------
     let body = {};
     try {
       body = await readJsonBody(req);
@@ -3916,7 +4120,6 @@ export function createV3Runtime({
       }
     }
 
-    // --- Invoke handler ----------------------------------------------------
     const ctx = {
       req,
       res,
@@ -3945,10 +4148,6 @@ export function createV3Runtime({
     }
     return true;
   }
-
-  // ==========================================================================
-  // Shutdown & background maintenance
-  // ==========================================================================
 
   /**
    * Time out orphaned `queued` runs (e.g. an in-memory promotion/drain was lost
@@ -3993,7 +4192,12 @@ export function createV3Runtime({
       }
       swept.push(row.run_id);
       if (wakePayload?.roomId && wakePayload?.memberId) {
-        recordWakeupOutcome(wakePayload.roomId, wakePayload.memberId, "failed", "orphan_queued_run_timeout");
+        recordWakeupOutcome(
+          wakePayload.roomId,
+          wakePayload.memberId,
+          "failed",
+          "orphan_queued_run_timeout",
+        );
       }
       if (drained?.promoted?.wakeup?.reason === "room_mention") {
         try {
@@ -4060,7 +4264,7 @@ export function createV3Runtime({
       clearInterval(backgroundTimer);
       backgroundTimer = null;
     }
-    for (const client of [...sseClients]) {
+    for (const client of Array.from(sseClients)) {
       try {
         client.close();
       } catch {

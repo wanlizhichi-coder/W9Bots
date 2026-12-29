@@ -1,5 +1,6 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 import type { DailyTotals } from "@t3tools/shared/usageMerge";
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useState } from "react";
 
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useDelegatedUnderParent, useQuietThreadShells } from "../../state/entities";
@@ -22,12 +23,9 @@ import {
 import {
   SidebarGitHubHeatmapSlide,
   useGitHubContributions,
-  useGitHubSlideSummary,
+  buildGitHubSlideSummary,
 } from "./SidebarGitHubHeatmapSlide";
-import {
-  SidebarInsightCarousel,
-  type SidebarCarouselSlideItem,
-} from "./SidebarInsightCarousel";
+import { SidebarInsightCarousel, type SidebarCarouselSlideItem } from "./SidebarInsightCarousel";
 import {
   buildCompactUsageChartModel,
   INSIGHT_SLIDE_STORAGE_KEY,
@@ -154,7 +152,7 @@ const SidebarInsightCarouselShell = memo(function SidebarInsightCarouselShell({
   usageDaily,
   defaultCollapsed,
 }: InsightCarouselShellProps) {
-  const anchor = useMemo(() => dateFromLocalKey(todayKey) ?? new Date(), [todayKey]);
+  const anchor = dateFromLocalKey(todayKey) ?? new Date();
 
   const [activeIndex, setActiveIndex] = useState(() =>
     initialSlide !== undefined
@@ -172,7 +170,7 @@ const SidebarInsightCarouselShell = memo(function SidebarInsightCarouselShell({
   const [liveUsageSnapshot, setLiveUsageSnapshot] =
     useState<SidebarUsageSnapshot>(EMPTY_USAGE_SNAPSHOT);
 
-  const handleSlideChange = useCallback((nextIndex: number) => {
+  const handleSlideChange = (nextIndex: number) => {
     setActiveIndex(nextIndex);
     setGithubEditing(false);
     const slide = SIDEBAR_INSIGHT_SLIDES[nextIndex];
@@ -182,18 +180,15 @@ const SidebarInsightCarouselShell = memo(function SidebarInsightCarouselShell({
     if (initialSlide === undefined) {
       writeStoredSlideId(slide.id);
     }
-  }, [initialSlide]);
+  };
 
-  const handleUsageMetricChange = useCallback((nextMetric: SidebarUsageMetric) => {
+  const handleUsageMetricChange = (nextMetric: SidebarUsageMetric) => {
     setUsageMetric(nextMetric);
     writeStoredUsageMetric(nextMetric);
-  }, []);
+  };
 
   // Activity model: identical calculation &口径 to the shared heatmap grid.
-  const activityModel = useMemo(
-    () => buildActivityHeatmap(threads, anchor),
-    [threads, anchor],
-  );
+  const activityModel = buildActivityHeatmap(threads, anchor);
 
   // GitHub contributions: lazy-loaded when the GitHub slide is visited (or explicit in tests).
   const githubData = useGitHubContributions({
@@ -201,121 +196,106 @@ const SidebarInsightCarouselShell = memo(function SidebarInsightCarouselShell({
     explicitEntries: githubEntries,
     explicitUsername: githubUsername,
   });
-  const { model: githubModel, metaLabel: githubMetaLabel } = useGitHubSlideSummary(
+  const { model: githubModel, metaLabel: githubMetaLabel } = buildGitHubSlideSummary(
     githubData,
     anchor,
   );
 
   // Usage daily curve: reuses T3's native useUsage snapshot (lazy-mounted once Usage slide visited).
-  const usageSnapshot = useMemo(() => {
+  const usageSnapshot = (() => {
     if (usageDaily !== undefined) return buildExplicitUsageSnapshot(anchor, usageDaily);
     if (!connectedUsage) return buildExplicitUsageSnapshot(anchor, []);
     return liveUsageSnapshot;
-  }, [anchor, usageDaily, connectedUsage, liveUsageSnapshot]);
+  })();
 
-  const usageModel = useMemo(
-    () => buildCompactUsageChartModel(usageSnapshot.days, usageSnapshot.daily, usageMetric),
-    [usageSnapshot.days, usageSnapshot.daily, usageMetric],
+  const usageModel = buildCompactUsageChartModel(
+    usageSnapshot.days,
+    usageSnapshot.daily,
+    usageMetric,
   );
   const usageMetaLabel =
     usageSnapshot.pending && usageModel.activeDays === 0
       ? "加载中…"
       : usageSummaryLabel(usageModel.totalTokens, usageModel.totalCostUsd, usageMetric);
 
-  const slides: ReadonlyArray<SidebarCarouselSlideItem> = useMemo(
-    () => [
-      {
-        id: "activity",
-        label: "Activity",
-        meta: heatmapSummaryLabel(activityModel.totalThreads),
-        syncing: activityLoading,
-        render: (helpers, isActive) => (
-          <HeatmapGridBody
-            days={activityModel.days}
-            todayKey={todayKey}
-            gridAriaLabel={`Threads created per day over the last ${HEATMAP_WEEKS} weeks, ${heatmapSummaryLabel(activityModel.totalThreads)}`}
-            tooltipForDay={heatmapDayTooltip}
-            isActive={isActive}
-            onShowTooltip={helpers.showForElement}
-            onHideTooltip={helpers.hide}
-          />
-        ),
-      },
-      {
-        id: "github",
-        label: "GitHub",
-        meta: githubMetaLabel,
-        syncing: githubData.loading,
-        headerAction:
-          githubData.username && !githubEditing ? (
-            <button
-              type="button"
-              className="ah-gh-handle"
-              title={`切换 GitHub 账号 (@${githubData.username})`}
-              aria-label={`切换 GitHub 账号 (@${githubData.username})`}
-              onClick={() => setGithubEditing(true)}
+  const slides: ReadonlyArray<SidebarCarouselSlideItem> = [
+    {
+      id: "activity",
+      label: "Activity",
+      meta: heatmapSummaryLabel(activityModel.totalThreads),
+      syncing: activityLoading,
+      render: (helpers, isActive) => (
+        <HeatmapGridBody
+          days={activityModel.days}
+          todayKey={todayKey}
+          gridAriaLabel={`Threads created per day over the last ${HEATMAP_WEEKS} weeks, ${heatmapSummaryLabel(activityModel.totalThreads)}`}
+          tooltipForDay={heatmapDayTooltip}
+          isActive={isActive}
+          onShowTooltip={helpers.showForElement}
+          onHideTooltip={helpers.hide}
+        />
+      ),
+    },
+    {
+      id: "github",
+      label: "GitHub",
+      meta: githubMetaLabel,
+      syncing: githubData.loading,
+      headerAction:
+        githubData.username && !githubEditing ? (
+          <button
+            type="button"
+            className="ah-gh-handle"
+            aria-label={`切换 GitHub 账号 (@${githubData.username})`}
+            onClick={() => setGithubEditing(true)}
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              width="11"
+              height="11"
+              aria-hidden="true"
             >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth={2}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                width="11"
-                height="11"
-                aria-hidden="true"
-              >
-                <circle cx="12" cy="12" r="4" />
-                <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" />
-              </svg>
-            </button>
-          ) : undefined,
-        render: (helpers, isActive) => (
-          <SidebarGitHubHeatmapSlide
-            data={githubData}
-            model={githubModel}
-            todayKey={todayKey}
-            isActive={isActive}
-            editing={githubEditing}
-            onEditingChange={setGithubEditing}
-            onShowTooltip={helpers.showForElement}
-            onHideTooltip={helpers.hide}
-          />
-        ),
-      },
-      {
-        id: "usage",
-        label: "Usage",
-        meta: usageMetaLabel,
-        syncing: usageSnapshot.pending,
-        render: (helpers, isActive) => (
-          <SidebarUsageChartSlide
-            snapshot={usageSnapshot}
-            metric={usageMetric}
-            onChangeMetric={handleUsageMetricChange}
-            isActive={isActive}
-            onShowTooltipAt={helpers.showAtPoint}
-            onHideTooltip={helpers.hide}
-          />
-        ),
-      },
-    ],
-    [
-      activityModel,
-      activityLoading,
-      todayKey,
-      githubMetaLabel,
-      githubData,
-      githubModel,
-      githubEditing,
-      usageMetaLabel,
-      usageSnapshot,
-      usageMetric,
-      handleUsageMetricChange,
-    ],
-  );
+              <circle cx="12" cy="12" r="4" />
+              <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" />
+            </svg>
+          </button>
+        ) : undefined,
+      render: (helpers, isActive) => (
+        <SidebarGitHubHeatmapSlide
+          data={githubData}
+          model={githubModel}
+          todayKey={todayKey}
+          isActive={isActive}
+          editing={githubEditing}
+          onEditingChange={setGithubEditing}
+          onShowTooltip={helpers.showForElement}
+          onHideTooltip={helpers.hide}
+        />
+      ),
+    },
+    {
+      id: "usage",
+      label: "Usage",
+      meta: usageMetaLabel,
+      syncing: usageSnapshot.pending,
+      render: (helpers, isActive) => (
+        <SidebarUsageChartSlide
+          snapshot={usageSnapshot}
+          metric={usageMetric}
+          onChangeMetric={handleUsageMetricChange}
+          isActive={isActive}
+          onShowTooltipAt={helpers.showAtPoint}
+          onHideTooltip={helpers.hide}
+        />
+      ),
+    },
+  ];
 
   return (
     <>
@@ -354,7 +334,7 @@ const ConnectedActivityHeatmap = memo(function ConnectedActivityHeatmap({
   const excludedEnvironmentIds = useUiStateStore((store) => store.sidebarExcludedEnvironmentIds);
   const delegatedUnderParent = useDelegatedUnderParent();
   const liveShells = useQuietThreadShells();
-  const windowStartMs = useMemo(() => activityHeatmapWindowStartMs(todayKey), [todayKey]);
+  const windowStartMs = activityHeatmapWindowStartMs(todayKey);
   const older = useActivityHeatmapOlderThreads({
     enabled: true,
     excludedEnvironmentIds,
@@ -362,14 +342,10 @@ const ConnectedActivityHeatmap = memo(function ConnectedActivityHeatmap({
     windowStartMs,
   });
 
-  const threads = useMemo(
-    () =>
-      heatmapThreadsForHeatmap(liveShells, older.threads, excludedEnvironmentIds, {
-        scopedProjectKeys: scopedProjectKeys ?? null,
-        delegatedUnderParent,
-      }),
-    [liveShells, older.threads, excludedEnvironmentIds, scopedProjectKeys, delegatedUnderParent],
-  );
+  const threads = heatmapThreadsForHeatmap(liveShells, older.threads, excludedEnvironmentIds, {
+    scopedProjectKeys: scopedProjectKeys ?? null,
+    delegatedUnderParent,
+  });
 
   return (
     <SidebarInsightCarouselShell

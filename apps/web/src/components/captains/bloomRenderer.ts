@@ -228,14 +228,7 @@ function sdRoundBox(
   return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
 }
 
-function sdEllipse(
-  px: number,
-  py: number,
-  cx: number,
-  cy: number,
-  rx: number,
-  ry: number,
-): number {
+function sdEllipse(px: number, py: number, cx: number, cy: number, rx: number, ry: number): number {
   const dx = (px - cx) / rx;
   const dy = (py - cy) / ry;
   const len = Math.hypot(dx, dy);
@@ -244,14 +237,7 @@ function sdEllipse(
   return ((len - 1) * len) / k1;
 }
 
-function sdSegment(
-  px: number,
-  py: number,
-  ax: number,
-  ay: number,
-  bx: number,
-  by: number,
-): number {
+function sdSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
   const pax = px - ax;
   const pay = py - ay;
   const bax = bx - ax;
@@ -261,11 +247,7 @@ function sdSegment(
   return Math.hypot(pax - bax * h, pay - bay * h);
 }
 
-function sdPolyline(
-  px: number,
-  py: number,
-  pts: readonly (readonly [number, number])[],
-): number {
+function sdPolyline(px: number, py: number, pts: readonly (readonly [number, number])[]): number {
   let d = 1e9;
   for (let i = 0; i < pts.length - 1; i += 1) {
     const seg = sdSegment(px, py, pts[i]![0], pts[i]![1], pts[i + 1]![0], pts[i + 1]![1]);
@@ -518,7 +500,12 @@ function buildFace(face: BloomFaceId, shape: BloomShapeId): FaceDraw {
           ),
       };
     case "peeking": {
-      const peekMouth = sampleQuad([63.5, 72 + faceY], [69.5, 74.5 + faceY], [74.5, 71.5 + faceY], 8);
+      const peekMouth = sampleQuad(
+        [63.5, 72 + faceY],
+        [69.5, 74.5 + faceY],
+        [74.5, 71.5 + faceY],
+        8,
+      );
       return {
         hairMaxY,
         hairSdf: (x, y) => sdPolyline(x, y, hairCurl) - 3.8,
@@ -533,8 +520,7 @@ function buildFace(face: BloomFaceId, shape: BloomShapeId): FaceDraw {
     case "starry":
       return {
         hairMaxY,
-        hairSdf: (x, y) =>
-          Math.min(sdPolyline(x, y, hairTwinL), sdPolyline(x, y, hairTwinR)) - 3.4,
+        hairSdf: (x, y) => Math.min(sdPolyline(x, y, hairTwinL), sdPolyline(x, y, hairTwinR)) - 3.4,
         faceSdf: (x, y) =>
           Math.min(
             sdStar4(x, y, 53.5, 57.5 + faceY, 7.8),

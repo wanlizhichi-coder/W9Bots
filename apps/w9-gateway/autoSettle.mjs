@@ -1,25 +1,16 @@
-/**
- * W9Bots Background Dispatched Worker Auto-Settle Module
- *
- * Strictly scoped to background worker subthreads explicitly dispatched by W9Bots
- * (`dispatch_task` and `delegate_to_home_thread`). Never touches ordinary user chat
- * threads, manually created child threads, or Bot permanent Home threads.
- *
- * T3 Code settle contract (verified against T3 Code v0.1.17 server source):
- * - Primary backend API: T3 Code MCP Streamable HTTP (`POST <t3Origin>/mcp`, JSON-RPC 2.0)
- *   invoking tool `t3_thread_organize` with `{ action: "settle", threadId, environmentId? }`.
- *   - Local threads omit `environmentId` (or pass local envId).
- *   - Cross-machine threads pass target `environmentId`; T3 Server's `PeerForwarding`
- *     transparently forwards via `peer_environment_links` (or direct env endpoint map if configured).
- * - Client-side RPC fallback (when frontend is open and Gateway has no MCP token configured):
- *   WebSocket RPC `orchestration.dispatchCommand` with `{ type: "thread.settle", commandId, threadId }`.
- */
+/** W9Bots Background Dispatched Worker Auto-Settle Module */
 
-import fs from "node:fs";
-import path from "node:path";
-import os from "node:os";
-import crypto from "node:crypto";
-import { execFile } from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeOS from "node:os";
+import * as NodeCrypto from "node:crypto";
+import * as NodeChildProcess from "node:child_process";
+
+const fs = NodeFS;
+const path = NodePath;
+const os = NodeOS;
+const crypto = NodeCrypto;
+const { execFile } = NodeChildProcess;
 
 /**
  * Unified feature/rollback switch for P5 T3 transport pooling & bounded concurrency.
@@ -28,7 +19,9 @@ import { execFile } from "node:child_process";
  */
 export function isT3McpPoolEnabled(explicitOption) {
   if (typeof explicitOption === "boolean") return explicitOption;
-  const raw = String(process.env.W9_T3_MCP_POOL ?? "1").trim().toLowerCase();
+  const raw = String(process.env.W9_T3_MCP_POOL ?? "1")
+    .trim()
+    .toLowerCase();
   return raw !== "0" && raw !== "false" && raw !== "off" && raw !== "no";
 }
 
@@ -40,7 +33,7 @@ function ensureMcpExitHook() {
   mcpExitHookRegistered = true;
   process.on("beforeExit", () => {
     if (activePooledMcpClients.size === 0) return;
-    for (const client of [...activePooledMcpClients]) {
+    for (const client of Array.from(activePooledMcpClients)) {
       activePooledMcpClients.delete(client);
       try {
         void client.close().catch(() => {});
@@ -51,10 +44,7 @@ function ensureMcpExitHook() {
   });
 }
 
-export const AUTO_SETTLE_DISPATCH_ACTIONS = new Set([
-  "dispatch_task",
-  "delegate_to_home_thread",
-]);
+export const AUTO_SETTLE_DISPATCH_ACTIONS = new Set(["dispatch_task", "delegate_to_home_thread"]);
 
 /**
  * W1-B P1: bounded retry policy for a completed ordinary worker whose FIRST report was
@@ -63,7 +53,9 @@ export const AUTO_SETTLE_DISPATCH_ACTIONS = new Set([
  * then 15min for retries 4 and 5; at most 5 automatic retries.
  */
 export const AUTO_SETTLE_MAX_RETRIES = 5;
-export const AUTO_SETTLE_RETRY_BACKOFF_MS = Object.freeze([60_000, 300_000, 900_000, 900_000, 900_000]);
+export const AUTO_SETTLE_RETRY_BACKOFF_MS = Object.freeze([
+  60_000, 300_000, 900_000, 900_000, 900_000,
+]);
 
 /**
  * Decides whether an unsettled completed worker is due for an auto-settle retry.
@@ -90,7 +82,13 @@ export function planAutoSettleRetry(entry, nowMs = Date.now()) {
       needsSchedule: true,
     };
   }
-  return { due: now >= nextRetryAtMs, retryCount, nextRetryAtMs, exhausted: false, needsSchedule: false };
+  return {
+    due: now >= nextRetryAtMs,
+    retryCount,
+    nextRetryAtMs,
+    exhausted: false,
+    needsSchedule: false,
+  };
 }
 
 /**
@@ -225,20 +223,24 @@ function normalizeDispatchedWorkerEntry(raw, botHomeThreadId) {
     sourceAction,
     actionId: typeof raw.actionId === "string" ? raw.actionId : "",
     messageId: typeof raw.messageId === "string" ? raw.messageId : "",
-    dispatchedAt: typeof raw.dispatchedAt === "string" ? raw.dispatchedAt : new Date().toISOString(),
+    dispatchedAt:
+      typeof raw.dispatchedAt === "string" ? raw.dispatchedAt : new Date().toISOString(),
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
     status: typeof raw.status === "string" ? raw.status : "dispatched",
     lastReportId: typeof raw.lastReportId === "string" ? raw.lastReportId : null,
     lastRunId: typeof raw.lastRunId === "string" ? raw.lastRunId : null,
     lastSettledAt: typeof raw.lastSettledAt === "string" ? raw.lastSettledAt : null,
-    lastSettledReportId: typeof raw.lastSettledReportId === "string" ? raw.lastSettledReportId : null,
+    lastSettledReportId:
+      typeof raw.lastSettledReportId === "string" ? raw.lastSettledReportId : null,
     lastSettledRunId: typeof raw.lastSettledRunId === "string" ? raw.lastSettledRunId : null,
     lastReportedRunId: normalizeOptionalTimestamp(raw.lastReportedRunId),
     lastReportedState: normalizeOptionalTimestamp(raw.lastReportedState),
     watchStoppedAt: normalizeOptionalTimestamp(raw.watchStoppedAt),
     // W1-B P1: auto-settle retry bookkeeping survives every normalization pass.
     settleRetryCount:
-      typeof raw.settleRetryCount === "number" && Number.isFinite(raw.settleRetryCount) && raw.settleRetryCount > 0
+      typeof raw.settleRetryCount === "number" &&
+      Number.isFinite(raw.settleRetryCount) &&
+      raw.settleRetryCount > 0
         ? Math.floor(raw.settleRetryCount)
         : 0,
     nextSettleRetryAtMs:
@@ -264,13 +266,7 @@ function normalizeDispatchedWorkerEntry(raw, botHomeThreadId) {
   };
 }
 
-/**
- * Registers or updates a dispatched background worker on a Bot record.
- * - `dispatch_task` and `delegate_to_home_thread` create/update entries.
- * - `message_worker` (`updateOnlyExisting: true`) ONLY re-arms an already-registered
- *   dispatched worker; it NEVER promotes an ordinary or manually created thread.
- * - Bot permanent Home thread is ALWAYS rejected.
- */
+/** Registers or updates a dispatched background worker on a Bot record. */
 export function upsertDispatchedWorker(bot, input, options = {}) {
   const { updateOnlyExisting = false } = options;
   const home = parseBotKey(bot?.botKey);
@@ -281,13 +277,15 @@ export function upsertDispatchedWorker(bot, input, options = {}) {
   if (!threadId || !environmentId) return null;
   // Exact Bot Home thread may ONLY be tracked by an explicit gateway Home-thread dispatch entry
   // (`delegate_to_home_thread` with `isHomeThread: true`). Ordinary workers stay rejected.
-  const allowHomeThread = input?.isHomeThread === true && sourceAction === "delegate_to_home_thread";
+  const allowHomeThread =
+    input?.isHomeThread === true && sourceAction === "delegate_to_home_thread";
   if (home && threadId === home.threadId && !allowHomeThread) return null;
   if (!Array.isArray(bot.dispatchedWorkers)) bot.dispatchedWorkers = [];
 
-  const nowIso = typeof input?.dispatchedAt === "string" && input.dispatchedAt
-    ? input.dispatchedAt
-    : new Date().toISOString();
+  const nowIso =
+    typeof input?.dispatchedAt === "string" && input.dispatchedAt
+      ? input.dispatchedAt
+      : new Date().toISOString();
 
   const homeFields = allowHomeThread
     ? {
@@ -311,7 +309,8 @@ export function upsertDispatchedWorker(bot, input, options = {}) {
       existing.title = input.title.trim();
     }
     if (typeof input?.actionId === "string" && input.actionId) existing.actionId = input.actionId;
-    if (typeof input?.messageId === "string" && input.messageId) existing.messageId = input.messageId;
+    if (typeof input?.messageId === "string" && input.messageId)
+      existing.messageId = input.messageId;
     existing.updatedAt = nowIso;
     if (typeof input?.status === "string" && input.status) {
       existing.status = input.status;
@@ -353,7 +352,7 @@ export function upsertDispatchedWorker(bot, input, options = {}) {
     settleRetryCount: 0,
     nextSettleRetryAtMs: null,
     settleRetryExhaustedAt: null,
-    ...(homeFields || {}),
+    ...homeFields,
   };
   bot.dispatchedWorkers.push(entry);
   if (bot.dispatchedWorkers.length > MAX_DISPATCHED_WORKERS) {
@@ -422,7 +421,9 @@ export function ensureBotAutoSettleState(bot) {
   }
 
   bot.settledReportIds = Array.isArray(bot?.settledReportIds)
-    ? bot.settledReportIds.filter((x) => typeof x === "string" && x.trim()).slice(-MAX_SETTLED_REPORT_IDS)
+    ? bot.settledReportIds
+        .filter((x) => typeof x === "string" && x.trim())
+        .slice(-MAX_SETTLED_REPORT_IDS)
     : [];
   return bot;
 }
@@ -656,24 +657,16 @@ function parseEnvEndpointsJson(raw) {
   }
 }
 
-/**
- * Creates a sanctioned T3 Code MCP HTTP client for calling `t3_thread_organize` (settle)
- * and `t3_thread_read` across local and linked cross-machine environments.
- *
- * Cross-machine routing strategy:
- * 1. If `envEndpoints[environmentId]` is configured (via `options.envEndpoints` or
- *    `W9_T3_ENV_ENDPOINTS`), routes directly to that environment's `/mcp` endpoint.
- * 2. Otherwise connects to the local Mac mini Server T3 `/mcp` endpoint (discovered from
- *    `~/.t3/userdata/server-runtime.json` or `W9_T3_MCP_URL`) and passes `environmentId`
- *    when targeting a remote machine — T3 Server's built-in `PeerForwarding` forwards the
- *    call via `peer_environment_links` (Mac mini Client / MacBook).
- */
+/** Creates a sanctioned T3 Code MCP HTTP client for calling `t3_thread_organize` (settle) */
 export function createT3McpClient(options = {}) {
   const t3Home = options.t3Home || process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
   const fetchImpl = options.fetchImpl || fetch;
   const timeoutMs = Number(options.timeoutMs ?? process.env.W9_T3_SETTLE_TIMEOUT_MS ?? 10000);
-  const explicitPoolOption = typeof options.sessionPool === "boolean" ? options.sessionPool : undefined;
-  const sessionTtlMsRaw = Number(options.sessionTtlMs ?? process.env.W9_T3_MCP_SESSION_TTL_MS ?? 10 * 60 * 1000);
+  const explicitPoolOption =
+    typeof options.sessionPool === "boolean" ? options.sessionPool : undefined;
+  const sessionTtlMsRaw = Number(
+    options.sessionTtlMs ?? process.env.W9_T3_MCP_SESSION_TTL_MS ?? 10 * 60 * 1000,
+  );
   const sessionTtlMs =
     Number.isFinite(sessionTtlMsRaw) && sessionTtlMsRaw > 0 ? sessionTtlMsRaw : 10 * 60 * 1000;
 
@@ -843,7 +836,9 @@ export function createT3McpClient(options = {}) {
       });
       const initEnv = initPayloads.find((p) => p && typeof p === "object" && p.id === initId);
       if (initEnv?.error) {
-        throw new Error(`T3 MCP initialize failed: ${initEnv.error.message || JSON.stringify(initEnv.error)}`);
+        throw new Error(
+          `T3 MCP initialize failed: ${initEnv.error.message || JSON.stringify(initEnv.error)}`,
+        );
       }
       if (typeof initEnv?.result?.protocolVersion === "string" && initEnv.result.protocolVersion) {
         protocolVersion = initEnv.result.protocolVersion;
@@ -904,7 +899,11 @@ export function createT3McpClient(options = {}) {
   async function establishSession(target) {
     const key = target.mcpUrl;
     const existingInit = inFlightInits.get(key);
-    if (existingInit && existingInit.token === target.token && existingInit.gen === poolGeneration) {
+    if (
+      existingInit &&
+      existingInit.token === target.token &&
+      existingInit.gen === poolGeneration
+    ) {
       return existingInit.promise;
     }
     const gen = poolGeneration;
@@ -963,7 +962,10 @@ export function createT3McpClient(options = {}) {
           err.isRpcError = true;
           throw err;
         }
-        if (typeof initEnv?.result?.protocolVersion === "string" && initEnv.result.protocolVersion) {
+        if (
+          typeof initEnv?.result?.protocolVersion === "string" &&
+          initEnv.result.protocolVersion
+        ) {
           protocolVersion = initEnv.result.protocolVersion;
         }
 
@@ -1205,14 +1207,9 @@ export function createT3McpClient(options = {}) {
   return clientApi;
 }
 
-// ---------------------------------------------------------------------------
-// Official `t3` CLI bridge (local + cross-machine over SSH, execFile only)
-// ---------------------------------------------------------------------------
-
 const CLI_THREAD_ID_RE = /^[a-zA-Z0-9:._-]{1,128}$/;
 const CLI_PROVIDER_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const CLI_SSH_TARGET_RE = /^[a-zA-Z0-9._@-]{1,128}$/;
-// eslint-disable-next-line no-control-regex
 const CLI_SHELL_META_RE = /[;&|`$<>\n\r"']/;
 
 const T3_NATIVE_GEMINI_MODELS = new Set([
@@ -1221,11 +1218,7 @@ const T3_NATIVE_GEMINI_MODELS = new Set([
   "gemini-4-hydrogen",
   "gemini-4-carbon",
 ]);
-const T3_NATIVE_CODEX_MODELS = new Set([
-  "gpt-6.3-astra",
-  "gpt-6.2-sol",
-  "gpt-6.1-terra",
-]);
+const T3_NATIVE_CODEX_MODELS = new Set(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"]);
 
 /**
  * Maps a W9Bots fast-chat model slug to the corresponding T3 Code thread
@@ -1305,13 +1298,7 @@ function parseCliHostsConfig(raw) {
   return out;
 }
 
-/**
- * Minimal zero-dependency execFile runner with optional stdin payload.
- * Supports both real `child_process.execFile` (callback) and test-injected mocks:
- * - callback style: `execFileImpl(cmd, args, opts, cb)` returning a ChildProcess (with stdin)
- * - promise style: `async (cmd, args, opts) => ({ stdout, stderr })` or a string
- * Always invoked with an argv array (never a shell).
- */
+/** Minimal zero-dependency execFile runner with optional stdin payload. */
 function runCliExecFile(execFileImpl, cmd, args, { timeoutMs, input } = {}) {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -1327,7 +1314,10 @@ function runCliExecFile(execFileImpl, cmd, args, { timeoutMs, input } = {}) {
         reject(wrapped);
         return;
       }
-      resolve({ stdout: stdout === undefined || stdout === null ? "" : String(stdout), stderr: stderr ? String(stderr) : "" });
+      resolve({
+        stdout: stdout === undefined || stdout === null ? "" : String(stdout),
+        stderr: stderr ? String(stderr) : "",
+      });
     };
     const opts = {
       timeout: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : CLI_DEFAULT_TIMEOUT_MS,
@@ -1337,7 +1327,9 @@ function runCliExecFile(execFileImpl, cmd, args, { timeoutMs, input } = {}) {
     };
     let maybePromise;
     try {
-      maybePromise = execFileImpl(cmd, args, opts, (err, stdout, stderr) => settle(err, stdout, stderr));
+      maybePromise = execFileImpl(cmd, args, opts, (err, stdout, stderr) =>
+        settle(err, stdout, stderr),
+      );
     } catch (err) {
       settle(err);
       return;
@@ -1435,31 +1427,26 @@ export function normalizeT3CliThreadShowPayload(parsed) {
   return { thread, messages, items, recentRuns };
 }
 
-/**
- * Creates a bridge around the official T3 Code `t3` CLI (`~/.t3/bin/t3`) for reading
- * and sending to local or remote threads without any long-lived MCP token.
- *
- * - Local: `t3Bin`
- * - Remote: `ssh -o BatchMode=yes -o ConnectTimeout=6 <host.ssh> <host.t3Bin> ...`
- * All invocations use `execFile` argv arrays (never `exec` / shell interpolation).
- */
+/** Creates a bridge around the official T3 Code `t3` CLI (`~/.t3/bin/t3`) for reading */
 export function createT3CliBridge(options = {}) {
   const opts = options && typeof options === "object" ? options : {};
   const t3Home = opts.t3Home || process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
   const t3Bin = opts.t3Bin ?? process.env.W9_T3_CLI_BIN ?? path.join(t3Home, "bin", "t3");
   const localEnvironmentId =
-    opts.localEnvironmentId ??
-    process.env.W9_T3_LOCAL_ENV_ID ??
-    readLocalT3EnvironmentId(t3Home);
+    opts.localEnvironmentId ?? process.env.W9_T3_LOCAL_ENV_ID ?? readLocalT3EnvironmentId(t3Home);
   const execFileImpl = typeof opts.execFileImpl === "function" ? opts.execFileImpl : execFile;
   const injectedExecFile = typeof opts.execFileImpl === "function";
-  const timeoutMsRaw = Number(opts.timeoutMs ?? process.env.W9_T3_CLI_TIMEOUT_MS ?? CLI_DEFAULT_TIMEOUT_MS);
-  const timeoutMs = Number.isFinite(timeoutMsRaw) && timeoutMsRaw > 0 ? timeoutMsRaw : CLI_DEFAULT_TIMEOUT_MS;
+  const timeoutMsRaw = Number(
+    opts.timeoutMs ?? process.env.W9_T3_CLI_TIMEOUT_MS ?? CLI_DEFAULT_TIMEOUT_MS,
+  );
+  const timeoutMs =
+    Number.isFinite(timeoutMsRaw) && timeoutMsRaw > 0 ? timeoutMsRaw : CLI_DEFAULT_TIMEOUT_MS;
   const cliHosts = parseCliHostsConfig(opts.cliHosts ?? process.env.W9_T3_CLI_HOSTS);
   const explicitControlMaster =
     typeof opts.sshControlMaster === "boolean" ? opts.sshControlMaster : undefined;
   const controlPersist =
-    typeof opts.sshControlPersist === "string" && /^[0-9]+[smhd]?$/.test(opts.sshControlPersist.trim())
+    typeof opts.sshControlPersist === "string" &&
+    /^[0-9]+[smhd]?$/.test(opts.sshControlPersist.trim())
       ? opts.sshControlPersist.trim()
       : "120s";
   const usedControlPaths = new Map();
@@ -1515,7 +1502,9 @@ export function createT3CliBridge(options = {}) {
   }
 
   function isLocalEnvironment(envId) {
-    return Boolean(envId && typeof localEnvironmentId === "string" && localEnvironmentId.trim() === envId);
+    return Boolean(
+      envId && typeof localEnvironmentId === "string" && localEnvironmentId.trim() === envId,
+    );
   }
 
   function isConfigured(environmentId) {
@@ -1579,7 +1568,12 @@ export function createT3CliBridge(options = {}) {
     return { ...normalized, via: "t3-cli", routeMode: route.mode };
   }
 
-  async function sendToThread({ environmentId, threadId, message, timeoutMs: timeoutOverrideMs } = {}) {
+  async function sendToThread({
+    environmentId,
+    threadId,
+    message,
+    timeoutMs: timeoutOverrideMs,
+  } = {}) {
     if (!isValidCliThreadId(threadId)) {
       throw new Error(`Invalid threadId for t3 CLI bridge: ${String(threadId).slice(0, 64)}`);
     }
@@ -1629,7 +1623,9 @@ export function createT3CliBridge(options = {}) {
       Number.isFinite(overrideRaw) && overrideRaw > 0 ? overrideRaw : CLI_SETTLE_DEFAULT_TIMEOUT_MS;
     const route = resolveRoute(environmentId);
     const args = [...route.prefixArgs, "thread", "settle", threadId, "--json"];
-    const { stdout } = await runCliExecFile(execFileImpl, route.cmd, args, { timeoutMs: callTimeoutMs });
+    const { stdout } = await runCliExecFile(execFileImpl, route.cmd, args, {
+      timeoutMs: callTimeoutMs,
+    });
     let parsed = null;
     if (String(stdout || "").trim()) {
       try {
@@ -1644,7 +1640,10 @@ export function createT3CliBridge(options = {}) {
       via: "t3-cli",
       routeMode: route.mode,
       threadId,
-      sequence: typeof parsed?.sequence === "number" && Number.isFinite(parsed.sequence) ? parsed.sequence : null,
+      sequence:
+        typeof parsed?.sequence === "number" && Number.isFinite(parsed.sequence)
+          ? parsed.sequence
+          : null,
       settledAt: typeof parsed?.settledAt === "string" ? parsed.settledAt : null,
       raw: parsed,
     };
@@ -1655,7 +1654,13 @@ export function createT3CliBridge(options = {}) {
    * argv (never shell-interpolated). Keeps a Bot's T3 home thread aligned with the user's
    * selected model in the top BotThreadBanner dropdown.
    */
-  async function configureThread({ environmentId, threadId, provider, model, timeoutMs: timeoutOverrideMs } = {}) {
+  async function configureThread({
+    environmentId,
+    threadId,
+    provider,
+    model,
+    timeoutMs: timeoutOverrideMs,
+  } = {}) {
     if (!isValidCliThreadId(threadId)) {
       throw new Error(`Invalid threadId for t3 CLI bridge: ${String(threadId).slice(0, 64)}`);
     }
@@ -1685,7 +1690,9 @@ export function createT3CliBridge(options = {}) {
       safeModel,
       "--json",
     ];
-    const { stdout } = await runCliExecFile(execFileImpl, route.cmd, args, { timeoutMs: callTimeoutMs });
+    const { stdout } = await runCliExecFile(execFileImpl, route.cmd, args, {
+      timeoutMs: callTimeoutMs,
+    });
     let parsed = null;
     if (String(stdout || "").trim()) {
       try {
@@ -1813,7 +1820,8 @@ export function inspectThreadReadForProactiveReport(readResult) {
   if (thread.archived === true || thread.settled === true) {
     return { state: "already_done" };
   }
-  const threadStatusRaw = typeof thread.status === "string" ? thread.status.trim().toLowerCase() : "";
+  const threadStatusRaw =
+    typeof thread.status === "string" ? thread.status.trim().toLowerCase() : "";
   const threadWorkStateRaw =
     typeof thread.workState === "string" ? thread.workState.trim().toLowerCase() : "";
   const latestRunId = thread.latestRunId || null;
@@ -1824,7 +1832,9 @@ export function inspectThreadReadForProactiveReport(readResult) {
     (typeof thread.pendingRequestCount === "number" && thread.pendingRequestCount > 0) ||
     (Array.isArray(thread.pendingQuestionRequestIds) && thread.pendingQuestionRequestIds.length > 0)
   ) {
-    const pendingQ = Array.isArray(thread.pendingQuestionRequestIds) ? thread.pendingQuestionRequestIds.length : 0;
+    const pendingQ = Array.isArray(thread.pendingQuestionRequestIds)
+      ? thread.pendingQuestionRequestIds.length
+      : 0;
     const pendingCount =
       typeof thread.pendingRequestCount === "number" && thread.pendingRequestCount > 0
         ? thread.pendingRequestCount
@@ -1887,7 +1897,8 @@ export function inspectThreadReadForProactiveReport(readResult) {
       : [];
 
   let runs = Array.isArray(readResult.recentRuns) ? readResult.recentRuns.filter(Boolean) : [];
-  const latestRunIdTrimmed = typeof thread.latestRunId === "string" ? thread.latestRunId.trim() : "";
+  const latestRunIdTrimmed =
+    typeof thread.latestRunId === "string" ? thread.latestRunId.trim() : "";
   if (runs.length === 0 && latestRunIdTrimmed) {
     runs = [{ runId: latestRunIdTrimmed, status: threadStatusRaw }];
   }
@@ -1899,19 +1910,19 @@ export function inspectThreadReadForProactiveReport(readResult) {
     return { state: "idle" };
   }
 
-  const runStatus = String(latestRun.status || "").trim().toLowerCase();
+  const runStatus = String(latestRun.status || "")
+    .trim()
+    .toLowerCase();
   if (RUNNING_STATUSES.has(runStatus) || runStatus === "waiting_for_children") {
     return { state: "running", runId: latestRun.runId || null, runStatus };
   }
 
   // Strictly bind the reported reply to the latest run. Mixing older runs (e.g. yesterday's
   // ordinal:27 reply) into today's ordinal:29 report is a cross-turn leak. Only fall back to
-  // the very last assistant message when there is no target runId OR no assistant item carries
-  // a runId at all (legacy CLI shape). When messages DO carry runIds but none belongs to the
-  // target run, return an empty reply instead of leaking the previous run's text.
   const targetRunId = latestRun.runId || null;
   const allAssistantItems = items.filter(
-    (item) => item?.type === "assistant_message" && typeof item?.text === "string" && item.text.trim(),
+    (item) =>
+      item?.type === "assistant_message" && typeof item?.text === "string" && item.text.trim(),
   );
   const sameRunItems = targetRunId
     ? allAssistantItems.filter((item) => item.runId === targetRunId)
@@ -1920,7 +1931,10 @@ export function inspectThreadReadForProactiveReport(readResult) {
   const allowLegacyFallback = !targetRunId || !anyAssistantItemHasRunId;
   const targetItems =
     sameRunItems.length > 0 ? sameRunItems : allowLegacyFallback ? allAssistantItems.slice(-1) : [];
-  const latestAssistantReply = targetItems.map((item) => item.text.trim()).join("\n\n").slice(-6000);
+  const latestAssistantReply = targetItems
+    .map((item) => item.text.trim())
+    .join("\n\n")
+    .slice(-6000);
 
   if (runStatus === "completed") {
     return {
@@ -1934,7 +1948,10 @@ export function inspectThreadReadForProactiveReport(readResult) {
   if (FAILED_STATUSES.has(runStatus)) {
     const errItem = [...items]
       .reverse()
-      .find((item) => item?.type === "notification" && typeof item?.text === "string" && item.text.trim());
+      .find(
+        (item) =>
+          item?.type === "notification" && typeof item?.text === "string" && item.text.trim(),
+      );
     return {
       state: "failed",
       runId: latestRun.runId || null,

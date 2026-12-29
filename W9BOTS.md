@@ -53,6 +53,7 @@ vp install
 ```
 
 Then in **T3 Code Desktop**:
+
 1. Open **View → Use Custom Frontend…**
 2. Select `<repo>/apps/web/dist` and choose **Trust and Use**.
 3. Revert anytime via **View → Restore Bundled Frontend**.

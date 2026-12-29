@@ -136,12 +136,10 @@ function createOAuthTransport() {
 }
 
 function createRouterHandlers() {
-  const wrap =
-    () =>
-    (to: string, metadata?: { windowNavigate?: (dest: string) => void }) => {
-      if (to.includes(VIRTUAL_ROUTER_BASE_PATH)) return;
-      metadata?.windowNavigate?.(to);
-    };
+  const wrap = () => (to: string, metadata?: { windowNavigate?: (dest: string) => void }) => {
+    if (to.includes(VIRTUAL_ROUTER_BASE_PATH)) return;
+    metadata?.windowNavigate?.(to);
+  };
   return {
     routerPush: wrap(),
     routerReplace: wrap(),
@@ -202,11 +200,8 @@ function ElectronClerkLifecycle({
 }
 
 /**
- * Resilient desktop Clerk shell:
- * - Runs IsomorphicClerk in headless mode so session startup never blocks on the 150KB Clerk UI CDN script
- *   and IsomorphicClerk automatically wires replayWhenLoadIsFinished() on transient startup failures.
- * - Bounds initial FAPI fetch with a 7s AbortController timeout + sanitized local snapshot fallback.
- * - Automatically retries failed/degraded initial resource loads and CDN UI loads without requiring Cmd+R.
+ * Resilient desktop Clerk shell: headless IsomorphicClerk with 7s FAPI timeout,
+ * sanitized local snapshot fallback, and automatic retry on transient startup/CDN failures.
  */
 export default function ElectronManagedAuthShell({
   publishableKey,
@@ -218,15 +213,18 @@ export default function ElectronManagedAuthShell({
   const { instance: clerk, uiPromise } = getOrCreateResilientElectronClerk(publishableKey);
   const oauthTransport = createOAuthTransport();
   const routerHandlers = createRouterHandlers();
+  const allowedRedirectProtocols = defaultAllowedRedirectProtocols();
 
   return (
     <InternalClerkProvider
       appearance={clerkAppearance}
       {...routerHandlers}
       sdkMetadata={{ name: "@clerk/electron", version: ELECTRON_SDK_VERSION }}
-      Clerk={clerk}
-      __internal_oauthTransport={oauthTransport}
-      allowedRedirectProtocols={defaultAllowedRedirectProtocols()}
+      Clerk={clerk as never}
+      {...(oauthTransport !== undefined
+        ? { __internal_oauthTransport: oauthTransport as never }
+        : {})}
+      {...(allowedRedirectProtocols !== undefined ? { allowedRedirectProtocols } : {})}
       publishableKey={publishableKey}
       standardBrowser={false}
       experimental={{ runtimeEnvironment: "headless", rethrowOfflineNetworkErrors: true }}

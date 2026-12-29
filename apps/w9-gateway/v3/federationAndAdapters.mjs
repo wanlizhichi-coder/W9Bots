@@ -1,19 +1,11 @@
-/**
- * W9Bots v3 Phase 3 — A2A-lite Federation, Orca Pairing-Revision Fencing,
- * Paperclip 4-Method W9Adapter Registry, OpenRig ACP NDJSON Stdio Bridge &
- * CowAgent Multi-Instance IM Channel Router.
- *
- * Zero external npm dependencies (Node.js v26 built-ins only).
- * Clean-room implementation inspired by A2A (Apache-2.0), OpenRig (Apache-2.0),
- * Paperclip (MIT), Orca (MIT), and CowAgent (MIT).
- */
+/** W9Bots v3 Phase 3 — A2A-lite Federation, Orca Pairing-Revision Fencing, */
 
-import os from "node:os";
-import fs from "node:fs";
-import net from "node:net";
-import path from "node:path";
-import { spawn as defaultSpawn } from "node:child_process";
-import { StringDecoder } from "node:string_decoder";
+import * as NodeOS from "node:os";
+import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
+import * as NodePath from "node:path";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeStringDecoder from "node:string_decoder";
 import {
   W9_V3_VERSION,
   A2A_TASK_STATE,
@@ -28,12 +20,15 @@ import {
   timingSafeEqualStr,
 } from "./contracts.mjs";
 
+const os = NodeOS;
+const fs = NodeFS;
+const net = NodeNet;
+const path = NodePath;
+const { spawn: defaultSpawn } = NodeChildProcess;
+const { StringDecoder } = NodeStringDecoder;
+
 const VALID_A2A_STATES = new Set(Object.values(A2A_TASK_STATE));
 const VALID_CLOSURE_REASONS = new Set(Object.values(CLOSURE_REASONS));
-
-// ============================================================================
-// 1. Tailscale Detection & Orca Cross-Host pairing_revision Fencing
-// ============================================================================
 
 /**
  * Pure predicate for Tailscale IPv4 CGNAT range `100.64.0.0/10` (100.64.0.0 – 100.127.255.255).
@@ -53,7 +48,9 @@ export function isTailscaleIpv4(address) {
 }
 
 function parseIpv6Hextets(address) {
-  const clean = String(address ?? "").trim().replace(/%[^\s%]+$/, "");
+  const clean = String(address ?? "")
+    .trim()
+    .replace(/%[^\s%]+$/, "");
   if (!clean || clean.includes(".")) return null;
   const doubleColonParts = clean.split("::");
   if (doubleColonParts.length > 2) return null;
@@ -189,9 +186,7 @@ export function createFederationRegistry({
     const ts = now();
 
     return store.withWriteTx((db) => {
-      const existing = db
-        .prepare("SELECT * FROM peer_links WHERE environment_id = ?")
-        .get(envId);
+      const existing = db.prepare("SELECT * FROM peer_links WHERE environment_id = ?").get(envId);
 
       if (!existing) {
         db.prepare(
@@ -284,9 +279,7 @@ export function createFederationRegistry({
     if (!envId) {
       throw new W9Error("INVALID_PEER_PARAMS", "verifyPeerCall requires environmentId", 400);
     }
-    const row = store.db
-      .prepare("SELECT * FROM peer_links WHERE environment_id = ?")
-      .get(envId);
+    const row = store.db.prepare("SELECT * FROM peer_links WHERE environment_id = ?").get(envId);
     if (!row) {
       throw new W9Error("PEER_FENCING_STALE", `Unknown or unpaired peer '${envId}'`, 409, {
         environmentId: envId,
@@ -450,10 +443,6 @@ export function createFederationRegistry({
   };
 }
 
-// ============================================================================
-// 2. A2A-lite 8-State Task Machine + Hot-Potato Closure + Ordered Signed Webhook
-// ============================================================================
-
 function normalizeA2aMessage(message, ts) {
   if (message === null || message === undefined) return null;
   if (typeof message === "string") {
@@ -481,7 +470,11 @@ function normalizeA2aMessage(message, ts) {
 }
 
 function normalizeWebhookHost(hostname) {
-  return String(hostname ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  return String(hostname ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
 }
 
 function isBlockedIpv4(octets) {
@@ -504,7 +497,14 @@ function isBlockedIpv6(host) {
   const groups = parseIpv6Hextets(host);
   if (!groups) return false;
   // IPv4-mapped ::ffff:a.b.c.d
-  if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
     return isBlockedIpv4([
       (groups[6] >> 8) & 0xff,
       groups[6] & 0xff,
@@ -549,7 +549,11 @@ function normalizeTrustedPeerList(trustedPeers) {
     const raw =
       typeof peer === "string"
         ? peer
-        : peer?.endpointUrl ?? peer?.endpoint_url ?? peer?.url ?? peer?.webhookUrl ?? peer?.webhook_url;
+        : (peer?.endpointUrl ??
+          peer?.endpoint_url ??
+          peer?.url ??
+          peer?.webhookUrl ??
+          peer?.webhook_url);
     if (!raw) continue;
     try {
       const parsed = new URL(String(raw));
@@ -561,16 +565,11 @@ function normalizeTrustedPeerList(trustedPeers) {
   return out;
 }
 
-/**
- * Validate an A2A webhook target against SSRF.
- *
- * - Only `https:` is accepted by default; plain `http:` requires an explicitly
- *   configured trusted peer (or `allowPrivateWebhooks` for tests).
- * - Loopback, link-local, RFC1918, Tailscale CGNAT, IPv6 ULA/link-local and
- *   reserved/metadata targets are rejected unless they belong to a trusted peer
- *   or `allowPrivateWebhooks` is enabled for loopback unit tests.
- */
-export function validateWebhookUrl(webhookUrl, { allowPrivateWebhooks = false, trustedPeers = [] } = {}) {
+/** Validate an A2A webhook target against SSRF. */
+export function validateWebhookUrl(
+  webhookUrl,
+  { allowPrivateWebhooks = false, trustedPeers = [] } = {},
+) {
   if (webhookUrl === null || webhookUrl === undefined || webhookUrl === "") return null;
   if (typeof webhookUrl !== "string") {
     throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl must be a string", 400);
@@ -586,20 +585,36 @@ export function validateWebhookUrl(webhookUrl, { allowPrivateWebhooks = false, t
     throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl must use https", 400);
   }
   if (parsed.username || parsed.password) {
-    throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl must not contain embedded credentials", 400);
+    throw new W9Error(
+      "WEBHOOK_URL_FORBIDDEN",
+      "webhookUrl must not contain embedded credentials",
+      400,
+    );
   }
   const trusted = normalizeTrustedPeerList(trustedPeers).includes(parsed.origin.toLowerCase());
   if (!allowPrivateWebhooks && !trusted) {
     if (protocol !== "https:") {
-      throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl must use https unless it targets a configured trusted peer", 400);
+      throw new W9Error(
+        "WEBHOOK_URL_FORBIDDEN",
+        "webhookUrl must use https unless it targets a configured trusted peer",
+        400,
+      );
     }
     const host = normalizeWebhookHost(parsed.hostname);
     if (isBlockedWebhookHost(host)) {
-      throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl targets a private, loopback, or reserved address", 400);
+      throw new W9Error(
+        "WEBHOOK_URL_FORBIDDEN",
+        "webhookUrl targets a private, loopback, or reserved address",
+        400,
+      );
     }
     // Single-label hosts are ambiguous internal names (no public DNS suffix).
     if (!host.includes(":") && !host.includes(".") && net.isIP(host) === 0) {
-      throw new W9Error("WEBHOOK_URL_FORBIDDEN", "webhookUrl must use a fully-qualified public hostname", 400);
+      throw new W9Error(
+        "WEBHOOK_URL_FORBIDDEN",
+        "webhookUrl must use a fully-qualified public hostname",
+        400,
+      );
     }
   } else if (allowPrivateWebhooks || trusted) {
     // Trusted peers may use private hosts / explicit http, but a trustworthy
@@ -649,17 +664,24 @@ export function createA2aTaskEngine({
   if (!store || !store.db || typeof store.withWriteTx !== "function") {
     throw new W9Error("INVALID_STORE", "createA2aTaskEngine requires a v3 SQLite store", 400);
   }
-  const webhookTimeout = Number.isFinite(Number(webhookTimeoutMs)) && Number(webhookTimeoutMs) > 0
-    ? Number(webhookTimeoutMs)
-    : 10_000;
+  const webhookTimeout =
+    Number.isFinite(Number(webhookTimeoutMs)) && Number(webhookTimeoutMs) > 0
+      ? Number(webhookTimeoutMs)
+      : 10_000;
   const staticTrustedPeers = [
     ...(Array.isArray(trustedPeers) ? trustedPeers : trustedPeers ? [trustedPeers] : []),
-    ...(Array.isArray(trustedWebhookPeers) ? trustedWebhookPeers : trustedWebhookPeers ? [trustedWebhookPeers] : []),
+    ...(Array.isArray(trustedWebhookPeers)
+      ? trustedWebhookPeers
+      : trustedWebhookPeers
+        ? [trustedWebhookPeers]
+        : []),
   ];
   function activeTrustedPeers() {
     const list = [...staticTrustedPeers];
     try {
-      const rows = store.db.prepare("SELECT endpoint_url FROM peer_links WHERE status = 'active'").all();
+      const rows = store.db
+        .prepare("SELECT endpoint_url FROM peer_links WHERE status = 'active'")
+        .all();
       for (const row of rows) {
         if (row?.endpoint_url) list.push(row.endpoint_url);
       }
@@ -1144,7 +1166,7 @@ export function createA2aTaskEngine({
       await (notificationChain.get(taskId) ?? Promise.resolve());
       return;
     }
-    await Promise.all([...notificationChain.values()]);
+    await Promise.all(notificationChain.values());
   }
 
   return {
@@ -1157,10 +1179,6 @@ export function createA2aTaskEngine({
     flushWebhooks,
   };
 }
-
-// ============================================================================
-// 3. Paperclip 4-Method W9Adapter Registry & 3 Built-In Adapters
-// ============================================================================
 
 function assertAllowedAdapterModel(...candidates) {
   for (const candidate of candidates) {
@@ -1333,7 +1351,7 @@ export function createLocalCliAdapter({ spawnImpl = defaultSpawn } = {}) {
       const { exitCode, signal, stdout, stderr } = await new Promise((resolve, reject) => {
         const child = spawnImpl(command, args, {
           cwd: ctx.cwd ?? config.cwd ?? process.cwd(),
-          env: { ...process.env, ...(config.env ?? {}), ...(ctx.env ?? {}) },
+          env: { ...process.env, ...config.env, ...ctx.env },
           shell: false,
           stdio: ["pipe", "pipe", "pipe"],
         });
@@ -1694,13 +1712,13 @@ export function createAdapterRegistry(options = {}) {
   return { register, get, list };
 }
 
-// ============================================================================
-// 4. OpenRig-Style Zero-Dependency ACP NDJSON Stdio Bidirectional Bridge
-// ============================================================================
-
 export function createStdioJsonRpcPeer({ input, output, requestTimeoutMs = 15_000 }) {
   if (!input || !output) {
-    throw new W9Error("INVALID_STDIO_STREAMS", "createStdioJsonRpcPeer requires input & output", 400);
+    throw new W9Error(
+      "INVALID_STDIO_STREAMS",
+      "createStdioJsonRpcPeer requires input & output",
+      400,
+    );
   }
   const decoder = new StringDecoder("utf8");
   const pending = new Map();
@@ -1970,10 +1988,6 @@ export function createAcpBridge({
   };
 }
 
-// ============================================================================
-// 5. CowAgent Multi-Instance IM Channel Router, Dedup & Delegation Loop Guard
-// ============================================================================
-
 export const SUPPORTED_CHANNEL_TYPES = Object.freeze([
   "feishu",
   "dingtalk",
@@ -2061,7 +2075,11 @@ export const CHANNEL_CREDENTIAL_WHITELIST = Object.freeze({
 export function validateDelegationTrace(traceInput, targetId, { maxDepth = 8 } = {}) {
   const target = String(targetId ?? "").trim();
   if (!target) {
-    throw new W9Error("INVALID_DELEGATION_TARGET", "validateDelegationTrace requires targetId", 400);
+    throw new W9Error(
+      "INVALID_DELEGATION_TARGET",
+      "validateDelegationTrace requires targetId",
+      400,
+    );
   }
   const rawTrace = Array.isArray(traceInput)
     ? traceInput
@@ -2216,7 +2234,9 @@ export function createChannelRouter({ store, now = () => Date.now() }) {
     enabled = true,
   }) {
     const id = String(instanceId ?? "").trim();
-    const type = String(channelType ?? "").trim().toLowerCase();
+    const type = String(channelType ?? "")
+      .trim()
+      .toLowerCase();
     const agentId = String(boundAgentId ?? "").trim();
     if (!id || !agentId) {
       throw new W9Error(
@@ -2237,7 +2257,11 @@ export function createChannelRouter({ store, now = () => Date.now() }) {
     const filteredCredentials = {};
     if (credentials && typeof credentials === "object") {
       for (const key of Object.keys(credentials)) {
-        if (Object.hasOwn(credentials, key) && allowlist.has(key) && credentials[key] !== undefined) {
+        if (
+          Object.hasOwn(credentials, key) &&
+          allowlist.has(key) &&
+          credentials[key] !== undefined
+        ) {
           filteredCredentials[key] = credentials[key];
         }
       }
@@ -2317,7 +2341,9 @@ export function createChannelRouter({ store, now = () => Date.now() }) {
     text = "",
     explicitAgentId = null,
   }) {
-    const normPlatform = String(platform ?? "").trim().toLowerCase();
+    const normPlatform = String(platform ?? "")
+      .trim()
+      .toLowerCase();
     const normInstanceId = String(instanceId ?? "").trim();
     const normChatId = String(chatId ?? "").trim();
     const normMessageId = String(messageId ?? "").trim();

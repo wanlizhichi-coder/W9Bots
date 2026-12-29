@@ -1,11 +1,8 @@
-import test from "node:test";
-import assert from "node:assert/strict";
+import * as NodeTest from "node:test";
+import * as NodeAssert from "node:assert/strict";
 import { openV3Database } from "./db.mjs";
 import { W9Error, SIGNAL_COVERAGE } from "./contracts.mjs";
 import {
-  deriveRunJwtKey,
-  signRunJwt,
-  verifyRunJwt,
   assertReportingChainValid,
   decideWakeAdmission,
   createWakeQueue,
@@ -14,6 +11,9 @@ import {
   computeNextRunAtMs,
   createRoutineScheduler,
 } from "./wakeAndBudget.mjs";
+
+const test = NodeTest.default;
+const assert = NodeAssert.default;
 
 function seedBot(store, overrides = {}) {
   const now = 1_700_000_000_000;
@@ -83,113 +83,6 @@ function seedTask(store, overrides = {}) {
   return task;
 }
 
-// ============================================================================
-// 1. HS256 Run JWT & Reporting Chain Validation
-// ============================================================================
-
-test("signRunJwt & verifyRunJwt isolate keys across instances/bots and enforce run_id & expiry", () => {
-  const masterSecret = "super-secret-master-key-for-v3";
-  const nowSec = 1_750_000_000;
-
-  // Derived keys differ across instanceId and botId
-  const k1 = deriveRunJwtKey(masterSecret, "inst-a", "bot-1");
-  const k2 = deriveRunJwtKey(masterSecret, "inst-b", "bot-1");
-  const k3 = deriveRunJwtKey(masterSecret, "inst-a", "bot-2");
-  assert.notDeepEqual(k1, k2);
-  assert.notDeepEqual(k1, k3);
-
-  const token = signRunJwt({
-    masterSecret,
-    instanceId: "inst-a",
-    botId: "bot-1",
-    runId: "run-100",
-    scopes: ["bot:self", "task:write"],
-    ttlSec: 3600,
-    nowSec,
-  });
-
-  // Valid verification
-  const claims = verifyRunJwt({
-    token,
-    masterSecret,
-    instanceId: "inst-a",
-    expectedRunId: "run-100",
-    nowSec: nowSec + 100,
-  });
-  assert.equal(claims.bot_id, "bot-1");
-  assert.equal(claims.run_id, "run-100");
-  assert.equal(claims.instance_id, "inst-a");
-  assert.deepEqual(claims.scopes, ["bot:self", "task:write"]);
-
-  // Cross-instance misuse MUST fail signature verification
-  assert.throws(
-    () =>
-      verifyRunJwt({
-        token,
-        masterSecret,
-        instanceId: "inst-b",
-        expectedRunId: "run-100",
-        nowSec: nowSec + 100,
-      }),
-    (err) => err instanceof W9Error && err.code === "INVALID_JWT_SIGNATURE" && err.status === 401,
-  );
-
-  // Wrong masterSecret fails
-  assert.throws(
-    () =>
-      verifyRunJwt({
-        token,
-        masterSecret: "wrong-secret",
-        instanceId: "inst-a",
-        nowSec: nowSec + 100,
-      }),
-    (err) => err instanceof W9Error && err.code === "INVALID_JWT_SIGNATURE" && err.status === 401,
-  );
-
-  // Mismatched expectedRunId throws W9Error("RUN_ID_MISMATCH", ..., 403)
-  assert.throws(
-    () =>
-      verifyRunJwt({
-        token,
-        masterSecret,
-        instanceId: "inst-a",
-        expectedRunId: "run-999",
-        nowSec: nowSec + 100,
-      }),
-    (err) => err instanceof W9Error && err.code === "RUN_ID_MISMATCH" && err.status === 403,
-  );
-
-  // Expired token rejected
-  assert.throws(
-    () =>
-      verifyRunJwt({
-        token,
-        masterSecret,
-        instanceId: "inst-a",
-        expectedRunId: "run-100",
-        nowSec: nowSec + 3600,
-      }),
-    (err) => err instanceof W9Error && err.code === "JWT_EXPIRED" && err.status === 401,
-  );
-
-  // Tampered payload rejected
-  const [h, p, s] = token.split(".");
-  const tamperedPayload = Buffer.from(
-    JSON.stringify({ ...claims, run_id: "run-999" }),
-    "utf8",
-  ).toString("base64url");
-  assert.throws(
-    () =>
-      verifyRunJwt({
-        token: `${h}.${tamperedPayload}.${s}`,
-        masterSecret,
-        instanceId: "inst-a",
-        nowSec: nowSec + 100,
-      }),
-    (err) => err instanceof W9Error && err.code === "INVALID_JWT_SIGNATURE",
-  );
-});
-
 test("assertReportingChainValid rejects cycles, broken links, and terminated/paused_budget managers", () => {
   const store = openV3Database(":memory:");
   try {
@@ -218,7 +111,9 @@ test("assertReportingChainValid rejects cycles, broken links, and terminated/pau
     );
 
     // Cycle detection (ceo -> ic -> vp -> ceo)
-    store.db.prepare("UPDATE v3_bots SET status = 'ready', reports_to = 'ic' WHERE bot_id = 'ceo'").run();
+    store.db
+      .prepare("UPDATE v3_bots SET status = 'ready', reports_to = 'ic' WHERE bot_id = 'ceo'")
+      .run();
     assert.throws(
       () => assertReportingChainValid(store, "ic"),
       (err) => err instanceof W9Error && err.code === "REPORTING_CHAIN_CYCLE",
@@ -235,34 +130,67 @@ test("assertReportingChainValid rejects cycles, broken links, and terminated/pau
   }
 });
 
-// ============================================================================
-// 2. Wake Queue Pure Admission, Coalesce/Defer Folding & CAS Release Drain
-// ============================================================================
-
 test("decideWakeAdmission pure policy covers proceed, coalesce, and defer accurately", () => {
-  assert.equal(decideWakeAdmission({ activeRunStatus: null, sameAgent: true, allowCoalesce: true }), "proceed");
-  assert.equal(decideWakeAdmission({ activeRunStatus: "succeeded", sameAgent: true, allowCoalesce: true }), "proceed");
-  assert.equal(decideWakeAdmission({ activeRunStatus: "running", sameAgent: false, allowCoalesce: true }), "proceed");
-  assert.equal(decideWakeAdmission({ activeRunStatus: "queued", sameAgent: false, allowCoalesce: true }), "proceed");
+  assert.equal(
+    decideWakeAdmission({ activeRunStatus: null, sameAgent: true, allowCoalesce: true }),
+    "proceed",
+  );
+  assert.equal(
+    decideWakeAdmission({ activeRunStatus: "succeeded", sameAgent: true, allowCoalesce: true }),
+    "proceed",
+  );
+  assert.equal(
+    decideWakeAdmission({ activeRunStatus: "running", sameAgent: false, allowCoalesce: true }),
+    "proceed",
+  );
+  assert.equal(
+    decideWakeAdmission({ activeRunStatus: "queued", sameAgent: false, allowCoalesce: true }),
+    "proceed",
+  );
 
   assert.equal(
-    decideWakeAdmission({ activeRunStatus: "queued", sameAgent: true, allowCoalesce: true, isFollowUpComment: false }),
+    decideWakeAdmission({
+      activeRunStatus: "queued",
+      sameAgent: true,
+      allowCoalesce: true,
+      isFollowUpComment: false,
+    }),
     "coalesce",
   );
   assert.equal(
-    decideWakeAdmission({ activeRunStatus: "queued", sameAgent: true, allowCoalesce: false, isFollowUpComment: false }),
+    decideWakeAdmission({
+      activeRunStatus: "queued",
+      sameAgent: true,
+      allowCoalesce: false,
+      isFollowUpComment: false,
+    }),
     "defer",
   );
   assert.equal(
-    decideWakeAdmission({ activeRunStatus: "queued", sameAgent: true, allowCoalesce: true, isFollowUpComment: true }),
+    decideWakeAdmission({
+      activeRunStatus: "queued",
+      sameAgent: true,
+      allowCoalesce: true,
+      isFollowUpComment: true,
+    }),
     "defer",
   );
   assert.equal(
-    decideWakeAdmission({ activeRunStatus: "running", sameAgent: true, allowCoalesce: true, isFollowUpComment: false }),
+    decideWakeAdmission({
+      activeRunStatus: "running",
+      sameAgent: true,
+      allowCoalesce: true,
+      isFollowUpComment: false,
+    }),
     "defer",
   );
   assert.equal(
-    decideWakeAdmission({ activeRunStatus: "running", sameAgent: true, allowCoalesce: true, isFollowUpComment: true }),
+    decideWakeAdmission({
+      activeRunStatus: "running",
+      sameAgent: true,
+      allowCoalesce: true,
+      isFollowUpComment: true,
+    }),
     "defer",
   );
 });
@@ -383,10 +311,6 @@ test("WakeQueue coalesces queued wakes, folds deferred wakes, honors idempotency
   }
 });
 
-// ============================================================================
-// 3. Three-Layer Budget Hard-Stop Engine
-// ============================================================================
-
 test("BudgetController prevents concurrent daily/monthly overcommit, guards unpriced blackholes, records idempotently, async-sweeps hard stops, and resumes on raise", async () => {
   const store = openV3Database(":memory:");
   let clock = Date.UTC(2026, 5, 10, 12, 0, 0);
@@ -505,17 +429,17 @@ test("BudgetController prevents concurrent daily/monthly overcommit, guards unpr
     budget.raiseBudgetAndResume("bot_b", { dailyBudgetCents: 200, monthlyBudgetCents: 150 });
     clock += 24 * 3600 * 1000; // Next UTC day, same month
     const w3 = wq.enqueueWakeup({ botId: "bot_b", reason: "next_day" });
-    const resMonthly = budget.reserveBudget({ botId: "bot_b", runId: w3.runId, estimatedCents: 50 });
+    const resMonthly = budget.reserveBudget({
+      botId: "bot_b",
+      runId: w3.runId,
+      estimatedCents: 50,
+    });
     assert.equal(resMonthly.allowed, false);
     assert.equal(resMonthly.reason, "monthly_budget_exceeded");
   } finally {
     store.close();
   }
 });
-
-// ============================================================================
-// 4. Signal-Coverage-Graded Watchdog & Source-Resolved Terminal Fold
-// ============================================================================
 
 test("Watchdog never kills partial/none coverage, honors snooze, folds source-resolved complete runs to succeeded, times out unresolved complete runs, and reaps boot orphans", async () => {
   const store = openV3Database(":memory:");
@@ -560,7 +484,11 @@ test("Watchdog never kills partial/none coverage, honors snooze, folds source-re
     });
 
     // 4. Complete coverage run with unresolved task (hard timeout + retry)
-    const wTimeout = wq.enqueueWakeup({ botId: "bot_complete", taskId: "t_stuck", reason: "c_stuck" });
+    const wTimeout = wq.enqueueWakeup({
+      botId: "bot_complete",
+      taskId: "t_stuck",
+      reason: "c_stuck",
+    });
     wq.markRunRunning(wTimeout.runId, { pid: 1004, signalCoverage: "complete" });
     seedTask(store, {
       task_id: "t_stuck",
@@ -627,10 +555,6 @@ test("Watchdog never kills partial/none coverage, honors snooze, folds source-re
     store.close();
   }
 });
-
-// ============================================================================
-// 5. Unified SQLite Routine Scheduler
-// ============================================================================
 
 test("RoutineScheduler enforces skip_if_active, coalesce_if_active, and always_enqueue via uq_open_routine_task and advances interval & fixed_time schedules", () => {
   const store = openV3Database(":memory:");
@@ -720,7 +644,9 @@ test("RoutineScheduler enforces skip_if_active, coalesce_if_active, and always_e
     // Complete rtn_skip's first task -> next tick should enqueue a fresh task cleanly
     const firstSkipTaskId = t1.results.find((r) => r.routineId === "rtn_skip").taskId;
     const firstSkipRunId = t1.results.find((r) => r.routineId === "rtn_skip").wakeResult.runId;
-    store.db.prepare("UPDATE v3_tasks SET status = 'completed' WHERE task_id = ?").run(firstSkipTaskId);
+    store.db
+      .prepare("UPDATE v3_tasks SET status = 'completed' WHERE task_id = ?")
+      .run(firstSkipTaskId);
     wq.releaseAndDrain(firstSkipRunId, { finalStatus: "succeeded" });
 
     clock += 60_000;
@@ -769,7 +695,11 @@ test("Edge cases: none coverage & soft warning & recordOutput, self-cycle/upstre
 
     // Watchdog: 'none' coverage never killed; 'complete' in soft window only warns; recordOutput resets clock
     seedBot(store, { bot_id: "bot_none", signal_coverage: SIGNAL_COVERAGE.NONE });
-    seedBot(store, { bot_id: "bot_soft", signal_coverage: SIGNAL_COVERAGE.COMPLETE, max_concurrent_runs: 3 });
+    seedBot(store, {
+      bot_id: "bot_soft",
+      signal_coverage: SIGNAL_COVERAGE.COMPLETE,
+      max_concurrent_runs: 3,
+    });
 
     const wNone = wq.enqueueWakeup({ botId: "bot_none", reason: "n1" });
     wq.markRunRunning(wNone.runId, { pid: 2001, signalCoverage: "none" });

@@ -5,9 +5,9 @@
  * Zero external dependencies (Node.js 22+ ESM).
  */
 
-import crypto from "node:crypto";
-import fsp from "node:fs/promises";
-import path from "node:path";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 import {
   acquireNonceFileLock,
   DEFAULT_LOCK_STALE_MS,
@@ -15,6 +15,10 @@ import {
   isStructuredSilentReport,
   shouldSuppressSilentReport,
 } from "./backgroundRuntime.mjs";
+
+const crypto = NodeCrypto;
+const fsp = NodeFSP;
+const path = NodePath;
 
 export { isStructuredSilentReport, shouldSuppressSilentReport };
 
@@ -80,7 +84,8 @@ function cloneItem(item) {
   return {
     ...item,
     worker: item.worker && typeof item.worker === "object" ? { ...item.worker } : {},
-    botContext: item.botContext && typeof item.botContext === "object" ? { ...item.botContext } : {},
+    botContext:
+      item.botContext && typeof item.botContext === "object" ? { ...item.botContext } : {},
     stage: item.stage && typeof item.stage === "object" ? { ...item.stage } : {},
   };
 }
@@ -141,8 +146,14 @@ export function createReportOutbox(options = {}) {
   const maxAgeMs = normalizePositiveNumber(options.maxAgeMs, DEFAULT_MAX_AGE_MS);
   const nowFn = typeof options.nowFn === "function" ? options.nowFn : () => Date.now();
   // Injectable timers keep retry scheduling deterministic in tests (defaults to the real event loop).
-  const setTimeoutFn = typeof options.setTimeoutFn === "function" ? options.setTimeoutFn : (fn, ms) => setTimeout(fn, ms);
-  const clearTimeoutFn = typeof options.clearTimeoutFn === "function" ? options.clearTimeoutFn : (handle) => clearTimeout(handle);
+  const setTimeoutFn =
+    typeof options.setTimeoutFn === "function"
+      ? options.setTimeoutFn
+      : (fn, ms) => setTimeout(fn, ms);
+  const clearTimeoutFn =
+    typeof options.clearTimeoutFn === "function"
+      ? options.clearTimeoutFn
+      : (handle) => clearTimeout(handle);
 
   const outboxPath = path.join(dataDir, OUTBOX_FILENAME);
   const lockPath = path.join(dataDir, `${OUTBOX_FILENAME}.lock`);
@@ -177,17 +188,48 @@ export function createReportOutbox(options = {}) {
 
   async function mergeDiskEntries() {
     let rawText;
-    try { rawText = await fsp.readFile(outboxPath, "utf8"); } catch (error) { if (error?.code === "ENOENT") return; throw error; }
+    try {
+      rawText = await fsp.readFile(outboxPath, "utf8");
+    } catch (error) {
+      if (error?.code === "ENOENT") return;
+      throw error;
+    }
     let parsed;
-    try { parsed = JSON.parse(rawText); } catch { return; }
-    const rawEntries = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.entries) ? parsed.entries : [];
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      return;
+    }
+    const rawEntries = Array.isArray(parsed)
+      ? parsed
+      : parsed && Array.isArray(parsed.entries)
+        ? parsed.entries
+        : [];
     for (const raw of rawEntries) {
       if (!raw || typeof raw !== "object") continue;
       const id = typeof raw.reportId === "string" ? raw.reportId.trim() : "";
       if (!id) continue;
       if (!knownDiskIds.has(id) && !removedIds.has(id) && !items.has(id)) {
         const now = nowFn();
-        items.set(id, { reportId: id, botKey: typeof raw.botKey === "string" ? raw.botKey.trim() : "", eventKind: typeof raw.eventKind === "string" ? raw.eventKind.trim() : "", worker: normalizeObjectField(raw.worker, redact), botContext: normalizeObjectField(raw.botContext, redact), stage: normalizeObjectField(raw.stage, redact), createdAt: normalizeIsoTimestamp(raw.createdAt, now), updatedAt: normalizeIsoTimestamp(raw.updatedAt, now), attempts: Number.isInteger(raw.attempts) && raw.attempts >= 0 ? raw.attempts : 0, nextAttemptAt: typeof raw.nextAttemptAt === "number" && Number.isFinite(raw.nextAttemptAt) ? raw.nextAttemptAt : now, lastError: typeof raw.lastError === "string" ? redact(raw.lastError).slice(0, MAX_ERROR_LENGTH) : null });
+        items.set(id, {
+          reportId: id,
+          botKey: typeof raw.botKey === "string" ? raw.botKey.trim() : "",
+          eventKind: typeof raw.eventKind === "string" ? raw.eventKind.trim() : "",
+          worker: normalizeObjectField(raw.worker, redact),
+          botContext: normalizeObjectField(raw.botContext, redact),
+          stage: normalizeObjectField(raw.stage, redact),
+          createdAt: normalizeIsoTimestamp(raw.createdAt, now),
+          updatedAt: normalizeIsoTimestamp(raw.updatedAt, now),
+          attempts: Number.isInteger(raw.attempts) && raw.attempts >= 0 ? raw.attempts : 0,
+          nextAttemptAt:
+            typeof raw.nextAttemptAt === "number" && Number.isFinite(raw.nextAttemptAt)
+              ? raw.nextAttemptAt
+              : now,
+          lastError:
+            typeof raw.lastError === "string"
+              ? redact(raw.lastError).slice(0, MAX_ERROR_LENGTH)
+              : null,
+        });
       }
       knownDiskIds.add(id);
     }
@@ -218,22 +260,22 @@ export function createReportOutbox(options = {}) {
     try {
       await mergeDiskEntries();
       await fsp.mkdir(dataDir, { recursive: true });
-    tempSeq += 1;
-    const rand = `${crypto.randomBytes(6).toString("hex")}-${tempSeq}`;
-    const tmpPath = path.join(
-      dataDir,
-      `${OUTBOX_FILENAME}.${process.pid}.${Date.now()}.${rand}.tmp`,
-    );
-    const payload = {
-      version: OUTBOX_SCHEMA_VERSION,
-      updatedAt: new Date(nowFn()).toISOString(),
-      entries: Array.from(items.values()),
-    };
-    const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+      tempSeq += 1;
+      const rand = `${crypto.randomBytes(6).toString("hex")}-${tempSeq}`;
+      const tmpPath = path.join(
+        dataDir,
+        `${OUTBOX_FILENAME}.${process.pid}.${Date.now()}.${rand}.tmp`,
+      );
+      const payload = {
+        version: OUTBOX_SCHEMA_VERSION,
+        updatedAt: new Date(nowFn()).toISOString(),
+        entries: Array.from(items.values()),
+      };
+      const serialized = `${JSON.stringify(payload, null, 2)}\n`;
 
-    try {
-      await fsp.writeFile(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
-      await fsp.rename(tmpPath, outboxPath);
+      try {
+        await fsp.writeFile(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
+        await fsp.rename(tmpPath, outboxPath);
       } catch (err) {
         await fsp.unlink(tmpPath).catch(() => {});
         throw err;
@@ -372,7 +414,10 @@ export function createReportOutbox(options = {}) {
       const previousStage = item.stage;
       const previousUpdatedAt = item.updatedAt;
       const safePatch = normalizeObjectField(patch, redact);
-      item.stage = { ...(item.stage && typeof item.stage === "object" ? item.stage : {}), ...safePatch };
+      item.stage = {
+        ...(item.stage && typeof item.stage === "object" ? item.stage : {}),
+        ...safePatch,
+      };
       item.updatedAt = new Date(nowFn()).toISOString();
       try {
         await persistUnlocked();
@@ -450,10 +495,7 @@ export function createReportOutbox(options = {}) {
         return { dropped: true, reason };
       }
 
-      const delayMs = Math.min(
-        maxRetryMs,
-        firstRetryMs * 2 ** Math.max(0, item.attempts - 1),
-      );
+      const delayMs = Math.min(maxRetryMs, firstRetryMs * 2 ** Math.max(0, item.attempts - 1));
       item.nextAttemptAt = now + delayMs;
       try {
         await persistUnlocked();
@@ -622,8 +664,7 @@ export function createReportOutbox(options = {}) {
           continue;
         }
 
-        const attempts =
-          Number.isInteger(raw.attempts) && raw.attempts >= 0 ? raw.attempts : 0;
+        const attempts = Number.isInteger(raw.attempts) && raw.attempts >= 0 ? raw.attempts : 0;
         const createdAt = normalizeIsoTimestamp(raw.createdAt, now);
         const createdMs = Date.parse(createdAt);
         const ageMs = Number.isFinite(createdMs) ? now - createdMs : 0;
@@ -750,7 +791,10 @@ export function summarizeOpenWorkerWaits(dispatchedWorkers, nowMs = Date.now(), 
       ? maxRunningAgeMs.maxRunningAgeMs
       : maxRunningAgeMs;
   const configuredRunningAge = Number(rawMaxRunningAge ?? process.env.W9_WORKER_POLL_MAX_AGE_MS);
-  const runningMaxAgeMs = Number.isFinite(configuredRunningAge) && configuredRunningAge > 0 ? configuredRunningAge : RUNNING_MAX_AGE_MS;
+  const runningMaxAgeMs =
+    Number.isFinite(configuredRunningAge) && configuredRunningAge > 0
+      ? configuredRunningAge
+      : RUNNING_MAX_AGE_MS;
   const running = [];
   const attention = [];
   const recentFailed = [];

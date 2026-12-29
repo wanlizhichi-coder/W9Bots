@@ -1,35 +1,7 @@
-/**
- * W9Bots v3 Phase 2 — Bi-Temporal Memory Ledger, Worker Proposals, Idle Dream
- * Consolidation, Managed Markdown Projection & CJK-Budgeted Prompt Context.
- *
- * Zero external dependencies (Node.js v26 built-ins + shared contracts/db).
- * Clean-room implementation; only reuses the table layout from `db.mjs` and pure
- * helpers from `contracts.mjs`.
- *
- * Concepts:
- *  - Bi-temporal facts (Graphiti-style): `valid_at` / `invalid_at` describe event
- *    time; `expired_at` describes transaction (ingestion) time. Superseded facts
- *    are soft-invalidated and NEVER physically deleted, so `queryFactsAsOf` can
- *    reconstruct historical truth.
- *  - Hot path writes no LLM: `rememberFact` is deterministic, scrubs secrets and
- *    appends evidence for duplicates.
- *  - Worker branch isolation: `submitProposal` only writes `memory_proposals`;
- *    main memory is only mutated by an explicit `decideProposal` or Dream run.
- *  - Dream consolidation: per-bot single-flight lock, all-or-nothing validation /
- *    application inside one `BEGIN IMMEDIATE` transaction.
- *  - `MEMORY.md` / `TEAM.md`: managed block between
- *    `<!-- W9:MEMORY:BEGIN ... -->` / `<!-- W9:MEMORY:END -->` is replaced
- *    atomically (temp file + rename); anything outside the block is preserved
- *    byte-for-byte.
- *  - Prompt context assembler: fixed prefix order
- *    fixedBlocks -> coreMemoryMd -> teamFacts -> privateFacts -> workerDigests;
- *    facts / worker digests degrade losslessly full -> compact_summary ->
- *    title_and_ref -> drop (whole-field rewrites only, never mid-sentence CJK
- *    truncation); `recall_log` suppresses recently injected and unchanged facts.
- */
+/** W9Bots v3 Phase 2 — Bi-Temporal Memory Ledger, Worker Proposals, Idle Dream */
 
-import fs from "node:fs";
-import path from "node:path";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import {
   scrubSecrets,
   looksLikeCredential,
@@ -40,6 +12,9 @@ import {
   estimateTokens,
   W9Error,
 } from "./contracts.mjs";
+
+const fs = NodeFS;
+const path = NodePath;
 
 export const GLOBAL_READONLY_NAMESPACE = "global_readonly";
 export const TEAM_NAMESPACE_DEFAULT = "team:w9";
@@ -65,7 +40,12 @@ export const PROPOSAL_STATUS = Object.freeze({
 });
 
 export const DREAM_TRIGGERS = Object.freeze(["idle", "turns", "compaction", "nightly", "manual"]);
-export const DEGRADATION_LEVELS = Object.freeze(["full", "compact_summary", "title_and_ref", "drop"]);
+export const DEGRADATION_LEVELS = Object.freeze([
+  "full",
+  "compact_summary",
+  "title_and_ref",
+  "drop",
+]);
 
 export const DEFAULT_DREAM_TURNS = 12;
 export const DEFAULT_DREAM_IDLE_MS = 15 * 60 * 1000;
@@ -94,10 +74,6 @@ export const MEMORY_ERROR_CODES = Object.freeze({
 /** Per-bot single-flight lock for Dream consolidation (module-wide). */
 const inFlightDreams = new Set();
 
-// ---------------------------------------------------------------------------
-// Errors & small validation helpers
-// ---------------------------------------------------------------------------
-
 function invalid(message, details) {
   return new W9Error(MEMORY_ERROR_CODES.INVALID_INPUT, message, 400, details);
 }
@@ -123,7 +99,8 @@ function isReadonlyNamespace(ns) {
 }
 
 function assertWritableNamespace(namespace, visibility) {
-  if (typeof namespace !== "string" || !namespace.trim()) throw invalid("namespace must be a non-empty string");
+  if (typeof namespace !== "string" || !namespace.trim())
+    throw invalid("namespace must be a non-empty string");
   const ns = namespace.trim();
   if (isReadonlyNamespace(ns)) throw readonlyError(ns);
   if (visibility != null) {
@@ -141,7 +118,8 @@ function normalizeIso(value, label) {
   else if (typeof value === "number") d = new Date(value);
   else if (typeof value === "string" && value.trim()) d = new Date(value);
   else throw invalid(`${label} must be a valid ISO timestamp`);
-  if (!Number.isFinite(d.getTime())) throw invalid(`${label} is not a valid timestamp: ${String(value)}`);
+  if (!Number.isFinite(d.getTime()))
+    throw invalid(`${label} is not a valid timestamp: ${String(value)}`);
   return d.toISOString();
 }
 
@@ -165,10 +143,6 @@ function firstNonEmptyString(list) {
   }
   return "";
 }
-
-// ---------------------------------------------------------------------------
-// Secret scrubbing / rejection
-// ---------------------------------------------------------------------------
 
 /**
  * Extra detectors for credential material that `scrubSecrets()` did not fully
@@ -218,7 +192,8 @@ function scrubOptString(value) {
 function normalizeFactRecord(input, defaultConfidence) {
   const subject0 = String(input.subject ?? "").trim();
   const predicate0 = String(input.predicate ?? "").trim();
-  const value0 = input.value === undefined || input.value === null ? "" : String(input.value).trim();
+  const value0 =
+    input.value === undefined || input.value === null ? "" : String(input.value).trim();
   if (!subject0) throw invalid("subject must be a non-empty string");
   if (!predicate0) throw invalid("predicate must be a non-empty string");
   if (!value0) throw invalid("value must be a non-empty string");
@@ -249,10 +224,6 @@ function factContentHash(subject, predicate, value) {
   return sha256Hex(canonicalJson({ subject, predicate, value }));
 }
 
-// ---------------------------------------------------------------------------
-// Ledger primitives (run inside a write transaction)
-// ---------------------------------------------------------------------------
-
 function bumpMemoryRevision(db, botKey = null) {
   if (botKey) {
     db.prepare(
@@ -268,7 +239,9 @@ function bumpMemoryRevision(db, botKey = null) {
 
 function currentRevision(db, botKey = null) {
   if (botKey) {
-    const r = db.prepare("SELECT memory_revision FROM bot_memory_cursors WHERE bot_key = ?").get(botKey);
+    const r = db
+      .prepare("SELECT memory_revision FROM bot_memory_cursors WHERE bot_key = ?")
+      .get(botKey);
     return r ? Number(r.memory_revision) : 0;
   }
   const r = db.prepare("SELECT MAX(memory_revision) AS rev FROM bot_memory_cursors").get();
@@ -285,7 +258,11 @@ function appendEvidence(db, factId, sourceType, sourceRef, quote, eventAt, recor
   return Number(res.changes) > 0;
 }
 
-function softInvalidateFact(db, factId, { invalidAt, expiredAt, status, supersededBy = null, updatedAt }) {
+function softInvalidateFact(
+  db,
+  factId,
+  { invalidAt, expiredAt, status, supersededBy = null, updatedAt },
+) {
   const res = db
     .prepare(
       `UPDATE memory_facts
@@ -310,7 +287,15 @@ function insertFactTx(db, p) {
     .get(p.namespace, contentHash);
   if (existing) {
     const ref = p.sourceRef || `${p.sourceType}:${nowStr}`;
-    const evidenceAppended = appendEvidence(db, existing.id, p.sourceType, ref, p.factText, p.validAt, nowStr);
+    const evidenceAppended = appendEvidence(
+      db,
+      existing.id,
+      p.sourceType,
+      ref,
+      p.factText,
+      p.validAt,
+      nowStr,
+    );
     return { fact: existing, deduped: true, supersededIds: [], evidenceAppended };
   }
 
@@ -368,12 +353,10 @@ function insertFactTx(db, p) {
   return { fact, deduped: false, supersededIds, evidenceAppended: true };
 }
 
-// ---------------------------------------------------------------------------
-// Query scoring
-// ---------------------------------------------------------------------------
-
 function tokenizeQuery(q) {
-  const s = String(q ?? "").trim().toLowerCase();
+  const s = String(q ?? "")
+    .trim()
+    .toLowerCase();
   if (!s) return [];
   const terms = new Set();
   const tokens = s.split(/[\s,，。.;；:：!?！？、|/\\()（）[\]【】"'“”‘’]+/).filter(Boolean);
@@ -411,31 +394,29 @@ function scoreFactRow(row, nowMs, qLower, qTerms) {
   return confidence * strength * recency * weight;
 }
 
-// ---------------------------------------------------------------------------
-// Fact ledger engine
-// ---------------------------------------------------------------------------
-
 export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
   if (!store || !store.db || typeof store.withWriteTx !== "function") {
     throw invalid("createMemoryEngine requires a store from openV3Database()");
   }
-  if (typeof now !== "function") throw invalid("now must be a function returning epoch milliseconds");
+  if (typeof now !== "function")
+    throw invalid("now must be a function returning epoch milliseconds");
 
   /** In-process last-activity timestamps per bot (idle detection for Dream). */
   const lastActivityAt = new Map();
-
-  // ----- 1. Hot-path fact write (no LLM) ------------------------------------
 
   function rememberFact(input = {}) {
     if (!isPlainObject(input)) throw invalid("rememberFact expects an object");
     const ns = assertWritableNamespace(input.namespace, input.visibility ?? undefined);
     const visibility = ns.startsWith("team:")
       ? MEMORY_VISIBILITY.TEAM
-      : input.visibility ?? MEMORY_VISIBILITY.PRIVATE;
+      : (input.visibility ?? MEMORY_VISIBILITY.PRIVATE);
     const record = normalizeFactRecord(input, 0.85);
     const nowMs = now();
     const nowStr = nowIso(nowMs);
-    const validAt = input.validAt === undefined || input.validAt === null ? nowStr : normalizeIso(input.validAt, "validAt");
+    const validAt =
+      input.validAt === undefined || input.validAt === null
+        ? nowStr
+        : normalizeIso(input.validAt, "validAt");
     const sourceType = scrubOptString(input.sourceType ?? "remember_tool") ?? "remember_tool";
     const explicitSupersede = input.explicitSupersede === true;
     const botKey = input.botKey ?? null;
@@ -455,7 +436,9 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
         nowMs,
         explicitSupersede,
       });
-      const memoryRevision = res.deduped ? currentRevision(db, botKey) : bumpMemoryRevision(db, botKey);
+      const memoryRevision = res.deduped
+        ? currentRevision(db, botKey)
+        : bumpMemoryRevision(db, botKey);
       return {
         id: res.fact.id,
         fact: res.fact,
@@ -467,16 +450,25 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
     });
   }
 
-  // ----- 2. Queries ---------------------------------------------------------
-
-  function queryActiveFacts({ namespace, includeTeamNamespace = null, query = "", limit = 30, prefilterLimit = 0 } = {}) {
-    if (typeof namespace !== "string" || !namespace.trim()) throw invalid("namespace must be a non-empty string");
+  function queryActiveFacts({
+    namespace,
+    includeTeamNamespace = null,
+    query = "",
+    limit = 30,
+    prefilterLimit = 0,
+  } = {}) {
+    if (typeof namespace !== "string" || !namespace.trim())
+      throw invalid("namespace must be a non-empty string");
     const ns = namespace.trim();
     const lim = normalizeLimit(limit, 30, 1000);
-    const prefilter = Number.isFinite(Number(prefilterLimit)) && Number(prefilterLimit) > 0
-      ? normalizeLimit(prefilterLimit, 120, 1000)
-      : 0;
-    const teamNs = typeof includeTeamNamespace === "string" && includeTeamNamespace.trim() ? includeTeamNamespace.trim() : null;
+    const prefilter =
+      Number.isFinite(Number(prefilterLimit)) && Number(prefilterLimit) > 0
+        ? normalizeLimit(prefilterLimit, 120, 1000)
+        : 0;
+    const teamNs =
+      typeof includeTeamNamespace === "string" && includeTeamNamespace.trim()
+        ? includeTeamNamespace.trim()
+        : null;
     const activeFilter = "status = 'active' AND invalid_at IS NULL AND expired_at IS NULL";
     const capSql = prefilter ? ` ORDER BY updated_at DESC, id DESC LIMIT ${prefilter}` : "";
     let rows;
@@ -494,7 +486,9 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
         .all(ns);
     }
     const nowMs = now();
-    const qLower = String(query ?? "").trim().toLowerCase();
+    const qLower = String(query ?? "")
+      .trim()
+      .toLowerCase();
     const qTerms = tokenizeQuery(qLower);
     const scored = rows.map((row) => ({ ...row, score: scoreFactRow(row, nowMs, qLower, qTerms) }));
     scored.sort((a, b) => {
@@ -508,7 +502,8 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
   }
 
   function queryFactsAsOf({ namespace, atIso } = {}) {
-    if (typeof namespace !== "string" || !namespace.trim()) throw invalid("namespace must be a non-empty string");
+    if (typeof namespace !== "string" || !namespace.trim())
+      throw invalid("namespace must be a non-empty string");
     const at = normalizeIso(atIso, "atIso");
     return store.db
       .prepare(
@@ -521,8 +516,6 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       .all(namespace.trim(), at, at);
   }
 
-  // ----- 3. Worker proposals (isolated from main memory) --------------------
-
   function submitProposal(input = {}) {
     if (!isPlainObject(input)) throw invalid("submitProposal expects an object");
     const ns = assertWritableNamespace(input.namespace, undefined);
@@ -531,10 +524,16 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
     if (!factText0) throw invalid("factText must be a non-empty string");
     const subject = scrubSecrets(String(input.subject ?? "").trim());
     const predicate = scrubSecrets(String(input.predicate ?? "").trim());
-    const value = scrubSecrets(input.value === undefined || input.value === null ? "" : String(input.value).trim());
+    const value = scrubSecrets(
+      input.value === undefined || input.value === null ? "" : String(input.value).trim(),
+    );
     const factText = scrubSecrets(factText0);
-    const branchId = input.branchId == null ? null : scrubSecrets(String(input.branchId).trim()) || null;
-    const sourceRefRaw = input.sourceRef === undefined || input.sourceRef === null ? `proposal:${id}` : scrubOptString(input.sourceRef) ?? `proposal:${id}`;
+    const branchId =
+      input.branchId == null ? null : scrubSecrets(String(input.branchId).trim()) || null;
+    const sourceRefRaw =
+      input.sourceRef === undefined || input.sourceRef === null
+        ? `proposal:${id}`
+        : (scrubOptString(input.sourceRef) ?? `proposal:${id}`);
     assertNoUnscrubbedSecret([
       ["subject", subject],
       ["predicate", predicate],
@@ -550,22 +549,46 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
         `INSERT INTO memory_proposals
           (id, namespace, branch_id, subject, predicate, value, fact_text, source_ref, confidence, status, created_at, decided_at, decision_reason)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL)`,
-      ).run(id, ns, branchId, subject, predicate, value, factText, sourceRefRaw, confidence, nowStr);
+      ).run(
+        id,
+        ns,
+        branchId,
+        subject,
+        predicate,
+        value,
+        factText,
+        sourceRefRaw,
+        confidence,
+        nowStr,
+      );
       const proposal = db.prepare("SELECT * FROM memory_proposals WHERE id = ?").get(id);
       return { id, status: PROPOSAL_STATUS.PENDING, proposal };
     });
   }
 
   function decideProposal(proposalId, opts = {}) {
-    if (typeof proposalId !== "string" || !proposalId.trim()) throw invalid("proposalId must be a non-empty string");
-    const { accept, reason = "", reviewer = "dream", promoteToTeam = false, teamNamespace = TEAM_NAMESPACE_DEFAULT, botKey = null } = isPlainObject(opts) ? opts : {};
+    if (typeof proposalId !== "string" || !proposalId.trim())
+      throw invalid("proposalId must be a non-empty string");
+    const {
+      accept,
+      reason = "",
+      reviewer = "dream",
+      promoteToTeam = false,
+      teamNamespace = TEAM_NAMESPACE_DEFAULT,
+      botKey = null,
+    } = isPlainObject(opts) ? opts : {};
     const pid = proposalId.trim();
     const nowMs = now();
     const nowStr = nowIso(nowMs);
     const scrubbedReason = scrubSecrets(String(reason ?? "")).trim();
     return store.withWriteTx((db) => {
       const row = db.prepare("SELECT * FROM memory_proposals WHERE id = ?").get(pid);
-      if (!row) throw new W9Error(MEMORY_ERROR_CODES.PROPOSAL_NOT_FOUND, `Proposal "${pid}" not found`, 404);
+      if (!row)
+        throw new W9Error(
+          MEMORY_ERROR_CODES.PROPOSAL_NOT_FOUND,
+          `Proposal "${pid}" not found`,
+          404,
+        );
       if (row.status !== PROPOSAL_STATUS.PENDING) {
         throw new W9Error(
           MEMORY_ERROR_CODES.PROPOSAL_ALREADY_DECIDED,
@@ -587,8 +610,12 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
         };
       }
 
-      const targetNs = promoteToTeam ? assertWritableNamespace(teamNamespace, undefined) : assertWritableNamespace(row.namespace, undefined);
-      const visibility = targetNs.startsWith("team:") ? MEMORY_VISIBILITY.TEAM : MEMORY_VISIBILITY.PRIVATE;
+      const targetNs = promoteToTeam
+        ? assertWritableNamespace(teamNamespace, undefined)
+        : assertWritableNamespace(row.namespace, undefined);
+      const visibility = targetNs.startsWith("team:")
+        ? MEMORY_VISIBILITY.TEAM
+        : MEMORY_VISIBILITY.PRIVATE;
       const record = normalizeFactRecord(
         {
           subject: (row.subject ?? "").trim() || "general",
@@ -637,16 +664,21 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
   }
 
   function listProposals({ namespace, status = null, limit = 100 } = {}) {
-    if (typeof namespace !== "string" || !namespace.trim()) throw invalid("namespace must be a non-empty string");
+    if (typeof namespace !== "string" || !namespace.trim())
+      throw invalid("namespace must be a non-empty string");
     const lim = normalizeLimit(limit, 100, 500);
     if (status != null) {
       if (!Object.values(PROPOSAL_STATUS).includes(status)) throw invalid("status is invalid");
       return store.db
-        .prepare("SELECT * FROM memory_proposals WHERE namespace = ? AND status = ? ORDER BY created_at ASC, id ASC LIMIT ?")
+        .prepare(
+          "SELECT * FROM memory_proposals WHERE namespace = ? AND status = ? ORDER BY created_at ASC, id ASC LIMIT ?",
+        )
         .all(namespace.trim(), status, lim);
     }
     return store.db
-      .prepare("SELECT * FROM memory_proposals WHERE namespace = ? ORDER BY created_at ASC, id ASC LIMIT ?")
+      .prepare(
+        "SELECT * FROM memory_proposals WHERE namespace = ? ORDER BY created_at ASC, id ASC LIMIT ?",
+      )
       .all(namespace.trim(), lim);
   }
 
@@ -654,11 +686,12 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
     return listProposals({ namespace, status: PROPOSAL_STATUS.PENDING, limit });
   }
 
-  // ----- 4. Dream state machine ---------------------------------------------
-
   function getCursor(botKey) {
-    if (typeof botKey !== "string" || !botKey.trim()) throw invalid("botKey must be a non-empty string");
-    const row = store.db.prepare("SELECT * FROM bot_memory_cursors WHERE bot_key = ?").get(botKey.trim());
+    if (typeof botKey !== "string" || !botKey.trim())
+      throw invalid("botKey must be a non-empty string");
+    const row = store.db
+      .prepare("SELECT * FROM bot_memory_cursors WHERE bot_key = ?")
+      .get(botKey.trim());
     if (row) return { ...row };
     return {
       bot_key: botKey.trim(),
@@ -670,30 +703,41 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
   }
 
   function getMemoryRevision(botKey) {
-    if (typeof botKey !== "string" || !botKey.trim()) throw invalid("botKey must be a non-empty string");
+    if (typeof botKey !== "string" || !botKey.trim())
+      throw invalid("botKey must be a non-empty string");
     return currentRevision(store.db, botKey.trim());
   }
 
   function evaluateDreamTrigger(botKey, opts = {}) {
-    if (typeof botKey !== "string" || !botKey.trim()) throw invalid("botKey must be a non-empty string");
+    if (typeof botKey !== "string" || !botKey.trim())
+      throw invalid("botKey must be a non-empty string");
     const key = botKey.trim();
-    const namespace = typeof opts.namespace === "string" && opts.namespace.trim() ? opts.namespace.trim() : null;
+    const namespace =
+      typeof opts.namespace === "string" && opts.namespace.trim() ? opts.namespace.trim() : null;
     const compacted = opts.compacted === true;
-    const curMs = opts.nowMs != null && Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : now();
+    const curMs =
+      opts.nowMs != null && Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : now();
     const db = store.db;
     const row = db.prepare("SELECT * FROM bot_memory_cursors WHERE bot_key = ?").get(key);
     const turns = row ? Number(row.turns_since_dream) : 0;
     const pending = namespace
       ? Number(
-          db.prepare("SELECT COUNT(*) AS c FROM memory_proposals WHERE namespace = ? AND status = 'pending'").get(namespace).c,
+          db
+            .prepare(
+              "SELECT COUNT(*) AS c FROM memory_proposals WHERE namespace = ? AND status = 'pending'",
+            )
+            .get(namespace).c,
         )
-      : Number(db.prepare("SELECT COUNT(*) AS c FROM memory_proposals WHERE status = 'pending'").get().c);
+      : Number(
+          db.prepare("SELECT COUNT(*) AS c FROM memory_proposals WHERE status = 'pending'").get().c,
+        );
     const prevActivity = lastActivityAt.has(key)
       ? lastActivityAt.get(key)
       : row?.last_dream_at
         ? Date.parse(row.last_dream_at)
         : null;
-    const idleMs = prevActivity != null && Number.isFinite(prevActivity) ? Math.max(0, curMs - prevActivity) : 0;
+    const idleMs =
+      prevActivity != null && Number.isFinite(prevActivity) ? Math.max(0, curMs - prevActivity) : 0;
     const hasUnconsolidated = turns > 0;
     const reasons = [];
     if (compacted) reasons.push("compaction");
@@ -715,9 +759,14 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
   }
 
   function recordTurnEnded(botKey, opts = {}) {
-    if (typeof botKey !== "string" || !botKey.trim()) throw invalid("botKey must be a non-empty string");
+    if (typeof botKey !== "string" || !botKey.trim())
+      throw invalid("botKey must be a non-empty string");
     const key = botKey.trim();
-    const { lastMessageId = null, compacted = false, namespace = null } = isPlainObject(opts) ? opts : {};
+    const {
+      lastMessageId = null,
+      compacted = false,
+      namespace = null,
+    } = isPlainObject(opts) ? opts : {};
     const nowMs = now();
     store.withWriteTx((db) => {
       db.prepare(
@@ -736,8 +785,6 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       compacted: Boolean(compacted),
     };
   }
-
-  // ----- 5. Dream consolidation ---------------------------------------------
 
   function resolveCursorTo(cursorTo, messages, cursorFrom) {
     if (typeof cursorTo === "string" && cursorTo.trim()) return cursorTo.trim();
@@ -770,7 +817,11 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
     } = ctx;
     const nowStr = nowIso(nowMs);
     const invalidOut = (msg) =>
-      new W9Error(MEMORY_ERROR_CODES.DREAM_INVALID_OUTPUT, `Invalid dream consolidator output: ${msg}`, 422);
+      new W9Error(
+        MEMORY_ERROR_CODES.DREAM_INVALID_OUTPUT,
+        `Invalid dream consolidator output: ${msg}`,
+        422,
+      );
 
     if (!isPlainObject(output)) throw invalidOut("expected a plain object");
     const readArray = (name) => {
@@ -784,7 +835,8 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
     const mergesRaw = readArray("merges");
     const teamRaw = readArray("team_promotions");
     const rejectedRaw = readArray("rejected_proposals");
-    const retractsRaw = Array.isArray(retractsOpt) && retractsOpt.length > 0 ? retractsOpt : readArray("retracts");
+    const retractsRaw =
+      Array.isArray(retractsOpt) && retractsOpt.length > 0 ? retractsOpt : readArray("retracts");
     const proposalDecisionsRaw =
       Array.isArray(proposalDecisionsOpt) && proposalDecisionsOpt.length > 0
         ? proposalDecisionsOpt
@@ -800,15 +852,28 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       if (item.fact_text !== undefined && typeof item.fact_text !== "string") {
         throw invalidOut(`${label}.fact_text must be a string`);
       }
-      if (!isPlainObject(item.subject) && item.subject !== undefined && typeof item.subject !== "string") {
+      if (
+        !isPlainObject(item.subject) &&
+        item.subject !== undefined &&
+        typeof item.subject !== "string"
+      ) {
         throw invalidOut(`${label}.subject must be a string`);
       }
       const subject = typeof item.subject === "string" ? item.subject.trim() : "";
       const predicate = typeof item.predicate === "string" ? item.predicate.trim() : "";
       const rawVal = item.value;
       const value =
-        typeof rawVal === "string" ? rawVal.trim() : typeof rawVal === "number" || typeof rawVal === "boolean" ? String(rawVal) : "";
-      const factText = typeof item.factText === "string" ? item.factText.trim() : typeof item.fact_text === "string" ? item.fact_text.trim() : "";
+        typeof rawVal === "string"
+          ? rawVal.trim()
+          : typeof rawVal === "number" || typeof rawVal === "boolean"
+            ? String(rawVal)
+            : "";
+      const factText =
+        typeof item.factText === "string"
+          ? item.factText.trim()
+          : typeof item.fact_text === "string"
+            ? item.fact_text.trim()
+            : "";
       if (!subject) throw invalidOut(`${label}.subject must be a non-empty string`);
       if (!predicate) throw invalidOut(`${label}.predicate must be a non-empty string`);
       if (!value) throw invalidOut(`${label}.value must be a non-empty string`);
@@ -832,14 +897,14 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       }
     };
 
-    // ---- Pure shape validation (no writes yet) ----
     const adds = addsRaw.map((item, i) => normalizeDreamAdd(item, `adds[${i}]`));
 
     const supersedes = supersedesRaw.map((item, i) => {
       const label = `supersedes[${i}]`;
       if (!isPlainObject(item)) throw invalidOut(`${label} must be an object`);
       const oldRaw = item.old_id ?? item.oldId ?? item.supersedes_id ?? item.supersedesId;
-      if (typeof oldRaw !== "string" || !oldRaw.trim()) throw invalidOut(`${label}.old_id must be a non-empty string`);
+      if (typeof oldRaw !== "string" || !oldRaw.trim())
+        throw invalidOut(`${label}.old_id must be a non-empty string`);
       const holder = [item.new, item.replacement, item.fact].find((v) => isPlainObject(v));
       const newSrc = holder ?? item;
       const newFact = normalizeDreamAdd(newSrc, `${label}.new`);
@@ -850,26 +915,42 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       const label = `merges[${i}]`;
       if (!isPlainObject(item)) throw invalidOut(`${label} must be an object`);
       const targetRaw =
-        item.target_id ?? item.targetId ?? item.keep_id ?? item.keepId ?? item.into_id ?? item.intoId;
+        item.target_id ??
+        item.targetId ??
+        item.keep_id ??
+        item.keepId ??
+        item.into_id ??
+        item.intoId;
       if (typeof targetRaw !== "string" || !targetRaw.trim()) {
         throw invalidOut(`${label}.target_id must be a non-empty string`);
       }
       const sourceRaw =
-        item.source_ids ?? item.sourceIds ?? item.merge_ids ?? item.mergeIds ?? item.from_ids ?? item.fromIds ?? item.remove_ids ?? item.removeIds;
+        item.source_ids ??
+        item.sourceIds ??
+        item.merge_ids ??
+        item.mergeIds ??
+        item.from_ids ??
+        item.fromIds ??
+        item.remove_ids ??
+        item.removeIds;
       if (!Array.isArray(sourceRaw) || sourceRaw.length === 0) {
         throw invalidOut(`${label}.source_ids must be a non-empty array`);
       }
       const sourceIds = sourceRaw.map((s, j) => {
-        if (typeof s !== "string" || !s.trim()) throw invalidOut(`${label}.source_ids[${j}] must be a non-empty string`);
+        if (typeof s !== "string" || !s.trim())
+          throw invalidOut(`${label}.source_ids[${j}] must be a non-empty string`);
         return s.trim();
       });
-      if (new Set(sourceIds).size !== sourceIds.length) throw invalidOut(`${label}.source_ids contains duplicates`);
+      if (new Set(sourceIds).size !== sourceIds.length)
+        throw invalidOut(`${label}.source_ids contains duplicates`);
       const targetId = targetRaw.trim();
-      if (sourceIds.includes(targetId)) throw invalidOut(`${label}.source_ids must not include target_id`);
+      if (sourceIds.includes(targetId))
+        throw invalidOut(`${label}.source_ids must not include target_id`);
       let factText = null;
       if (item.fact_text !== undefined || item.factText !== undefined) {
         const raw = item.fact_text ?? item.factText;
-        if (typeof raw !== "string" || !raw.trim()) throw invalidOut(`${label}.fact_text must be a non-empty string`);
+        if (typeof raw !== "string" || !raw.trim())
+          throw invalidOut(`${label}.fact_text must be a non-empty string`);
         factText = scrubSecrets(raw.trim());
         assertNoUnscrubbedSecret([[`${label}.fact_text`, factText]]);
       }
@@ -887,7 +968,8 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
     const teamPromotions = teamRaw.map((item, i) => {
       const label = `team_promotions[${i}]`;
       if (!isPlainObject(item)) throw invalidOut(`${label} must be an object`);
-      const factIdRaw = item.fact_id ?? item.factId ?? (typeof item.id === "string" ? item.id : undefined);
+      const factIdRaw =
+        item.fact_id ?? item.factId ?? (typeof item.id === "string" ? item.id : undefined);
       if (typeof factIdRaw === "string" && factIdRaw.trim()) {
         return { kind: "existing", factId: factIdRaw.trim() };
       }
@@ -904,7 +986,8 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       } else if (isPlainObject(item)) {
         const idRaw = item.id ?? item.proposal_id ?? item.proposalId;
         id = typeof idRaw === "string" ? idRaw.trim() : "";
-        if (item.reason !== undefined && item.reason !== null) reason = scrubSecrets(String(item.reason)).trim() || reason;
+        if (item.reason !== undefined && item.reason !== null)
+          reason = scrubSecrets(String(item.reason)).trim() || reason;
       }
       if (!id) throw invalidOut(`${label} must be a proposal id or an object with id`);
       if (rejectedIds.has(id)) throw invalidOut(`${label} duplicates proposal id "${id}"`);
@@ -923,7 +1006,8 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       } else if (isPlainObject(item)) {
         const idRaw = item.factId ?? item.fact_id ?? item.id;
         factId = typeof idRaw === "string" ? idRaw.trim() : "";
-        if (item.reason !== undefined && item.reason !== null) reason = scrubSecrets(String(item.reason)).trim() || reason;
+        if (item.reason !== undefined && item.reason !== null)
+          reason = scrubSecrets(String(item.reason)).trim() || reason;
       }
       if (!factId) throw invalidOut(`${label} must be a factId or an object with factId`);
       if (retractedIds.has(factId)) throw invalidOut(`${label} duplicates fact id "${factId}"`);
@@ -939,23 +1023,30 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       const idRaw = item.proposalId ?? item.proposal_id ?? item.id;
       const proposalId = typeof idRaw === "string" ? idRaw.trim() : "";
       if (!proposalId) throw invalidOut(`${label}.proposalId must be a non-empty string`);
-      const decisionRaw = String(item.decision ?? "").trim().toLowerCase();
+      const decisionRaw = String(item.decision ?? "")
+        .trim()
+        .toLowerCase();
       const accept = ["accept", "accepted", "approve", "approved"].includes(decisionRaw);
       const reject = ["reject", "rejected", "deny", "denied"].includes(decisionRaw);
       if (!accept && !reject) throw invalidOut(`${label}.decision must be "accept" or "reject"`);
-      if (decidedIds.has(proposalId)) throw invalidOut(`${label} duplicates proposal id "${proposalId}"`);
+      if (decidedIds.has(proposalId))
+        throw invalidOut(`${label} duplicates proposal id "${proposalId}"`);
       decidedIds.add(proposalId);
       let reason = accept ? "accepted_by_dream" : "rejected_by_dream";
-      if (item.reason !== undefined && item.reason !== null) reason = scrubSecrets(String(item.reason)).trim() || reason;
+      if (item.reason !== undefined && item.reason !== null)
+        reason = scrubSecrets(String(item.reason)).trim() || reason;
       return { proposalId, accept, reason };
     });
 
-    // ---- Application (inside the caller's transaction) ----
     const activeRows = db
-      .prepare("SELECT * FROM memory_facts WHERE namespace = ? AND status = 'active' AND invalid_at IS NULL AND expired_at IS NULL")
+      .prepare(
+        "SELECT * FROM memory_facts WHERE namespace = ? AND status = 'active' AND invalid_at IS NULL AND expired_at IS NULL",
+      )
       .all(namespace);
     const activeMap = new Map(activeRows.map((r) => [r.id, r]));
-    const nsVisibility = namespace.startsWith("team:") ? MEMORY_VISIBILITY.TEAM : MEMORY_VISIBILITY.PRIVATE;
+    const nsVisibility = namespace.startsWith("team:")
+      ? MEMORY_VISIBILITY.TEAM
+      : MEMORY_VISIBILITY.PRIVATE;
 
     let addedCount = 0;
     let supersededCount = 0;
@@ -968,7 +1059,9 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
     for (let i = 0; i < supersedes.length; i++) {
       const s = supersedes[i];
       if (!activeMap.has(s.oldId)) {
-        throw invalidOut(`supersedes[${i}].old_id "${s.oldId}" does not reference an active fact in namespace "${namespace}"`);
+        throw invalidOut(
+          `supersedes[${i}].old_id "${s.oldId}" does not reference an active fact in namespace "${namespace}"`,
+        );
       }
       const res = insertFactTx(db, {
         namespace,
@@ -1028,11 +1121,15 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
     for (let i = 0; i < merges.length; i++) {
       const m = merges[i];
       if (!activeMap.has(m.targetId)) {
-        throw invalidOut(`merges[${i}].target_id "${m.targetId}" is not an active fact in namespace "${namespace}"`);
+        throw invalidOut(
+          `merges[${i}].target_id "${m.targetId}" is not an active fact in namespace "${namespace}"`,
+        );
       }
       for (const sid of m.sourceIds) {
         if (!activeMap.has(sid)) {
-          throw invalidOut(`merges[${i}].source_ids contains "${sid}" which is not an active fact in namespace "${namespace}"`);
+          throw invalidOut(
+            `merges[${i}].source_ids contains "${sid}" which is not an active fact in namespace "${namespace}"`,
+          );
         }
       }
       for (const sid of m.sourceIds) {
@@ -1153,7 +1250,8 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
             "UPDATE memory_proposals SET status = 'rejected', decided_at = ?, decision_reason = ? WHERE id = ? AND status = 'pending'",
           )
           .run(nowStr, rj.reason, rj.id);
-        if (Number(r.changes) !== 1) throw invalidOut(`rejected_proposals[${i}] failed to reject "${rj.id}"`);
+        if (Number(r.changes) !== 1)
+          throw invalidOut(`rejected_proposals[${i}] failed to reject "${rj.id}"`);
         pendingSet.delete(rj.id);
         rejectedCount++;
       }
@@ -1166,7 +1264,9 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
     for (let i = 0; i < retracts.length; i++) {
       const rt = retracts[i];
       if (!activeMap.has(rt.factId)) {
-        throw invalidOut(`retracts[${i}].factId "${rt.factId}" does not reference an active fact in namespace "${namespace}"`);
+        throw invalidOut(
+          `retracts[${i}].factId "${rt.factId}" does not reference an active fact in namespace "${namespace}"`,
+        );
       }
       const applied = softInvalidateFact(db, rt.factId, {
         invalidAt: nowStr,
@@ -1207,10 +1307,15 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
               "UPDATE memory_proposals SET status = 'rejected', decided_at = ?, decision_reason = ? WHERE id = ? AND status = 'pending'",
             )
             .run(nowStr, pd.reason, pd.proposalId);
-          if (Number(r.changes) !== 1) throw invalidOut(`proposalDecisions[${i}] failed to reject "${pd.proposalId}"`);
+          if (Number(r.changes) !== 1)
+            throw invalidOut(`proposalDecisions[${i}] failed to reject "${pd.proposalId}"`);
           pendingMap.delete(pd.proposalId);
           proposalsRejected++;
-          proposalDecisionAudit.push({ proposalId: pd.proposalId, decision: "reject", reason: pd.reason });
+          proposalDecisionAudit.push({
+            proposalId: pd.proposalId,
+            decision: "reject",
+            reason: pd.reason,
+          });
           continue;
         }
         const record = normalizeFactRecord(
@@ -1243,7 +1348,8 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
             "UPDATE memory_proposals SET status = 'accepted', decided_at = ?, decision_reason = ? WHERE id = ? AND status = 'pending'",
           )
           .run(nowStr, pd.reason, pd.proposalId);
-        if (Number(r.changes) !== 1) throw invalidOut(`proposalDecisions[${i}] failed to accept "${pd.proposalId}"`);
+        if (Number(r.changes) !== 1)
+          throw invalidOut(`proposalDecisions[${i}] failed to accept "${pd.proposalId}"`);
         pendingMap.delete(pd.proposalId);
         proposalsAccepted++;
         changed = true;
@@ -1265,11 +1371,14 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       }
     }
 
-    // ---- Audit row, cursor advance, revision bump ----
     const tokens =
-      tokensUsed !== undefined && tokensUsed !== null && Number.isFinite(Number(tokensUsed)) && Number(tokensUsed) >= 0
+      tokensUsed !== undefined &&
+      tokensUsed !== null &&
+      Number.isFinite(Number(tokensUsed)) &&
+      Number(tokensUsed) >= 0
         ? Math.trunc(Number(tokensUsed))
-        : estimateTokens(JSON.stringify(messages ?? [])) + estimateTokens(JSON.stringify(output ?? {}));
+        : estimateTokens(JSON.stringify(messages ?? [])) +
+          estimateTokens(JSON.stringify(output ?? {}));
     const runId = randomId("dream");
     // Keep the legacy `counts` shape byte-compatible when the new optional
     // arrays are absent (existing tests deep-equal it).
@@ -1371,10 +1480,11 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
       cursorTo = null,
       model = null,
       tokensUsed = null,
-      retracts = undefined,
-      proposalDecisions = undefined,
+      retracts,
+      proposalDecisions,
     } = opts;
-    if (typeof botKey !== "string" || !botKey.trim()) throw invalid("botKey must be a non-empty string");
+    if (typeof botKey !== "string" || !botKey.trim())
+      throw invalid("botKey must be a non-empty string");
     if (typeof consolidatorFn !== "function") throw invalid("consolidatorFn must be a function");
     if (!DREAM_TRIGGERS.includes(trigger)) {
       throw new W9Error(
@@ -1393,7 +1503,9 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
     inFlightDreams.add(key);
 
     const startedAt = nowIso(now());
-    const cursorBefore = store.db.prepare("SELECT * FROM bot_memory_cursors WHERE bot_key = ?").get(key);
+    const cursorBefore = store.db
+      .prepare("SELECT * FROM bot_memory_cursors WHERE bot_key = ?")
+      .get(key);
     const cursorFrom = cursorBefore?.last_compacted_message_id ?? null;
     const resolvedCursorTo = resolveCursorTo(cursorTo, messages, cursorFrom);
 
@@ -1457,8 +1569,6 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
     }
   }
 
-  // ----- 6/7. Bound projections & context assembly --------------------------
-
   function renderManagedMarkdownFileBound(opts = {}) {
     return renderManagedMarkdownFile({ ...opts, store, now });
   }
@@ -1468,13 +1578,19 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
   }
 
   function getFact(factId) {
-    if (typeof factId !== "string" || !factId.trim()) throw invalid("factId must be a non-empty string");
+    if (typeof factId !== "string" || !factId.trim())
+      throw invalid("factId must be a non-empty string");
     return store.db.prepare("SELECT * FROM memory_facts WHERE id = ?").get(factId.trim()) ?? null;
   }
 
   function getEvidence(factId) {
-    if (typeof factId !== "string" || !factId.trim()) throw invalid("factId must be a non-empty string");
-    return store.db.prepare("SELECT * FROM memory_evidence WHERE fact_id = ? ORDER BY recorded_at ASC, source_ref ASC").all(factId.trim());
+    if (typeof factId !== "string" || !factId.trim())
+      throw invalid("factId must be a non-empty string");
+    return store.db
+      .prepare(
+        "SELECT * FROM memory_evidence WHERE fact_id = ? ORDER BY recorded_at ASC, source_ref ASC",
+      )
+      .all(factId.trim());
   }
 
   return {
@@ -1499,13 +1615,13 @@ export function createMemoryEngine({ store, now = () => Date.now() } = {}) {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Managed Markdown projection (MEMORY.md / TEAM.md)
-// ---------------------------------------------------------------------------
-
 function resolveMarkerKind(kind, namespace) {
   if (kind === MANAGED_MARKER_KINDS.MEMORY || kind === MANAGED_MARKER_KINDS.TEAM) return kind;
-  return String(namespace ?? "").trim().startsWith("team:") ? MANAGED_MARKER_KINDS.TEAM : MANAGED_MARKER_KINDS.MEMORY;
+  return String(namespace ?? "")
+    .trim()
+    .startsWith("team:")
+    ? MANAGED_MARKER_KINDS.TEAM
+    : MANAGED_MARKER_KINDS.MEMORY;
 }
 
 function malformedBlockError(kind, detail) {
@@ -1527,7 +1643,8 @@ function locateManagedBlock(content, kind) {
   if (endIdx === -1) throw malformedBlockError(kind, "BEGIN marker found without END marker");
   if (endIdx < beginIdx) throw malformedBlockError(kind, "END marker appears before BEGIN marker");
   const beginClose = content.indexOf("-->", beginIdx);
-  if (beginClose === -1 || beginClose > endIdx) throw malformedBlockError(kind, "BEGIN marker is not terminated");
+  if (beginClose === -1 || beginClose > endIdx)
+    throw malformedBlockError(kind, "BEGIN marker is not terminated");
   const nextBegin = content.indexOf(beginToken, endIdx + endToken.length);
   if (nextBegin !== -1) throw malformedBlockError(kind, "multiple managed blocks found");
   return { found: true, start: beginIdx, end: endIdx + endToken.length };
@@ -1538,7 +1655,11 @@ function locateManagedBlock(content, kind) {
  * while preserving every byte outside the block. If no managed block exists,
  * the block is appended and the existing content is left untouched.
  */
-export function replaceManagedBlock(existingContent, blockText, kind = MANAGED_MARKER_KINDS.MEMORY) {
+export function replaceManagedBlock(
+  existingContent,
+  blockText,
+  kind = MANAGED_MARKER_KINDS.MEMORY,
+) {
   const k = resolveMarkerKind(kind, "");
   const content = existingContent == null ? "" : String(existingContent);
   const block = String(blockText ?? "");
@@ -1573,15 +1694,24 @@ export function renderManagedMarkdownFile(opts = {}) {
   } = opts;
   const engine = opts.engine ?? null;
   const store = opts.store ?? engine?.store ?? null;
-  const nowFn = typeof opts.now === "function" ? opts.now : typeof engine?.now === "function" ? engine.now : () => Date.now();
+  const nowFn =
+    typeof opts.now === "function"
+      ? opts.now
+      : typeof engine?.now === "function"
+        ? engine.now
+        : () => Date.now();
 
-  if (typeof filePath !== "string" || !filePath.trim()) throw invalid("filePath must be a non-empty string");
-  if (typeof namespace !== "string" || !namespace.trim()) throw invalid("namespace must be a non-empty string");
+  if (typeof filePath !== "string" || !filePath.trim())
+    throw invalid("filePath must be a non-empty string");
+  if (typeof namespace !== "string" || !namespace.trim())
+    throw invalid("namespace must be a non-empty string");
   const ns = namespace.trim();
   const maxLinesInt = Math.trunc(Number(maxLines));
-  if (!Number.isFinite(maxLinesInt) || maxLinesInt < 2) throw invalid("maxLines must be an integer >= 2");
+  if (!Number.isFinite(maxLinesInt) || maxLinesInt < 2)
+    throw invalid("maxLines must be an integer >= 2");
   const maxItemsInt = Math.trunc(Number(maxItems));
-  if (!Number.isFinite(maxItemsInt) || maxItemsInt < 0) throw invalid("maxItems must be an integer >= 0");
+  if (!Number.isFinite(maxItemsInt) || maxItemsInt < 0)
+    throw invalid("maxItems must be an integer >= 0");
   const rev = Number.isFinite(Number(revision)) ? Math.max(0, Math.trunc(Number(revision))) : 0;
   const kind = resolveMarkerKind(markerKind, ns);
 
@@ -1603,7 +1733,8 @@ export function renderManagedMarkdownFile(opts = {}) {
     .filter((f) => isPlainObject(f) && (f.status == null || f.status === FACT_STATUS.ACTIVE))
     .map((f, idx) => {
       const factText = sanitizeForManagedLine(f.fact_text ?? f.factText ?? f.text ?? "");
-      const sourceType = sanitizeForManagedLine(f.source_type ?? f.sourceType ?? "unknown") || "unknown";
+      const sourceType =
+        sanitizeForManagedLine(f.source_type ?? f.sourceType ?? "unknown") || "unknown";
       const sourceRefRaw = f.source_ref ?? f.sourceRef ?? null;
       const sourceRef = sourceRefRaw == null ? "" : sanitizeForManagedLine(sourceRefRaw);
       const confidenceNum = Number(f.confidence);
@@ -1626,7 +1757,12 @@ export function renderManagedMarkdownFile(opts = {}) {
   const safeNs = ns.replace(/[^A-Za-z0-9:_./-]/g, "_");
   const beginMarker = `<!-- W9:${kind}:BEGIN namespace=${safeNs} revision=${rev} -->`;
   const endMarker = `<!-- W9:${kind}:END -->`;
-  const headerText = title != null ? sanitizeForManagedLine(title) : kind === "TEAM" ? `# TEAM (${ns}) · rev ${rev}` : `# MEMORY (${ns}) · rev ${rev}`;
+  const headerText =
+    title != null
+      ? sanitizeForManagedLine(title)
+      : kind === "TEAM"
+        ? `# TEAM (${ns}) · rev ${rev}`
+        : `# MEMORY (${ns}) · rev ${rev}`;
 
   const itemLines = items.map((it) => {
     const date = it.validAt ? it.validAt.slice(0, 10) : "-";
@@ -1659,7 +1795,8 @@ export function renderManagedMarkdownFile(opts = {}) {
   } catch (err) {
     if (err && err.code !== "ENOENT") throw err;
   }
-  const newContent = existing == null ? `${blockText}\n` : replaceManagedBlock(existing, blockText, kind);
+  const newContent =
+    existing == null ? `${blockText}\n` : replaceManagedBlock(existing, blockText, kind);
   const changed = existing !== newContent;
   if (changed) {
     const dir = path.dirname(filePath);
@@ -1693,10 +1830,6 @@ export function renderManagedMarkdownFile(opts = {}) {
   };
 }
 
-// ---------------------------------------------------------------------------
-// CJK token-budgeted prompt context assembler (lossless degradation chain)
-// ---------------------------------------------------------------------------
-
 function emptyDegradationBucket() {
   return { full: 0, compact_summary: 0, title_and_ref: 0, drop: 0 };
 }
@@ -1720,7 +1853,9 @@ function buildFactLevels(raw) {
   const subject = firstNonEmptyString([raw.subject]);
   const predicate = firstNonEmptyString([raw.predicate]);
   const value = firstNonEmptyString([raw.value]);
-  const id = firstNonEmptyString([raw.id, raw.fact_id]) || `derived_${sha256Hex(`${subject}|${predicate}|${value}|${factText}`).slice(0, 16)}`;
+  const id =
+    firstNonEmptyString([raw.id, raw.fact_id]) ||
+    `derived_${sha256Hex(`${subject}|${predicate}|${value}|${factText}`).slice(0, 16)}`;
   const sourceType = firstNonEmptyString([raw.sourceType, raw.source_type]);
   const sourceRef = firstNonEmptyString([raw.sourceRef, raw.source_ref]);
   const srcMarker = sourceType ? ` (src:${sourceType}${sourceRef ? `:${sourceRef}` : ""})` : "";
@@ -1742,7 +1877,8 @@ function buildFactLevels(raw) {
   ]);
   const candidates = [];
   if (fullText) candidates.push({ level: "full", line: `- ${fullText}${srcMarker} (ref:${id})` });
-  if (compactText) candidates.push({ level: "compact_summary", line: `- ${compactText} (ref:${id})` });
+  if (compactText)
+    candidates.push({ level: "compact_summary", line: `- ${compactText} (ref:${id})` });
   candidates.push({ level: "title_and_ref", line: `- ${titleText} (ref:${id})` });
   return { id, levels: selectStrictlyShrinkingLevels(candidates) };
 }
@@ -1751,7 +1887,15 @@ function buildWorkerLevels(raw) {
   const id =
     firstNonEmptyString([raw.id, raw.workerId, raw.worker_id, raw.branchId, raw.branch_id]) ||
     `derived_${sha256Hex(JSON.stringify(raw)).slice(0, 16)}`;
-  const name = firstNonEmptyString([raw.title, raw.name, raw.worker, raw.workerName, raw.worker_name, raw.role, id]);
+  const name = firstNonEmptyString([
+    raw.title,
+    raw.name,
+    raw.worker,
+    raw.workerName,
+    raw.worker_name,
+    raw.role,
+    id,
+  ]);
   const branch = firstNonEmptyString([raw.branchId, raw.branch_id]);
   const fullRaw = firstNonEmptyString([raw.full, raw.text, raw.content, raw.digest, raw.summary]);
   const compactRaw = firstNonEmptyString([
@@ -1771,7 +1915,11 @@ function buildWorkerLevels(raw) {
       line: `- [worker:${name}] ${fullRaw}${branch ? ` (branch:${branch})` : ""} (ref:${id})`,
     });
   }
-  if (compactRaw) candidates.push({ level: "compact_summary", line: `- [worker:${name}] ${compactRaw} (ref:${id})` });
+  if (compactRaw)
+    candidates.push({
+      level: "compact_summary",
+      line: `- [worker:${name}] ${compactRaw} (ref:${id})`,
+    });
   candidates.push({ level: "title_and_ref", line: `- [worker:${name}] (ref:${id})` });
   return { id, levels: selectStrictlyShrinkingLevels(candidates) };
 }
@@ -1820,15 +1968,25 @@ export function assembleBudgetedPromptContext(opts = {}) {
   } = opts;
   const engine = opts.engine ?? null;
   const store = opts.store ?? engine?.store ?? null;
-  const nowFn = typeof opts.now === "function" ? opts.now : typeof engine?.now === "function" ? engine.now : () => Date.now();
+  const nowFn =
+    typeof opts.now === "function"
+      ? opts.now
+      : typeof engine?.now === "function"
+        ? engine.now
+        : () => Date.now();
 
-  if (typeof botKey !== "string" || !botKey.trim()) throw invalid("botKey must be a non-empty string");
-  if (typeof sessionId !== "string" || !sessionId.trim()) throw invalid("sessionId must be a non-empty string");
-  if (!Number.isInteger(turnNo) || turnNo < 0) throw invalid("turnNo must be a non-negative integer");
+  if (typeof botKey !== "string" || !botKey.trim())
+    throw invalid("botKey must be a non-empty string");
+  if (typeof sessionId !== "string" || !sessionId.trim())
+    throw invalid("sessionId must be a non-empty string");
+  if (!Number.isInteger(turnNo) || turnNo < 0)
+    throw invalid("turnNo must be a non-negative integer");
   const budget = Number(tokenBudget);
-  if (!Number.isFinite(budget) || budget <= 0) throw invalid("tokenBudget must be a positive finite number");
+  if (!Number.isFinite(budget) || budget <= 0)
+    throw invalid("tokenBudget must be a positive finite number");
   const cooldown = Number(recallCooldownTurns ?? 0);
-  if (!Number.isFinite(cooldown) || cooldown < 0) throw invalid("recallCooldownTurns must be a non-negative finite number");
+  if (!Number.isFinite(cooldown) || cooldown < 0)
+    throw invalid("recallCooldownTurns must be a non-negative finite number");
   if (!Array.isArray(fixedBlocks)) throw invalid("fixedBlocks must be an array");
   if (!Array.isArray(teamFacts)) throw invalid("teamFacts must be an array");
   if (!Array.isArray(privateFacts)) throw invalid("privateFacts must be an array");
@@ -1836,7 +1994,6 @@ export function assembleBudgetedPromptContext(opts = {}) {
   const key = botKey.trim();
   const sid = sessionId.trim();
 
-  // ---- recall_log cooldown lookup ----
   const recentByFact = new Map();
   if (store && cooldown >= 1) {
     // Injected at turn t is suppressed while (turnNo - t) <= cooldown, i.e.
@@ -1853,7 +2010,6 @@ export function assembleBudgetedPromptContext(opts = {}) {
     for (const r of rows) recentByFact.set(r.fact_id, r.last_injected_at);
   }
 
-  // ---- prepare facts (recall dedupe + degradation levels) ----
   const degr = {
     teamFacts: emptyDegradationBucket(),
     privateFacts: emptyDegradationBucket(),
@@ -1863,7 +2019,7 @@ export function assembleBudgetedPromptContext(opts = {}) {
   const seenIds = new Set();
   const preparedTeam = [];
   const preparedPrivate = [];
-  for (const [bucketName, arr, target] of [
+  for (const [_bucketName, arr, target] of [
     ["teamFacts", teamFacts, preparedTeam],
     ["privateFacts", privateFacts, preparedPrivate],
   ]) {
@@ -1890,7 +2046,6 @@ export function assembleBudgetedPromptContext(opts = {}) {
     preparedWorkers.push(built);
   }
 
-  // ---- static prefix ----
   const fixedText = fixedBlocks
     .map((b, i) => normalizeFixedBlock(b, i))
     .filter(Boolean)
@@ -1903,9 +2058,12 @@ export function assembleBudgetedPromptContext(opts = {}) {
     const blocks = [];
     if (fixedText) blocks.push(fixedText);
     if (coreText) blocks.push(coreText);
-    if (lines.teamMemory.length) blocks.push(`${SECTION_HEADERS.teamMemory}\n${lines.teamMemory.join("\n")}`);
-    if (lines.privateMemory.length) blocks.push(`${SECTION_HEADERS.privateMemory}\n${lines.privateMemory.join("\n")}`);
-    if (lines.workerDigests.length) blocks.push(`${SECTION_HEADERS.workerDigests}\n${lines.workerDigests.join("\n")}`);
+    if (lines.teamMemory.length)
+      blocks.push(`${SECTION_HEADERS.teamMemory}\n${lines.teamMemory.join("\n")}`);
+    if (lines.privateMemory.length)
+      blocks.push(`${SECTION_HEADERS.privateMemory}\n${lines.privateMemory.join("\n")}`);
+    if (lines.workerDigests.length)
+      blocks.push(`${SECTION_HEADERS.workerDigests}\n${lines.workerDigests.join("\n")}`);
     return blocks.join("\n\n");
   };
 
@@ -1945,9 +2103,15 @@ export function assembleBudgetedPromptContext(opts = {}) {
     });
   }
 
-  const teamSection = lines.teamMemory.length ? `${SECTION_HEADERS.teamMemory}\n${lines.teamMemory.join("\n")}` : "";
-  const privateSection = lines.privateMemory.length ? `${SECTION_HEADERS.privateMemory}\n${lines.privateMemory.join("\n")}` : "";
-  const workerSection = lines.workerDigests.length ? `${SECTION_HEADERS.workerDigests}\n${lines.workerDigests.join("\n")}` : "";
+  const teamSection = lines.teamMemory.length
+    ? `${SECTION_HEADERS.teamMemory}\n${lines.teamMemory.join("\n")}`
+    : "";
+  const privateSection = lines.privateMemory.length
+    ? `${SECTION_HEADERS.privateMemory}\n${lines.privateMemory.join("\n")}`
+    : "";
+  const workerSection = lines.workerDigests.length
+    ? `${SECTION_HEADERS.workerDigests}\n${lines.workerDigests.join("\n")}`
+    : "";
 
   return {
     text,

@@ -1,21 +1,9 @@
 #!/usr/bin/env node
-/**
- * Reproducible local microbenchmark for `apps/w9-gateway/subagentRunner.mjs` (P7: TOOL CALL WINS).
- *
- * Compares:
- *   1. `commandExists`: legacy synchronous `execFileSync("which")` fork vs pure `fs.accessSync(X_OK)`
- *      (cold scan & warm PATH+command TTL cache).
- *   2. Stream capture (`MAX_CAPTURE_BYTES = 2 MiB`): legacy `O(N^2)` string concat + `truncateUtf8Tail`
- *      per chunk vs `O(N)` `createByteRingCapture` chunk ring buffer (4 MiB & 8 MiB UTF-8 streams in
- *      4 KiB chunks), asserting bit-for-bit output equality.
- *
- * Usage:
- *   node apps/w9-gateway/benchmark-subagent-runner.mjs
- */
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { performance } from "node:perf_hooks";
-import { StringDecoder } from "node:string_decoder";
+/** Reproducible local microbenchmark for `apps/w9-gateway/subagentRunner.mjs` (P7: TOOL CALL WINS). */
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodePerfHooks from "node:perf_hooks";
+import * as NodeStringDecoder from "node:string_decoder";
 import {
   buildSubagentLocalPath,
   clearCommandExistsCache,
@@ -24,6 +12,11 @@ import {
   sanitizeSubagentEnv,
   truncateUtf8Tail,
 } from "./subagentRunner.mjs";
+
+const assert = NodeAssert.default;
+const { execFileSync } = NodeChildProcess;
+const { performance } = NodePerfHooks;
+const { StringDecoder } = NodeStringDecoder;
 
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
 
@@ -57,7 +50,8 @@ function legacyAppendCaptureStream(chunks) {
         const ev = JSON.parse(line);
         const item = ev?.item || ev?.msg || ev;
         const candidate = item?.type === "agent_message" ? item.text || item.message : null;
-        if (typeof candidate === "string" && candidate.trim()) latestStructuredText = candidate.trim();
+        if (typeof candidate === "string" && candidate.trim())
+          latestStructuredText = candidate.trim();
       } catch {}
     }
   }
@@ -92,14 +86,16 @@ function optimizedRingCaptureStream(chunks) {
     }
     const segments = text.split(/\r?\n/);
     if (!overflowed) {
-      const first = lineParts.length === 0 ? segments[0] : (lineParts.push(segments[0]), lineParts.join(""));
+      const first =
+        lineParts.length === 0 ? segments[0] : (lineParts.push(segments[0]), lineParts.join(""));
       const trimmed = first.trim();
       if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
         try {
           const ev = JSON.parse(trimmed);
           const item = ev?.item || ev?.msg || ev;
           const candidate = item?.type === "agent_message" ? item.text || item.message : null;
-          if (typeof candidate === "string" && candidate.trim()) latestStructuredText = candidate.trim();
+          if (typeof candidate === "string" && candidate.trim())
+            latestStructuredText = candidate.trim();
         } catch {}
       }
     }
@@ -113,7 +109,8 @@ function optimizedRingCaptureStream(chunks) {
           const ev = JSON.parse(trimmed);
           const item = ev?.item || ev?.msg || ev;
           const candidate = item?.type === "agent_message" ? item.text || item.message : null;
-          if (typeof candidate === "string" && candidate.trim()) latestStructuredText = candidate.trim();
+          if (typeof candidate === "string" && candidate.trim())
+            latestStructuredText = candidate.trim();
         } catch {}
       }
     }
@@ -136,7 +133,8 @@ function optimizedRingCaptureStream(chunks) {
         const ev = JSON.parse(trimmed);
         const item = ev?.item || ev?.msg || ev;
         const candidate = item?.type === "agent_message" ? item.text || item.message : null;
-        if (typeof candidate === "string" && candidate.trim()) latestStructuredText = candidate.trim();
+        if (typeof candidate === "string" && candidate.trim())
+          latestStructuredText = candidate.trim();
       } catch {}
     }
   }
@@ -217,7 +215,11 @@ function benchStreamCapture(totalMiB, chunkBytes = 4096) {
   const optRes = optimizedRingCaptureStream(chunks);
   const optMs = performance.now() - tOpt0;
 
-  assert.equal(optRes.out, legacyRes.out, "ring capture output must match legacy truncateUtf8Tail output");
+  assert.equal(
+    optRes.out,
+    legacyRes.out,
+    "ring capture output must match legacy truncateUtf8Tail output",
+  );
   assert.equal(optRes.latestStructuredText, legacyRes.latestStructuredText);
 
   return {
@@ -231,6 +233,7 @@ function benchStreamCapture(totalMiB, chunkBytes = 4096) {
 
 const report = {
   nodeVersion: process.version,
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- standalone Node benchmark script outside Effect runtime
   platform: `${process.platform}-${process.arch}`,
   commandExists: benchCommandExists(200),
   appendCapture4MiB: benchStreamCapture(4, 4096),

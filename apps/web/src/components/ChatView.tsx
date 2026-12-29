@@ -4566,7 +4566,9 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                                 canSteer={isBotThread ? true : canSteer}
                                 canInterrupt={
-                                  isBotThread ? botDirectChat.isStreaming : canInterruptRunningThread
+                                  isBotThread
+                                    ? botDirectChat.isStreaming
+                                    : canInterruptRunningThread
                                 }
                                 isSendBusy={
                                   isBotThread
@@ -4577,7 +4579,9 @@ export default function ChatView(props: ChatViewProps) {
                                       queuedRunEdit.isSaving ||
                                       isResuming
                                 }
-                                canResume={isBotThread ? false : canResume && missingWorkspace === null}
+                                canResume={
+                                  isBotThread ? false : canResume && missingWorkspace === null
+                                }
                                 isRevertingCheckpoint={isBotThread ? false : isRevertingCheckpoint}
                                 sendDisabledReason={
                                   isBotThread

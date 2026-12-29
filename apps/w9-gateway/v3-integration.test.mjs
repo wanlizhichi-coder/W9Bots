@@ -1,24 +1,17 @@
-/**
- * W9Bots v3 — End-to-end HTTP/SSE integration tests for the unified router.
- *
- * Boots a real `http.createServer` on an ephemeral loopback port, drives every
- * subsystem through real `fetch()` calls (including long-lived SSE streams),
- * and verifies auth enforcement, resumable streams, approvals/lineage,
- * group rooms + loop guard, DAG tasks + Kanban, bi-temporal memory, A2A /
- * federation / multi-IM inbound routing, and the optional incremental sync hook.
- */
+/* oxlint-disable t3code/no-polling-loop-in-tests, t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
+/** W9Bots v3 — End-to-end HTTP/SSE integration tests for the unified router. */
 
-import test from "node:test";
-import assert from "node:assert/strict";
-import http from "node:http";
+import * as NodeTest from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeHttp from "node:http";
 import { createV3Runtime } from "./v3/router.mjs";
 import { createIncrementalMessageStore, createKeepAliveAgentPool } from "./v3/syncAndPerf.mjs";
 import { canonicalJson, sha256Hex, W9_V3_VERSION } from "./v3/contracts.mjs";
 import { verifyAgentCardSignature } from "./v3/federationAndAdapters.mjs";
 
-// ---------------------------------------------------------------------------
-// Harness helpers
-// ---------------------------------------------------------------------------
+const test = NodeTest.default;
+const assert = NodeAssert.default;
+const http = NodeHttp;
 
 async function startRuntime(options = {}) {
   const legacyRequests = [];
@@ -179,11 +172,6 @@ async function bootstrapOperator(rt, { label = "test-operator", allowedBots = ["
   return { token: paired.json.token, deviceId: paired.json.deviceId, label };
 }
 
-// ---------------------------------------------------------------------------
-// 0. Legacy passthrough, HTTP semantics, redaction, actor jobs, checkpointer,
-//    wakeups / budget / routines
-// ---------------------------------------------------------------------------
-
 test("router returns false for non-v3 paths and enforces HTTP semantics", async (t) => {
   const rt = await startRuntime({ allowedOrigins: ["http://allowed.example"] });
   t.after(() => rt.close());
@@ -257,7 +245,6 @@ test("bots, wakeups, budget, routines, actor queue, checkpoint resume", async (t
   const rt = await startRuntime({});
   t.after(() => rt.close());
 
-  // ---- Bots ---------------------------------------------------------------
   const createdBot = await api(rt.baseUrl, "POST", "/api/v3/bots", {
     body: {
       botId: "bot_wake",
@@ -274,10 +261,14 @@ test("bots, wakeups, budget, routines, actor queue, checkpoint resume", async (t
   assert.equal(createdBot.json.bot.dailyBudgetCents, 100);
   assert.equal(createdBot.json.bot.signalCoverage, "complete");
 
-  const dupBot = await api(rt.baseUrl, "POST", "/api/v3/bots", { body: { botId: "bot_wake", name: "Again" } });
+  const dupBot = await api(rt.baseUrl, "POST", "/api/v3/bots", {
+    body: { botId: "bot_wake", name: "Again" },
+  });
   assert.equal(dupBot.status, 409);
   assert.equal(dupBot.json.code, "BOT_EXISTS");
-  const badBot = await api(rt.baseUrl, "POST", "/api/v3/bots", { body: { botId: "bot_bad", name: "Bad", status: "nonsense" } });
+  const badBot = await api(rt.baseUrl, "POST", "/api/v3/bots", {
+    body: { botId: "bot_bad", name: "Bad", status: "nonsense" },
+  });
   assert.equal(badBot.status, 400);
   assert.equal(badBot.json.code, "INVALID_BOT_STATUS");
 
@@ -285,20 +276,25 @@ test("bots, wakeups, budget, routines, actor queue, checkpoint resume", async (t
   assert.equal(bots.status, 200);
   assert.ok(bots.json.bots.some((b) => b.botId === "bot_wake"));
 
-  // ---- Wake queue ---------------------------------------------------------
   const wake = await api(rt.baseUrl, "POST", "/api/v3/wakeups", {
-    body: { botId: "bot_wake", reason: "manual", payload: { hello: 1 }, idempotencyKey: "wake-idem-1" },
+    body: {
+      botId: "bot_wake",
+      reason: "manual",
+      payload: { hello: 1 },
+      idempotencyKey: "wake-idem-1",
+    },
   });
   assert.equal(wake.status, 201, wake.text);
   assert.equal(wake.json.decision, "proceed");
   assert.ok(wake.json.runId);
   assert.equal(wake.json.wakeup.bot_id, "bot_wake");
   assert.equal(wake.json.run.status, "queued");
-  const missingBot = await api(rt.baseUrl, "POST", "/api/v3/wakeups", { body: { botId: "ghost_bot", reason: "manual" } });
+  const missingBot = await api(rt.baseUrl, "POST", "/api/v3/wakeups", {
+    body: { botId: "ghost_bot", reason: "manual" },
+  });
   assert.equal(missingBot.status, 404);
   assert.equal(missingBot.json.code, "BOT_NOT_FOUND");
 
-  // ---- Budget -------------------------------------------------------------
   const budget0 = await api(rt.baseUrl, "GET", "/api/v3/budget/bot_wake");
   assert.equal(budget0.status, 200);
   assert.equal(budget0.json.botId, "bot_wake");
@@ -315,7 +311,6 @@ test("bots, wakeups, budget, routines, actor queue, checkpoint resume", async (t
   assert.equal(budgetMissing.status, 404);
   assert.equal(budgetMissing.json.code, "BOT_NOT_FOUND");
 
-  // ---- Routines -----------------------------------------------------------
   const routine = await api(rt.baseUrl, "POST", "/api/v3/routines", {
     body: {
       routineId: "rtn_due",
@@ -331,7 +326,13 @@ test("bots, wakeups, budget, routines, actor queue, checkpoint resume", async (t
   assert.equal(routine.status, 201, routine.text);
   assert.equal(routine.json.routine.routine_id, "rtn_due");
   const badRoutine = await api(rt.baseUrl, "POST", "/api/v3/routines", {
-    body: { botId: "bot_wake", title: "x", prompt: "y", scheduleKind: "moon_phase", scheduleExpr: "1" },
+    body: {
+      botId: "bot_wake",
+      title: "x",
+      prompt: "y",
+      scheduleKind: "moon_phase",
+      scheduleExpr: "1",
+    },
   });
   assert.equal(badRoutine.status, 400);
   assert.equal(badRoutine.json.code, "INVALID_SCHEDULE_KIND");
@@ -343,7 +344,6 @@ test("bots, wakeups, budget, routines, actor queue, checkpoint resume", async (t
   assert.ok(tick.json.dueCount >= 1);
   assert.ok(Array.isArray(tick.json.results) && tick.json.results.length >= 1);
 
-  // ---- Actor queue --------------------------------------------------------
   const job1 = await api(rt.baseUrl, "POST", "/api/v3/actor/bot_actor/jobs", {
     body: { kind: "chat", payload: { text: "hello actor" }, idempotencyKey: "actor-idem-1" },
   });
@@ -353,11 +353,12 @@ test("bots, wakeups, budget, routines, actor queue, checkpoint resume", async (t
   const jobs = await api(rt.baseUrl, "GET", "/api/v3/actor/bot_actor/jobs?status=queued");
   assert.equal(jobs.status, 200);
   assert.ok(jobs.json.jobs.some((j) => j.jobId === job1.json.job.jobId));
-  const badMode = await api(rt.baseUrl, "POST", "/api/v3/actor/bot_actor/jobs", { body: { mode: "explode" } });
+  const badMode = await api(rt.baseUrl, "POST", "/api/v3/actor/bot_actor/jobs", {
+    body: { mode: "explode" },
+  });
   assert.equal(badMode.status, 400);
   assert.equal(badMode.json.code, "INVALID_MODE");
 
-  // ---- Checkpointer resume ------------------------------------------------
   rt.runtime.checkpointer.saveCheckpoint({
     threadId: "thread-1",
     checkpointId: "cp-1",
@@ -401,10 +402,6 @@ test("bots, wakeups, budget, routines, actor queue, checkpoint resume", async (t
   assert.equal(badResume.json.code, "INVALID_ARGUMENT");
 });
 
-// ---------------------------------------------------------------------------
-// 1. Auth enforce: 401 → pairing → env-worker 403 → operator-ui allowed
-// ---------------------------------------------------------------------------
-
 test("authMode enforce: 401 without token, pairing exchange, env-worker forbidden on approvals, operator-ui allowed", async (t) => {
   const rt = await startRuntime({
     authMode: "enforce",
@@ -419,12 +416,16 @@ test("authMode enforce: 401 without token, pairing exchange, env-worker forbidde
   const unauthGet = await api(rt.baseUrl, "GET", "/api/v3/status");
   assert.equal(unauthGet.status, 401);
   assert.equal(unauthGet.json.code, "AUTH_REQUIRED");
-  const unauthPost = await api(rt.baseUrl, "POST", "/api/v3/approvals", { body: { kind: "tool_call" } });
+  const unauthPost = await api(rt.baseUrl, "POST", "/api/v3/approvals", {
+    body: { kind: "tool_call" },
+  });
   assert.equal(unauthPost.status, 401);
   assert.equal(unauthPost.json.code, "AUTH_REQUIRED");
 
   // Bogus bearer token → 401 AUTH_INVALID.
-  const bogus = await api(rt.baseUrl, "GET", "/api/v3/status", { token: "w9d_bogus-token-value-00000000000000000000" });
+  const bogus = await api(rt.baseUrl, "GET", "/api/v3/status", {
+    token: "w9d_bogus-token-value-00000000000000000000",
+  });
   assert.equal(bogus.status, 401);
   assert.equal(bogus.json.code, "AUTH_INVALID");
 
@@ -436,7 +437,9 @@ test("authMode enforce: 401 without token, pairing exchange, env-worker forbidde
     ttlMs: 60_000,
   });
   // Invalid pairing code → 401 PAIRING_INVALID (exempt route, still validated).
-  const badPair = await api(rt.baseUrl, "POST", "/api/v3/auth/pair", { body: { code: "not-a-real-pairing-code-0000000000" } });
+  const badPair = await api(rt.baseUrl, "POST", "/api/v3/auth/pair", {
+    body: { code: "not-a-real-pairing-code-0000000000" },
+  });
   assert.equal(badPair.status, 401);
   assert.equal(badPair.json.code, "PAIRING_INVALID");
   // The agent card is public even in enforce mode (A2A discovery).
@@ -444,7 +447,9 @@ test("authMode enforce: 401 without token, pairing exchange, env-worker forbidde
   assert.equal(publicCard.status, 200, publicCard.text);
   assert.equal(publicCard.json.name, "it-mini");
   assert.equal(publicCard.json.version, "3.0.0");
-  const paired = await api(rt.baseUrl, "POST", "/api/v3/auth/pair", { body: { code: bootCode.code } });
+  const paired = await api(rt.baseUrl, "POST", "/api/v3/auth/pair", {
+    body: { code: bootCode.code },
+  });
   assert.equal(paired.status, 200, paired.text);
   assert.match(paired.json.token, /^w9d_/);
   assert.equal(paired.json.role, "operator-ui");
@@ -452,7 +457,9 @@ test("authMode enforce: 401 without token, pairing exchange, env-worker forbidde
   const opToken = paired.json.token;
 
   // Code replay fails (single-use).
-  const replay = await api(rt.baseUrl, "POST", "/api/v3/auth/pair", { body: { code: bootCode.code } });
+  const replay = await api(rt.baseUrl, "POST", "/api/v3/auth/pair", {
+    body: { code: bootCode.code },
+  });
   assert.ok([401, 429].includes(replay.status), `unexpected replay status ${replay.status}`);
 
   // Operator mints an env-worker pairing code over HTTP.
@@ -470,7 +477,9 @@ test("authMode enforce: 401 without token, pairing exchange, env-worker forbidde
   assert.equal(invalidRole.status, 400);
   assert.equal(invalidRole.json.code, "INVALID_ROLE");
 
-  const envPaired = await api(rt.baseUrl, "POST", "/api/v3/auth/pair", { body: { code: envCode.json.code } });
+  const envPaired = await api(rt.baseUrl, "POST", "/api/v3/auth/pair", {
+    body: { code: envCode.json.code },
+  });
   assert.equal(envPaired.status, 200, envPaired.text);
   assert.equal(envPaired.json.role, "env-worker");
   const envToken = envPaired.json.token;
@@ -492,13 +501,24 @@ test("authMode enforce: 401 without token, pairing exchange, env-worker forbidde
   assert.equal(approval.requestBinding, sha256Hex(canonicalJson({ cmd: "ls -la", cwd: "/tmp" })));
 
   // env-worker tries to decide (and read) approvals → 403.
-  const envDecide = await api(rt.baseUrl, "POST", `/api/v3/approvals/${approval.approvalId}/decide`, {
-    token: envToken,
-    body: { decision: "allow-once", resolvedRole: "operator-ui", resolvedBy: "env-worker-forged" },
-  });
+  const envDecide = await api(
+    rt.baseUrl,
+    "POST",
+    `/api/v3/approvals/${approval.approvalId}/decide`,
+    {
+      token: envToken,
+      body: {
+        decision: "allow-once",
+        resolvedRole: "operator-ui",
+        resolvedBy: "env-worker-forged",
+      },
+    },
+  );
   assert.equal(envDecide.status, 403);
   assert.equal(envDecide.json.code, "FORBIDDEN");
-  const envPending = await api(rt.baseUrl, "GET", "/api/v3/approvals/pending?sessionKey=sess_a", { token: envToken });
+  const envPending = await api(rt.baseUrl, "GET", "/api/v3/approvals/pending?sessionKey=sess_a", {
+    token: envToken,
+  });
   assert.equal(envPending.status, 403);
   const envStatus = await api(rt.baseUrl, "GET", "/api/v3/status", { token: envToken });
   assert.equal(envStatus.status, 403);
@@ -530,7 +550,10 @@ test("authMode enforce: 401 without token, pairing exchange, env-worker forbidde
   assert.ok(status.json.counts.a2aTasks >= 1);
 
   // SSE ticket issuance requires auth; ticket is single-use and bound to the client IP.
-  const ticketRes = await api(rt.baseUrl, "POST", "/api/v3/auth/sse-ticket", { token: opToken, body: { ttlMs: 30_000 } });
+  const ticketRes = await api(rt.baseUrl, "POST", "/api/v3/auth/sse-ticket", {
+    token: opToken,
+    body: { ttlMs: 30_000 },
+  });
   assert.equal(ticketRes.status, 201, ticketRes.text);
   assert.match(ticketRes.json.ticket, /^sse_/);
   const ticketNoAuth = await api(rt.baseUrl, "POST", "/api/v3/auth/sse-ticket", { body: {} });
@@ -549,10 +572,6 @@ test("authMode enforce: 401 without token, pairing exchange, env-worker forbidde
   assert.equal(opAfter.status, 200);
 });
 
-// ---------------------------------------------------------------------------
-// 2. Chunked stream + real SSE reconnect via Last-Event-ID (no gaps, no dupes)
-// ---------------------------------------------------------------------------
-
 test("resumable stream: real SSE reconnect with Last-Event-ID replays without gaps or duplicates", async (t) => {
   const rt = await startRuntime({ authMode: "enforce", signingSecret: "it-stream-secret" });
   t.after(() => rt.close());
@@ -560,7 +579,12 @@ test("resumable stream: real SSE reconnect with Last-Event-ID replays without ga
 
   const created = await api(rt.baseUrl, "POST", "/api/v3/streams", {
     token,
-    body: { streamId: "str_resume_1", botKey: "bot_stream", sessionId: "main", metadata: { title: "demo" } },
+    body: {
+      streamId: "str_resume_1",
+      botKey: "bot_stream",
+      sessionId: "main",
+      metadata: { title: "demo" },
+    },
   });
   assert.equal(created.status, 201, created.text);
   assert.equal(created.json.stream.epoch, 1);
@@ -573,7 +597,12 @@ test("resumable stream: real SSE reconnect with Last-Event-ID replays without ga
   assert.equal(dup.status, 409);
   assert.equal(dup.json.code, "STREAM_EXISTS");
 
-  const active = await api(rt.baseUrl, "GET", "/api/v3/streams/active?botKey=bot_stream&sessionId=main", { token });
+  const active = await api(
+    rt.baseUrl,
+    "GET",
+    "/api/v3/streams/active?botKey=bot_stream&sessionId=main",
+    { token },
+  );
   assert.equal(active.status, 200);
   assert.equal(active.json.stream.streamId, "str_resume_1");
 
@@ -589,12 +618,14 @@ test("resumable stream: real SSE reconnect with Last-Event-ID replays without ga
   }
 
   async function mintTicket(tok = token) {
-    const res = await api(rt.baseUrl, "POST", "/api/v3/auth/sse-ticket", { token: tok, body: { ttlMs: 30_000 } });
+    const res = await api(rt.baseUrl, "POST", "/api/v3/auth/sse-ticket", {
+      token: tok,
+      body: { ttlMs: 30_000 },
+    });
     assert.equal(res.status, 201, res.text);
     return res.json.ticket;
   }
 
-  // --- Connection 1: consume seq 1..2 then abort (simulated network drop) ---
   const ticket1 = await mintTicket();
   const abort1 = new AbortController();
   const resp1 = await fetch(
@@ -613,10 +644,16 @@ test("resumable stream: real SSE reconnect with Last-Event-ID replays without ga
   // only `delta` frames carry payloads, and their ids must never repeat or skip.
   const deltas1 = seen1.filter((e) => e.event === "delta");
   assert.ok(deltas1.length >= 2, "expected at least two delta frames before abort");
-  assert.deepEqual(deltas1.slice(0, 2).map((e) => Number(e.id)), [1, 2]);
+  assert.deepEqual(
+    deltas1.slice(0, 2).map((e) => Number(e.id)),
+    [1, 2],
+  );
   const deltaIds1 = deltas1.map((e) => Number(e.id));
   assert.equal(new Set(deltaIds1).size, deltaIds1.length, "live deltas must not duplicate");
-  assert.deepEqual(deltaIds1, [...deltaIds1].sort((a, b) => a - b));
+  assert.deepEqual(
+    deltaIds1,
+    [...deltaIds1].sort((a, b) => a - b),
+  );
   assert.equal(deltas1[0].event, "delta");
   assert.deepEqual(deltas1[0].data.data, { text: "chunk-1", n: 1 });
   assert.deepEqual(deltas1[1].data.data, { text: "chunk-2", n: 2 });
@@ -647,7 +684,12 @@ test("resumable stream: real SSE reconnect with Last-Event-ID replays without ga
   assert.equal(closed.json.stream.state, "completed");
   assert.equal(closed.json.closeInfo.type, "done");
 
-  const activeAfter = await api(rt.baseUrl, "GET", "/api/v3/streams/active?botKey=bot_stream&sessionId=main", { token });
+  const activeAfter = await api(
+    rt.baseUrl,
+    "GET",
+    "/api/v3/streams/active?botKey=bot_stream&sessionId=main",
+    { token },
+  );
   assert.equal(activeAfter.status, 200);
   assert.equal(activeAfter.json.stream, null);
 
@@ -658,7 +700,6 @@ test("resumable stream: real SSE reconnect with Last-Event-ID replays without ga
   assert.equal(appendClosed.status, 409);
   assert.equal(appendClosed.json.code, "STREAM_CLOSED");
 
-  // --- Connection 2: reconnect with Last-Event-ID: 2 → expect 3,4,5 + done ---
   const ticket2 = await mintTicket();
   const resp2 = await fetch(
     `${rt.baseUrl}/api/v3/streams/str_resume_1/events?epoch=1&sse_ticket=${encodeURIComponent(ticket2)}`,
@@ -671,8 +712,14 @@ test("resumable stream: real SSE reconnect with Last-Event-ID replays without ga
   const ids2 = deltas2.map((e) => Number(e.id));
   assert.deepEqual(ids2, [3, 4, 5], "resume must deliver exactly the missing delta frames");
   assert.equal(new Set(ids2).size, ids2.length, "resumed frames must not duplicate");
-  assert.ok(!all2.some((e) => e.event === "delta" && Number(e.id) <= 2), "already-delivered frames must not replay");
-  assert.deepEqual(deltas2.map((e) => e.data.data.text), ["chunk-3", "chunk-4", "chunk-5"]);
+  assert.ok(
+    !all2.some((e) => e.event === "delta" && Number(e.id) <= 2),
+    "already-delivered frames must not replay",
+  );
+  assert.deepEqual(
+    deltas2.map((e) => e.data.data.text),
+    ["chunk-3", "chunk-4", "chunk-5"],
+  );
   const doneFrame = all2.find((e) => e.event === "done");
   assert.ok(doneFrame, "terminal done frame must be delivered");
   assert.equal(Number(doneFrame.id), 6);
@@ -682,7 +729,6 @@ test("resumable stream: real SSE reconnect with Last-Event-ID replays without ga
     if (ev.event !== "delta" && ev.event !== "done") assert.equal(ev.event, "up-to-date");
   }
 
-  // --- Connection 3: ?from=2 query cursor on a closed stream replays 3..done ---
   const ticket3 = await mintTicket();
   const resp3 = await fetch(
     `${rt.baseUrl}/api/v3/streams/str_resume_1/events?from=2&epoch=1&sse_ticket=${encodeURIComponent(ticket3)}`,
@@ -695,7 +741,6 @@ test("resumable stream: real SSE reconnect with Last-Event-ID replays without ga
   );
   assert.ok(all3.some((e) => e.event === "done"));
 
-  // --- Connection 4: stale epoch → resync signal (not a replay) --------------
   const ticket4 = await mintTicket();
   const resp4 = await fetch(
     `${rt.baseUrl}/api/v3/streams/str_resume_1/events?epoch=99&sse_ticket=${encodeURIComponent(ticket4)}`,
@@ -709,7 +754,6 @@ test("resumable stream: real SSE reconnect with Last-Event-ID replays without ga
   assert.equal(all4[0].data.reason, "epoch_mismatch");
   assert.equal(all4[0].data.epoch, 1);
 
-  // --- Connection 5: SSE frames are redacted like JSON responses -------------
   const redactStream = await api(rt.baseUrl, "POST", "/api/v3/streams", {
     token,
     body: { streamId: "str_redact_1", botKey: "bot_stream", sessionId: "redact" },
@@ -727,7 +771,10 @@ test("resumable stream: real SSE reconnect with Last-Event-ID replays without ga
     },
   });
   assert.equal(redactEvent.status, 201, redactEvent.text);
-  await api(rt.baseUrl, "POST", "/api/v3/streams/str_redact_1/close", { token, body: { state: "completed" } });
+  await api(rt.baseUrl, "POST", "/api/v3/streams/str_redact_1/close", {
+    token,
+    body: { state: "completed" },
+  });
   const ticket5 = await mintTicket();
   const resp5 = await fetch(
     `${rt.baseUrl}/api/v3/streams/str_redact_1/events?from=0&sse_ticket=${encodeURIComponent(ticket5)}`,
@@ -741,10 +788,6 @@ test("resumable stream: real SSE reconnect with Last-Event-ID replays without ga
   assert.equal(metaEv.data.data.nested.text, "use [REDACTED_SECRET] here");
   assert.equal(metaEv.data.data.safe, "visible");
 });
-
-// ---------------------------------------------------------------------------
-// 3. Lineage escalation → parent SSE receives approval card → decide + consume
-// ---------------------------------------------------------------------------
 
 test("approval lineage: child approval escalates to parent SSE, human allow-once is single-use", async (t) => {
   const rt = await startRuntime({});
@@ -804,7 +847,13 @@ test("approval lineage: child approval escalates to parent SSE, human allow-once
 
   // Parent SSE receives the live escalation card.
   const liveCreated = await waitFor(
-    () => parentReader.events.find((e) => e.event === "session.approval" && e.data?.action === "created" && e.data?.approvalId === approval.approvalId),
+    () =>
+      parentReader.events.find(
+        (e) =>
+          e.event === "session.approval" &&
+          e.data?.action === "created" &&
+          e.data?.approvalId === approval.approvalId,
+      ),
     { label: "parent SSE created event" },
   );
   assert.equal(liveCreated.data.sessionKey, "sess_parent");
@@ -815,12 +864,27 @@ test("approval lineage: child approval escalates to parent SSE, human allow-once
   assert.equal(liveCreated.data.card.presentation.title, "Deploy to prod");
 
   // Pending listing works for both child and parent sessions; a stranger sees nothing.
-  const pendingParent = await api(rt.baseUrl, "GET", "/api/v3/approvals/pending?sessionKey=sess_parent");
+  const pendingParent = await api(
+    rt.baseUrl,
+    "GET",
+    "/api/v3/approvals/pending?sessionKey=sess_parent",
+  );
   assert.equal(pendingParent.status, 200);
-  assert.deepEqual(pendingParent.json.approvals.map((a) => a.approvalId), [approval.approvalId]);
-  const pendingChild = await api(rt.baseUrl, "GET", "/api/v3/approvals/pending?sessionKey=sess_child");
+  assert.deepEqual(
+    pendingParent.json.approvals.map((a) => a.approvalId),
+    [approval.approvalId],
+  );
+  const pendingChild = await api(
+    rt.baseUrl,
+    "GET",
+    "/api/v3/approvals/pending?sessionKey=sess_child",
+  );
   assert.equal(pendingChild.json.approvals.length, 1);
-  const pendingOther = await api(rt.baseUrl, "GET", "/api/v3/approvals/pending?sessionKey=sess_unrelated");
+  const pendingOther = await api(
+    rt.baseUrl,
+    "GET",
+    "/api/v3/approvals/pending?sessionKey=sess_unrelated",
+  );
   assert.equal(pendingOther.status, 200);
   assert.equal(pendingOther.json.approvals.length, 0);
   const pendingMissing = await api(rt.baseUrl, "GET", "/api/v3/approvals/pending");
@@ -847,16 +911,26 @@ test("approval lineage: child approval escalates to parent SSE, human allow-once
   await replayPump.catch(() => {});
 
   // env-worker (permissive mode, via body role) may not decide.
-  const envDecide = await api(rt.baseUrl, "POST", `/api/v3/approvals/${approval.approvalId}/decide`, {
-    body: { decision: "allow-once", resolvedRole: "env-worker", resolvedBy: "env-worker-1" },
-  });
+  const envDecide = await api(
+    rt.baseUrl,
+    "POST",
+    `/api/v3/approvals/${approval.approvalId}/decide`,
+    {
+      body: { decision: "allow-once", resolvedRole: "env-worker", resolvedBy: "env-worker-1" },
+    },
+  );
   assert.equal(envDecide.status, 403);
   assert.ok(["FORBIDDEN_APPROVER", "HUMAN_ACTOR_REQUIRED"].includes(envDecide.json.code));
 
   // The requesting bot may not self-approve.
-  const selfApprove = await api(rt.baseUrl, "POST", `/api/v3/approvals/${approval.approvalId}/decide`, {
-    body: { decision: "allow-once", resolvedRole: "operator-ui", resolvedBy: "bot_child" },
-  });
+  const selfApprove = await api(
+    rt.baseUrl,
+    "POST",
+    `/api/v3/approvals/${approval.approvalId}/decide`,
+    {
+      body: { decision: "allow-once", resolvedRole: "operator-ui", resolvedBy: "bot_child" },
+    },
+  );
   assert.equal(selfApprove.status, 403);
   assert.equal(selfApprove.json.code, "FORBIDDEN_APPROVER");
 
@@ -873,31 +947,49 @@ test("approval lineage: child approval escalates to parent SSE, human allow-once
 
   // Parent SSE receives the resolved update automatically.
   const liveResolved = await waitFor(
-    () => parentReader.events.find((e) => e.data?.action === "resolved" && e.data?.approvalId === approval.approvalId),
+    () =>
+      parentReader.events.find(
+        (e) => e.data?.action === "resolved" && e.data?.approvalId === approval.approvalId,
+      ),
     { label: "parent SSE resolved event" },
   );
   assert.equal(liveResolved.data.card.status, "allowed");
 
   // Deciding again is rejected as already resolved.
-  const decideAgain = await api(rt.baseUrl, "POST", `/api/v3/approvals/${approval.approvalId}/decide`, {
-    body: { decision: "deny", resolvedBy: "alice", resolvedRole: "operator-ui" },
-  });
+  const decideAgain = await api(
+    rt.baseUrl,
+    "POST",
+    `/api/v3/approvals/${approval.approvalId}/decide`,
+    {
+      body: { decision: "deny", resolvedBy: "alice", resolvedRole: "operator-ui" },
+    },
+  );
   assert.equal(decideAgain.status, 409);
   assert.equal(decideAgain.json.code, "APPROVAL_ALREADY_RESOLVED");
 
   // First allow-once consumption succeeds with the matching request binding.
-  const consumed1 = await api(rt.baseUrl, "POST", `/api/v3/approvals/${approval.approvalId}/consume`, {
-    body: { consumedBy: "deploy-runner", expectedRequestBinding: approval.requestBinding },
-  });
+  const consumed1 = await api(
+    rt.baseUrl,
+    "POST",
+    `/api/v3/approvals/${approval.approvalId}/consume`,
+    {
+      body: { consumedBy: "deploy-runner", expectedRequestBinding: approval.requestBinding },
+    },
+  );
   assert.equal(consumed1.status, 200, consumed1.text);
   assert.equal(consumed1.json.outcome, "consumed");
   assert.equal(consumed1.json.approval.consumedBy, "deploy-runner");
   assert.ok(consumed1.json.approval.consumedAtMs);
 
   // Replay of the same consumption is rejected (防重放).
-  const consumed2 = await api(rt.baseUrl, "POST", `/api/v3/approvals/${approval.approvalId}/consume`, {
-    body: { consumedBy: "deploy-runner", expectedRequestBinding: approval.requestBinding },
-  });
+  const consumed2 = await api(
+    rt.baseUrl,
+    "POST",
+    `/api/v3/approvals/${approval.approvalId}/consume`,
+    {
+      body: { consumedBy: "deploy-runner", expectedRequestBinding: approval.requestBinding },
+    },
+  );
   assert.equal(consumed2.status, 409);
   assert.equal(consumed2.json.code, "APPROVAL_ALREADY_CONSUMED");
   assert.equal(consumed2.json.outcome, "already_consumed");
@@ -913,20 +1005,35 @@ test("approval lineage: child approval escalates to parent SSE, human allow-once
     },
   });
   const secondApproval = second.json.approval;
-  const secondDecided = await api(rt.baseUrl, "POST", `/api/v3/approvals/${secondApproval.approvalId}/decide`, {
-    body: { decision: "allow-once", resolvedBy: "alice", resolvedRole: "operator-ui" },
-  });
+  const secondDecided = await api(
+    rt.baseUrl,
+    "POST",
+    `/api/v3/approvals/${secondApproval.approvalId}/decide`,
+    {
+      body: { decision: "allow-once", resolvedBy: "alice", resolvedRole: "operator-ui" },
+    },
+  );
   assert.equal(secondDecided.status, 200);
-  const wrongBinding = await api(rt.baseUrl, "POST", `/api/v3/approvals/${secondApproval.approvalId}/consume`, {
-    body: { consumedBy: "deploy-runner", expectedRequestBinding: "0".repeat(64) },
-  });
+  const wrongBinding = await api(
+    rt.baseUrl,
+    "POST",
+    `/api/v3/approvals/${secondApproval.approvalId}/consume`,
+    {
+      body: { consumedBy: "deploy-runner", expectedRequestBinding: "0".repeat(64) },
+    },
+  );
   assert.equal(wrongBinding.status, 409);
   assert.equal(wrongBinding.json.outcome, "conflict");
   assert.equal(wrongBinding.json.code, "APPROVAL_CONFLICT");
   // Missing binding → 400.
-  const missingBinding = await api(rt.baseUrl, "POST", `/api/v3/approvals/${secondApproval.approvalId}/consume`, {
-    body: { consumedBy: "deploy-runner" },
-  });
+  const missingBinding = await api(
+    rt.baseUrl,
+    "POST",
+    `/api/v3/approvals/${secondApproval.approvalId}/consume`,
+    {
+      body: { consumedBy: "deploy-runner" },
+    },
+  );
   assert.equal(missingBinding.status, 400);
 
   // Unknown approval → 404.
@@ -937,17 +1044,15 @@ test("approval lineage: child approval escalates to parent SSE, human allow-once
   assert.equal(unknownDecide.json.code, "APPROVAL_NOT_FOUND");
 });
 
-// ---------------------------------------------------------------------------
-// 4. Group rooms + loop guard: mention wake → relay circuit-break → human reset
-// ---------------------------------------------------------------------------
-
 test("group room: human @mention wakes bot, agent relay trips loop guard, human message un-pauses", async (t) => {
   const rt = await startRuntime({});
   t.after(() => rt.close());
 
   // Bots exist so room wakeTargets can enqueue real wakeups.
   for (const botId of ["bot_a", "bot_b"]) {
-    const r = await api(rt.baseUrl, "POST", "/api/v3/bots", { body: { botId, name: botId.toUpperCase(), role: "worker" } });
+    const r = await api(rt.baseUrl, "POST", "/api/v3/bots", {
+      body: { botId, name: botId.toUpperCase(), role: "worker" },
+    });
     assert.equal(r.status, 201, r.text);
   }
 
@@ -981,7 +1086,13 @@ test("group room: human @mention wakes bot, agent relay trips loop guard, human 
   });
   assert.equal(addB.status, 201, addB.text);
   const addTmp = await api(rt.baseUrl, "POST", "/api/v3/rooms/room_loop/members", {
-    body: { memberId: "m_tmp", threadId: "t_tmp", botId: "bot_tmp", displayName: "Temp", handle: "temp" },
+    body: {
+      memberId: "m_tmp",
+      threadId: "t_tmp",
+      botId: "bot_tmp",
+      displayName: "Temp",
+      handle: "temp",
+    },
   });
   assert.equal(addTmp.status, 201);
   const removed = await api(rt.baseUrl, "DELETE", "/api/v3/rooms/room_loop/members/m_tmp");
@@ -991,23 +1102,31 @@ test("group room: human @mention wakes bot, agent relay trips loop guard, human 
   assert.equal(removedAgain.status, 404);
   assert.equal(removedAgain.json.code, "MEMBER_NOT_FOUND");
 
-  // ---- Human @BotA wake ----------------------------------------------------
   const human1 = await api(rt.baseUrl, "POST", "/api/v3/rooms/room_loop/messages", {
     body: { senderType: "human", senderName: "Alice", content: "@BotA 请开始接力" },
   });
   assert.equal(human1.status, 201, human1.text);
   assert.deepEqual(human1.json.wakeTargets, ["m_a"]);
   assert.equal(human1.json.relayPaused, false);
-  assert.equal(human1.json.message.humanEpoch, 2, "human message bumps humanEpoch and clears relay pause");
+  assert.equal(
+    human1.json.message.humanEpoch,
+    2,
+    "human message bumps humanEpoch and clears relay pause",
+  );
   assert.equal(human1.json.messageId, human1.json.message.messageId);
   // Router auto-enqueues a wakeup for the mentioned bot.
   assert.equal(human1.json.wakeupsQueued.length, 1);
   assert.equal(human1.json.wakeupsQueued[0].botId, "bot_a");
   assert.equal(human1.json.wakeupsQueued[0].decision, "proceed");
 
-  // ---- Agent relay: hop 1, hop 2 allowed; hop 3 reaches maxAgentHops → pause ---
   const hop1 = await api(rt.baseUrl, "POST", "/api/v3/rooms/room_loop/messages", {
-    body: { senderType: "agent", senderMemberId: "m_a", senderName: "BotA", content: "@BotB 第一步交给你", hopCount: 1 },
+    body: {
+      senderType: "agent",
+      senderMemberId: "m_a",
+      senderName: "BotA",
+      content: "@BotB 第一步交给你",
+      hopCount: 1,
+    },
   });
   assert.equal(hop1.status, 201, hop1.text);
   assert.deepEqual(hop1.json.wakeTargets, ["m_b"]);
@@ -1016,7 +1135,13 @@ test("group room: human @mention wakes bot, agent relay trips loop guard, human 
   assert.equal(hop1.json.wakeupsQueued[0].botId, "bot_b");
 
   const hop2 = await api(rt.baseUrl, "POST", "/api/v3/rooms/room_loop/messages", {
-    body: { senderType: "agent", senderMemberId: "m_b", senderName: "BotB", content: "@BotA 第二步轮到你了", hopCount: 2 },
+    body: {
+      senderType: "agent",
+      senderMemberId: "m_b",
+      senderName: "BotB",
+      content: "@BotA 第二步轮到你了",
+      hopCount: 2,
+    },
   });
   assert.equal(hop2.status, 201, hop2.text);
   assert.deepEqual(hop2.json.wakeTargets, ["m_a"]);
@@ -1024,7 +1149,13 @@ test("group room: human @mention wakes bot, agent relay trips loop guard, human 
 
   // Hop 3 == maxAgentHops → circuit breaker trips: system notice + no wake targets.
   const hop3 = await api(rt.baseUrl, "POST", "/api/v3/rooms/room_loop/messages", {
-    body: { senderType: "agent", senderMemberId: "m_a", senderName: "BotA", content: "@BotB 第三步", hopCount: 3 },
+    body: {
+      senderType: "agent",
+      senderMemberId: "m_a",
+      senderName: "BotA",
+      content: "@BotB 第三步",
+      hopCount: 3,
+    },
   });
   assert.equal(hop3.status, 201, hop3.text);
   assert.equal(hop3.json.relayPaused, true);
@@ -1037,7 +1168,13 @@ test("group room: human @mention wakes bot, agent relay trips loop guard, human 
 
   // While paused, further agent posts never wake anyone.
   const whilePaused = await api(rt.baseUrl, "POST", "/api/v3/rooms/room_loop/messages", {
-    body: { senderType: "agent", senderMemberId: "m_b", senderName: "BotB", content: "@BotA 还在吗", hopCount: 1 },
+    body: {
+      senderType: "agent",
+      senderMemberId: "m_b",
+      senderName: "BotB",
+      content: "@BotA 还在吗",
+      hopCount: 1,
+    },
   });
   assert.equal(whilePaused.status, 201);
   assert.equal(whilePaused.json.relayPaused, true);
@@ -1047,20 +1184,31 @@ test("group room: human @mention wakes bot, agent relay trips loop guard, human 
   const allMsgs = await api(rt.baseUrl, "GET", "/api/v3/rooms/room_loop/messages?afterSeq=0");
   assert.equal(allMsgs.status, 200);
   const seqs = allMsgs.json.messages.map((m) => m.seq);
-  assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b));
-  assert.ok(allMsgs.json.messages.some((m) => m.senderType === "human" && m.content.includes("@BotA")));
+  assert.deepEqual(
+    seqs,
+    [...seqs].sort((a, b) => a - b),
+  );
+  assert.ok(
+    allMsgs.json.messages.some((m) => m.senderType === "human" && m.content.includes("@BotA")),
+  );
   assert.ok(
     allMsgs.json.messages.some(
-      (m) => m.senderType === "system" && /Relay paused after reaching the maximum agent hop count/.test(m.content),
+      (m) =>
+        m.senderType === "system" &&
+        /Relay paused after reaching the maximum agent hop count/.test(m.content),
     ),
   );
   const lastSeq = allMsgs.json.lastSeq;
-  const afterLast = await api(rt.baseUrl, "GET", `/api/v3/rooms/room_loop/messages?afterSeq=${lastSeq}`);
+  const afterLast = await api(
+    rt.baseUrl,
+    "GET",
+    `/api/v3/rooms/room_loop/messages?afterSeq=${lastSeq}`,
+  );
   assert.equal(afterLast.status, 200);
   assert.equal(afterLast.json.messages.length, 0);
 
-  // ---- Human sends again → humanEpoch bumps and relay resumes automatically --
-  const epochBefore = (await api(rt.baseUrl, "GET", "/api/v3/rooms/room_loop")).json.room.humanEpoch;
+  const epochBefore = (await api(rt.baseUrl, "GET", "/api/v3/rooms/room_loop")).json.room
+    .humanEpoch;
   const human2 = await api(rt.baseUrl, "POST", "/api/v3/rooms/room_loop/messages", {
     body: { senderType: "human", senderName: "Alice", content: "@BotA 重新开始" },
   });
@@ -1074,7 +1222,14 @@ test("group room: human @mention wakes bot, agent relay trips loop guard, human 
 
   // Stale agent humanEpoch is rejected.
   const stale = await api(rt.baseUrl, "POST", "/api/v3/rooms/room_loop/messages", {
-    body: { senderType: "agent", senderMemberId: "m_a", senderName: "BotA", content: "@BotB 旧纪元消息", hopCount: 1, humanEpoch: 1 },
+    body: {
+      senderType: "agent",
+      senderMemberId: "m_a",
+      senderName: "BotA",
+      content: "@BotB 旧纪元消息",
+      hopCount: 1,
+      humanEpoch: 1,
+    },
   });
   assert.equal(stale.status, 201);
   assert.equal(stale.json.rejected, true);
@@ -1083,14 +1238,19 @@ test("group room: human @mention wakes bot, agent relay trips loop guard, human 
 
   // Loop guard low-info ping-pong gate suppresses the wake target.
   const lowInfo = await api(rt.baseUrl, "POST", "/api/v3/rooms/room_loop/messages", {
-    body: { senderType: "agent", senderMemberId: "m_a", senderName: "BotA", content: "@BotB 收到", hopCount: 1 },
+    body: {
+      senderType: "agent",
+      senderMemberId: "m_a",
+      senderName: "BotA",
+      content: "@BotB 收到",
+      hopCount: 1,
+    },
   });
   assert.equal(lowInfo.status, 201);
   assert.equal(lowInfo.json.loopGuard.allowed, false);
   assert.equal(lowInfo.json.loopGuard.reason, "low_info_ping_pong");
   assert.deepEqual(lowInfo.json.wakeTargets, []);
 
-  // ---- Incremental member context ------------------------------------------
   const ctx1 = await api(rt.baseUrl, "GET", "/api/v3/rooms/room_loop/context/m_a");
   assert.equal(ctx1.status, 200, ctx1.text);
   assert.equal(ctx1.json.memberId, "m_a");
@@ -1107,7 +1267,6 @@ test("group room: human @mention wakes bot, agent relay trips loop guard, human 
   assert.equal(ctx2.json.memoryIncluded, false);
   assert.deepEqual(ctx2.json.messages, []);
 
-  // ---- Room memory optimistic lock -----------------------------------------
   const memPatch = await api(rt.baseUrl, "PATCH", "/api/v3/rooms/room_loop/memory", {
     body: { expectedVersion: 1, memoryMd: "# Room Memory\n- 契约先行" },
   });
@@ -1125,8 +1284,8 @@ test("group room: human @mention wakes bot, agent relay trips loop guard, human 
   assert.equal(memTooLarge.status, 413);
   assert.equal(memTooLarge.json.code, "MEMORY_TOO_LARGE");
 
-  // ---- Stop relay bumps relayGeneration and pauses ---------------------------
-  const genBefore = (await api(rt.baseUrl, "GET", "/api/v3/rooms/room_loop")).json.room.relayGeneration;
+  const genBefore = (await api(rt.baseUrl, "GET", "/api/v3/rooms/room_loop")).json.room
+    .relayGeneration;
   const stopped = await api(rt.baseUrl, "POST", "/api/v3/rooms/room_loop/stop");
   assert.equal(stopped.status, 200, stopped.text);
   assert.equal(stopped.json.relayPaused, true);
@@ -1138,10 +1297,6 @@ test("group room: human @mention wakes bot, agent relay trips loop guard, human 
   assert.equal(ctxMissing.status, 404);
   assert.equal(ctxMissing.json.code, "MEMBER_NOT_FOUND");
 });
-
-// ---------------------------------------------------------------------------
-// 5. DAG task graph → auto-unlock + Kanban column flow + reservations + unfreeze
-// ---------------------------------------------------------------------------
 
 test("task DAG: A→B dependency, claim/submit/review A unlocks B, Kanban flows, reservations & unfreeze", async (t) => {
   const rt = await startRuntime({});
@@ -1157,7 +1312,9 @@ test("task DAG: A→B dependency, claim/submit/review A unlocks B, Kanban flows,
     body: { taskId: "task_B", title: "Ship docs", priority: 20 },
   });
   assert.equal(taskB.status, 201, taskB.text);
-  const dupTask = await api(rt.baseUrl, "POST", "/api/v3/tasks", { body: { taskId: "task_A", title: "Dup" } });
+  const dupTask = await api(rt.baseUrl, "POST", "/api/v3/tasks", {
+    body: { taskId: "task_A", title: "Dup" },
+  });
   assert.equal(dupTask.status, 409);
   assert.equal(dupTask.json.code, "TASK_EXISTS");
 
@@ -1185,7 +1342,10 @@ test("task DAG: A→B dependency, claim/submit/review A unlocks B, Kanban flows,
   // Ready list only contains A; B is blocked by an unmet dependency.
   const ready0 = await api(rt.baseUrl, "GET", "/api/v3/tasks/ready");
   assert.equal(ready0.status, 200);
-  assert.deepEqual(ready0.json.tasks.map((x) => x.task_id), ["task_A"]);
+  assert.deepEqual(
+    ready0.json.tasks.map((x) => x.task_id),
+    ["task_A"],
+  );
 
   // Claiming B before A completes is rejected.
   const claimBTooEarly = await api(rt.baseUrl, "POST", "/api/v3/tasks/task_B/claim", {
@@ -1203,8 +1363,9 @@ test("task DAG: A→B dependency, claim/submit/review A unlocks B, Kanban flows,
   }
   assert.deepEqual(board0.json.building.map((x) => x.task_id).sort(), ["task_A", "task_B"]);
 
-  // ---- Claim A → in_progress ------------------------------------------------
-  const claimed = await api(rt.baseUrl, "POST", "/api/v3/tasks/task_A/claim", { body: { workerId: "worker-1" } });
+  const claimed = await api(rt.baseUrl, "POST", "/api/v3/tasks/task_A/claim", {
+    body: { workerId: "worker-1" },
+  });
   assert.equal(claimed.status, 200, claimed.text);
   assert.equal(claimed.json.task.status, "in_progress");
   assert.equal(claimed.json.task.assignee, "worker-1");
@@ -1212,7 +1373,6 @@ test("task DAG: A→B dependency, claim/submit/review A unlocks B, Kanban flows,
   const board1 = await api(rt.baseUrl, "GET", "/api/v3/board/kanban");
   assert.deepEqual(board1.json.building.map((x) => x.task_id).sort(), ["task_A", "task_B"]);
 
-  // ---- Submit A → submitted → needs_review column ----------------------------
   const submitted = await api(rt.baseUrl, "POST", "/api/v3/tasks/task_A/submit", {
     body: {
       workerId: "worker-1",
@@ -1226,8 +1386,14 @@ test("task DAG: A→B dependency, claim/submit/review A unlocks B, Kanban flows,
   assert.equal(submitted.json.task.status, "submitted");
   assert.equal(submitted.json.task.submission_id, "sub_A_1");
   const board2 = await api(rt.baseUrl, "GET", "/api/v3/board/kanban");
-  assert.deepEqual(board2.json.needs_review.map((x) => x.task_id), ["task_A"]);
-  assert.deepEqual(board2.json.building.map((x) => x.task_id), ["task_B"]);
+  assert.deepEqual(
+    board2.json.needs_review.map((x) => x.task_id),
+    ["task_A"],
+  );
+  assert.deepEqual(
+    board2.json.building.map((x) => x.task_id),
+    ["task_B"],
+  );
 
   // Self-review is rejected.
   const selfReview = await api(rt.baseUrl, "POST", "/api/v3/tasks/task_A/review", {
@@ -1238,14 +1404,25 @@ test("task DAG: A→B dependency, claim/submit/review A unlocks B, Kanban flows,
 
   // Submission fence mismatch → 409.
   const wrongFence = await api(rt.baseUrl, "POST", "/api/v3/tasks/task_A/review", {
-    body: { reviewerId: "lead-1", reviewerRole: "operator-ui", submissionId: "sub_A_wrong", approve: true },
+    body: {
+      reviewerId: "lead-1",
+      reviewerRole: "operator-ui",
+      submissionId: "sub_A_wrong",
+      approve: true,
+    },
   });
   assert.equal(wrongFence.status, 409);
   assert.equal(wrongFence.json.code, "SUBMISSION_ID_MISMATCH");
 
   // Approve A → completed, B newly unblocked.
   const approved = await api(rt.baseUrl, "POST", "/api/v3/tasks/task_A/review", {
-    body: { reviewerId: "lead-1", reviewerRole: "operator-ui", submissionId: "sub_A_1", approve: true, reason: "lgtm" },
+    body: {
+      reviewerId: "lead-1",
+      reviewerRole: "operator-ui",
+      submissionId: "sub_A_1",
+      approve: true,
+      reason: "lgtm",
+    },
   });
   assert.equal(approved.status, 200, approved.text);
   assert.equal(approved.json.task.status, "completed");
@@ -1253,15 +1430,22 @@ test("task DAG: A→B dependency, claim/submit/review A unlocks B, Kanban flows,
 
   // Kanban: A archived, B still building but now ready to claim.
   const board3 = await api(rt.baseUrl, "GET", "/api/v3/board/kanban");
-  assert.deepEqual(board3.json.archive.map((x) => x.task_id), ["task_A"]);
+  assert.deepEqual(
+    board3.json.archive.map((x) => x.task_id),
+    ["task_A"],
+  );
   assert.deepEqual(board3.json.needs_review, []);
 
   // Ready list now exposes B.
   const ready1 = await api(rt.baseUrl, "GET", "/api/v3/tasks/ready");
-  assert.deepEqual(ready1.json.tasks.map((x) => x.task_id), ["task_B"]);
+  assert.deepEqual(
+    ready1.json.tasks.map((x) => x.task_id),
+    ["task_B"],
+  );
 
-  // ---- B claim → submit → reject (revision) → verify rework column -----------
-  const claimB = await api(rt.baseUrl, "POST", "/api/v3/tasks/task_B/claim", { body: { workerId: "worker-2" } });
+  const claimB = await api(rt.baseUrl, "POST", "/api/v3/tasks/task_B/claim", {
+    body: { workerId: "worker-2" },
+  });
   assert.equal(claimB.status, 200, claimB.text);
   assert.equal(claimB.json.task.status, "in_progress");
   const submitB = await api(rt.baseUrl, "POST", "/api/v3/tasks/task_B/submit", {
@@ -1269,19 +1453,32 @@ test("task DAG: A→B dependency, claim/submit/review A unlocks B, Kanban flows,
   });
   assert.equal(submitB.status, 200);
   const rejectB = await api(rt.baseUrl, "POST", "/api/v3/tasks/task_B/review", {
-    body: { reviewerId: "lead-1", submissionId: "sub_B_1", approve: false, reason: "needs examples" },
+    body: {
+      reviewerId: "lead-1",
+      submissionId: "sub_B_1",
+      approve: false,
+      reason: "needs examples",
+    },
   });
   assert.equal(rejectB.status, 200);
   assert.equal(rejectB.json.task.status, "revision");
   const board4 = await api(rt.baseUrl, "GET", "/api/v3/board/kanban");
-  assert.ok(board4.json.building.some((x) => x.task_id === "task_B"), "revision task returns to building");
+  assert.ok(
+    board4.json.building.some((x) => x.task_id === "task_B"),
+    "revision task returns to building",
+  );
 
-  // ---- Freeze / unfreeze with human approval ---------------------------------
-  const taskC = await api(rt.baseUrl, "POST", "/api/v3/tasks", { body: { taskId: "task_C", title: "Ambiguous task" } });
+  const taskC = await api(rt.baseUrl, "POST", "/api/v3/tasks", {
+    body: { taskId: "task_C", title: "Ambiguous task" },
+  });
   assert.equal(taskC.status, 201);
-  for (let i = 0; i < 3; i++) rt.runtime.taskGraph.recordAttentionStall("task_C", { reason: "unanswered" });
+  for (let i = 0; i < 3; i++)
+    rt.runtime.taskGraph.recordAttentionStall("task_C", { reason: "unanswered" });
   const boardFrozen = await api(rt.baseUrl, "GET", "/api/v3/board/kanban");
-  assert.ok(boardFrozen.json.archive.some((x) => x.task_id === "task_C"), "frozen task moves to archive column");
+  assert.ok(
+    boardFrozen.json.archive.some((x) => x.task_id === "task_C"),
+    "frozen task moves to archive column",
+  );
 
   // Non-human role cannot unfreeze.
   const botUnfreeze = await api(rt.baseUrl, "POST", "/api/v3/tasks/task_C/unfreeze", {
@@ -1296,7 +1493,13 @@ test("task DAG: A→B dependency, claim/submit/review A unlocks B, Kanban flows,
 
   // Approval referenced by unfreeze must be allowed, not merely pending.
   const unfreezeApproval = await api(rt.baseUrl, "POST", "/api/v3/approvals", {
-    body: { kind: "task.unfreeze", botKey: "bot_x", sourceSessionKey: "sess_task_c", taskId: "task_C", actionPayload: { taskId: "task_C" } },
+    body: {
+      kind: "task.unfreeze",
+      botKey: "bot_x",
+      sourceSessionKey: "sess_task_c",
+      taskId: "task_C",
+      actionPayload: { taskId: "task_C" },
+    },
   });
   assert.equal(unfreezeApproval.status, 201, unfreezeApproval.text);
   const unfreezeAprId = unfreezeApproval.json.approval.approvalId;
@@ -1307,9 +1510,14 @@ test("task DAG: A→B dependency, claim/submit/review A unlocks B, Kanban flows,
   assert.equal(pendingUnfreeze.json.code, "APPROVAL_NOT_ALLOWED");
 
   // Approve it, then unfreeze with the human operator identity.
-  const approveUnfreeze = await api(rt.baseUrl, "POST", `/api/v3/approvals/${unfreezeAprId}/decide`, {
-    body: { decision: "allow-once", resolvedBy: "alice", resolvedRole: "operator-ui" },
-  });
+  const approveUnfreeze = await api(
+    rt.baseUrl,
+    "POST",
+    `/api/v3/approvals/${unfreezeAprId}/decide`,
+    {
+      body: { decision: "allow-once", resolvedBy: "alice", resolvedRole: "operator-ui" },
+    },
+  );
   assert.equal(approveUnfreeze.status, 200, approveUnfreeze.text);
   const unfrozen = await api(rt.baseUrl, "POST", "/api/v3/tasks/task_C/unfreeze", {
     body: { approvalId: unfreezeAprId },
@@ -1318,11 +1526,18 @@ test("task DAG: A→B dependency, claim/submit/review A unlocks B, Kanban flows,
   assert.equal(unfrozen.json.task.decision_status, "open");
   assert.equal(unfrozen.json.task.stall_count, 0);
   const boardUnfrozen = await api(rt.baseUrl, "GET", "/api/v3/board/kanban");
-  assert.ok(boardUnfrozen.json.building.some((x) => x.task_id === "task_C"), "unfrozen task returns to building");
+  assert.ok(
+    boardUnfrozen.json.building.some((x) => x.task_id === "task_C"),
+    "unfrozen task returns to building",
+  );
 
-  // ---- File reservations ------------------------------------------------------
   const reservation = await api(rt.baseUrl, "POST", "/api/v3/reservations", {
-    body: { holderId: "worker-1", pathPattern: "apps/w9-gateway/v3/router.mjs", exclusive: true, reason: "edit" },
+    body: {
+      holderId: "worker-1",
+      pathPattern: "apps/w9-gateway/v3/router.mjs",
+      exclusive: true,
+      reason: "edit",
+    },
   });
   assert.equal(reservation.status, 201, reservation.text);
   assert.ok(reservation.json.reservationId);
@@ -1330,17 +1545,15 @@ test("task DAG: A→B dependency, claim/submit/review A unlocks B, Kanban flows,
   assert.equal(reservation.json.reservation.pathPattern, "apps/w9-gateway/v3/router.mjs");
   const reservations = await api(rt.baseUrl, "GET", "/api/v3/reservations?projectId=default");
   assert.equal(reservations.status, 200);
-  assert.ok(reservations.json.reservations.some((r) => r.reservationId === reservation.json.reservationId));
+  assert.ok(
+    reservations.json.reservations.some((r) => r.reservationId === reservation.json.reservationId),
+  );
   const badReservation = await api(rt.baseUrl, "POST", "/api/v3/reservations", {
     body: { holderId: "", pathPattern: "x" },
   });
   assert.equal(badReservation.status, 400);
   assert.equal(badReservation.json.code, "HOLDER_ID_REQUIRED");
 });
-
-// ---------------------------------------------------------------------------
-// 6. Bi-temporal memory + soft invalidation + as-of history + worker proposals
-// ---------------------------------------------------------------------------
 
 test("bi-temporal memory: soft invalidation, as-of history reconstruction, team recall and proposal approval", async (t) => {
   let clock = Date.parse("2026-01-01T00:00:00.000Z");
@@ -1351,7 +1564,14 @@ test("bi-temporal memory: soft invalidation, as-of history reconstruction, team 
 
   const t0 = new Date(clock).toISOString();
   const v1 = await api(rt.baseUrl, "POST", "/api/v3/memory/remember", {
-    body: { namespace: ns, subject: "user", predicate: "drink", value: "latte", factText: "用户偏好拿铁咖啡", sourceRef: "msg-1" },
+    body: {
+      namespace: ns,
+      subject: "user",
+      predicate: "drink",
+      value: "latte",
+      factText: "用户偏好拿铁咖啡",
+      sourceRef: "msg-1",
+    },
   });
   assert.equal(v1.status, 201, v1.text);
   const v1Id = v1.json.fact.id;
@@ -1405,30 +1625,72 @@ test("bi-temporal memory: soft invalidation, as-of history reconstruction, team 
   assert.deepEqual(v3.json.supersededIds, [v2Id]);
 
   // Active view: only the latest fact; query filter applies.
-  const active = await api(rt.baseUrl, "GET", `/api/v3/memory/active?namespace=${encodeURIComponent(ns)}`);
+  const active = await api(
+    rt.baseUrl,
+    "GET",
+    `/api/v3/memory/active?namespace=${encodeURIComponent(ns)}`,
+  );
   assert.equal(active.status, 200, active.text);
-  assert.deepEqual(active.json.facts.map((f) => f.id), [v3Id]);
-  const activeQ = await api(rt.baseUrl, "GET", `/api/v3/memory/active?namespace=${encodeURIComponent(ns)}&q=${encodeURIComponent("摩卡")}`);
+  assert.deepEqual(
+    active.json.facts.map((f) => f.id),
+    [v3Id],
+  );
+  const activeQ = await api(
+    rt.baseUrl,
+    "GET",
+    `/api/v3/memory/active?namespace=${encodeURIComponent(ns)}&q=${encodeURIComponent("摩卡")}`,
+  );
   assert.equal(activeQ.status, 200);
-  assert.deepEqual(activeQ.json.facts.map((f) => f.id), [v3Id]);
+  assert.deepEqual(
+    activeQ.json.facts.map((f) => f.id),
+    [v3Id],
+  );
 
   // As-of history reconstruction.
-  const asOfT0 = await api(rt.baseUrl, "GET", `/api/v3/memory/as-of?namespace=${encodeURIComponent(ns)}&atIso=${encodeURIComponent(t0)}`);
+  const asOfT0 = await api(
+    rt.baseUrl,
+    "GET",
+    `/api/v3/memory/as-of?namespace=${encodeURIComponent(ns)}&atIso=${encodeURIComponent(t0)}`,
+  );
   assert.equal(asOfT0.status, 200, asOfT0.text);
-  assert.deepEqual(asOfT0.json.facts.map((f) => f.id), [v1Id]);
+  assert.deepEqual(
+    asOfT0.json.facts.map((f) => f.id),
+    [v1Id],
+  );
   const asOfBeforeT1 = await api(
     rt.baseUrl,
     "GET",
     `/api/v3/memory/as-of?namespace=${encodeURIComponent(ns)}&atIso=${encodeURIComponent(new Date(Date.parse(t0) + 2 * DAY_MS).toISOString())}`,
   );
-  assert.deepEqual(asOfBeforeT1.json.facts.map((f) => f.id), [v1Id]);
-  const asOfT1 = await api(rt.baseUrl, "GET", `/api/v3/memory/as-of?namespace=${encodeURIComponent(ns)}&atIso=${encodeURIComponent(t1)}`);
-  assert.deepEqual(asOfT1.json.facts.map((f) => f.id), [v2Id]);
-  const asOfT2 = await api(rt.baseUrl, "GET", `/api/v3/memory/as-of?namespace=${encodeURIComponent(ns)}&atIso=${encodeURIComponent(t2)}`);
-  assert.deepEqual(asOfT2.json.facts.map((f) => f.id), [v3Id]);
+  assert.deepEqual(
+    asOfBeforeT1.json.facts.map((f) => f.id),
+    [v1Id],
+  );
+  const asOfT1 = await api(
+    rt.baseUrl,
+    "GET",
+    `/api/v3/memory/as-of?namespace=${encodeURIComponent(ns)}&atIso=${encodeURIComponent(t1)}`,
+  );
+  assert.deepEqual(
+    asOfT1.json.facts.map((f) => f.id),
+    [v2Id],
+  );
+  const asOfT2 = await api(
+    rt.baseUrl,
+    "GET",
+    `/api/v3/memory/as-of?namespace=${encodeURIComponent(ns)}&atIso=${encodeURIComponent(t2)}`,
+  );
+  assert.deepEqual(
+    asOfT2.json.facts.map((f) => f.id),
+    [v3Id],
+  );
 
   // Invalid inputs → 400 MEMORY_INVALID_INPUT.
-  const badAsOf = await api(rt.baseUrl, "GET", `/api/v3/memory/as-of?namespace=${encodeURIComponent(ns)}&atIso=not-a-date`);
+  const badAsOf = await api(
+    rt.baseUrl,
+    "GET",
+    `/api/v3/memory/as-of?namespace=${encodeURIComponent(ns)}&atIso=not-a-date`,
+  );
   assert.equal(badAsOf.status, 400);
   assert.equal(badAsOf.json.code, "MEMORY_INVALID_INPUT");
   const noNs = await api(rt.baseUrl, "GET", "/api/v3/memory/active");
@@ -1437,20 +1699,39 @@ test("bi-temporal memory: soft invalidation, as-of history reconstruction, team 
 
   // Credential-like facts are rejected.
   const secretFact = await api(rt.baseUrl, "POST", "/api/v3/memory/remember", {
-    body: { namespace: ns, subject: "user", predicate: "auth", value: "x", factText: "Authorization: Bearer shorttoken123456" },
+    body: {
+      namespace: ns,
+      subject: "user",
+      predicate: "auth",
+      value: "x",
+      factText: "Authorization: Bearer shorttoken123456",
+    },
   });
   assert.equal(secretFact.status, 422);
   assert.equal(secretFact.json.code, "MEMORY_SECRET_REJECTED");
   // Read-only namespace is rejected.
   const readonly = await api(rt.baseUrl, "POST", "/api/v3/memory/remember", {
-    body: { namespace: "global_readonly", subject: "x", predicate: "y", value: "z", factText: "不应写入" },
+    body: {
+      namespace: "global_readonly",
+      subject: "x",
+      predicate: "y",
+      value: "z",
+      factText: "不应写入",
+    },
   });
   assert.equal(readonly.status, 403);
   assert.equal(readonly.json.code, "MEMORY_READONLY_NAMESPACE");
 
   // Team fact becomes recallable via includeTeam.
   const teamFact = await api(rt.baseUrl, "POST", "/api/v3/memory/remember", {
-    body: { namespace: "team:w9", visibility: "team", subject: "团队", predicate: "规范", value: "契约先行", factText: "团队规范：契约先行" },
+    body: {
+      namespace: "team:w9",
+      visibility: "team",
+      subject: "团队",
+      predicate: "规范",
+      value: "契约先行",
+      factText: "团队规范：契约先行",
+    },
   });
   assert.equal(teamFact.status, 201, teamFact.text);
   const withTeam = await api(
@@ -1464,29 +1745,49 @@ test("bi-temporal memory: soft invalidation, as-of history reconstruction, team 
   assert.ok(ids.includes(teamFact.json.fact.id));
   assert.ok(!ids.includes(v1Id));
 
-  // ---- Worker proposals: isolated until approved ----------------------------
   const prop1 = await api(rt.baseUrl, "POST", "/api/v3/memory/proposals", {
-    body: { namespace: ns, branchId: "worker-1", subject: "部署", predicate: "窗口", value: "周四晚", factText: "部署窗口为周四晚", sourceRef: "worker:1" },
+    body: {
+      namespace: ns,
+      branchId: "worker-1",
+      subject: "部署",
+      predicate: "窗口",
+      value: "周四晚",
+      factText: "部署窗口为周四晚",
+      sourceRef: "worker:1",
+    },
   });
   assert.equal(prop1.status, 201, prop1.text);
   const prop1Id = prop1.json.id;
   assert.equal(prop1.json.status, "pending");
   const prop2 = await api(rt.baseUrl, "POST", "/api/v3/memory/proposals", {
-    body: { namespace: ns, branchId: "worker-2", subject: "部署", predicate: "窗口", value: "周末", factText: "部署窗口为周末", sourceRef: "worker:2" },
+    body: {
+      namespace: ns,
+      branchId: "worker-2",
+      subject: "部署",
+      predicate: "窗口",
+      value: "周末",
+      factText: "部署窗口为周末",
+      sourceRef: "worker:2",
+    },
   });
   assert.equal(prop2.status, 201, prop2.text);
   const prop2Id = prop2.json.id;
 
-  const pendingProps = await api(rt.baseUrl, "GET", `/api/v3/memory/proposals?namespace=${encodeURIComponent(ns)}&status=pending`);
+  const pendingProps = await api(
+    rt.baseUrl,
+    "GET",
+    `/api/v3/memory/proposals?namespace=${encodeURIComponent(ns)}&status=pending`,
+  );
   assert.equal(pendingProps.status, 200);
   // Both proposals share the frozen clock timestamp, so ties are ordered by id.
-  assert.deepEqual(
-    pendingProps.json.proposals.map((p) => p.id).sort(),
-    [prop1Id, prop2Id].sort(),
-  );
+  assert.deepEqual(pendingProps.json.proposals.map((p) => p.id).sort(), [prop1Id, prop2Id].sort());
 
   // Proposal text is NOT visible in active memory before approval.
-  const activeBefore = await api(rt.baseUrl, "GET", `/api/v3/memory/active?namespace=${encodeURIComponent(ns)}`);
+  const activeBefore = await api(
+    rt.baseUrl,
+    "GET",
+    `/api/v3/memory/active?namespace=${encodeURIComponent(ns)}`,
+  );
   assert.ok(!activeBefore.json.facts.some((f) => String(f.fact_text).includes("周四晚")));
 
   // Reject the second proposal, then reject again → 409 already decided.
@@ -1496,9 +1797,14 @@ test("bi-temporal memory: soft invalidation, as-of history reconstruction, team 
   assert.equal(rejected.status, 200, rejected.text);
   assert.equal(rejected.json.status, "rejected");
   assert.equal(rejected.json.accepted, false);
-  const rejectedAgain = await api(rt.baseUrl, "POST", `/api/v3/memory/proposals/${prop2Id}/decide`, {
-    body: { accept: true },
-  });
+  const rejectedAgain = await api(
+    rt.baseUrl,
+    "POST",
+    `/api/v3/memory/proposals/${prop2Id}/decide`,
+    {
+      body: { accept: true },
+    },
+  );
   assert.equal(rejectedAgain.status, 409);
   assert.equal(rejectedAgain.json.code, "MEMORY_PROPOSAL_ALREADY_DECIDED");
 
@@ -1511,17 +1817,26 @@ test("bi-temporal memory: soft invalidation, as-of history reconstruction, team 
   assert.equal(accepted.json.accepted, true);
   assert.equal(accepted.json.namespace, ns);
   assert.ok(accepted.json.factId);
-  const activeAfter = await api(rt.baseUrl, "GET", `/api/v3/memory/active?namespace=${encodeURIComponent(ns)}`);
-  assert.ok(activeAfter.json.facts.some((f) => f.id === accepted.json.factId && String(f.fact_text).includes("周四晚")));
+  const activeAfter = await api(
+    rt.baseUrl,
+    "GET",
+    `/api/v3/memory/active?namespace=${encodeURIComponent(ns)}`,
+  );
+  assert.ok(
+    activeAfter.json.facts.some(
+      (f) => f.id === accepted.json.factId && String(f.fact_text).includes("周四晚"),
+    ),
+  );
 
-  const missingProposal = await api(rt.baseUrl, "POST", "/api/v3/memory/proposals/prop_missing/decide", { body: { accept: true } });
+  const missingProposal = await api(
+    rt.baseUrl,
+    "POST",
+    "/api/v3/memory/proposals/prop_missing/decide",
+    { body: { accept: true } },
+  );
   assert.equal(missingProposal.status, 404);
   assert.equal(missingProposal.json.code, "MEMORY_PROPOSAL_NOT_FOUND");
 });
-
-// ---------------------------------------------------------------------------
-// 7. Agent card + A2A task machine + federation peers + multi-IM inbound dedup
-// ---------------------------------------------------------------------------
 
 test("agent-card, A2A message:send / get / cancel, peers and multi-IM inbound dedup", async (t) => {
   const rt = await startRuntime({
@@ -1532,10 +1847,11 @@ test("agent-card, A2A message:send / get / cancel, peers and multi-IM inbound de
   t.after(() => rt.close());
 
   // One bot so the agent card exposes a skill.
-  const bot = await api(rt.baseUrl, "POST", "/api/v3/bots", { body: { botId: "bot_a2a", name: "A2A Bot", role: "researcher" } });
+  const bot = await api(rt.baseUrl, "POST", "/api/v3/bots", {
+    body: { botId: "bot_a2a", name: "A2A Bot", role: "researcher" },
+  });
   assert.equal(bot.status, 201, bot.text);
 
-  // ---- Agent card -----------------------------------------------------------
   const card = await api(rt.baseUrl, "GET", "/.well-known/agent-card.json");
   assert.equal(card.status, 200, card.text);
   assert.equal(card.json.name, "it-mini");
@@ -1547,9 +1863,13 @@ test("agent-card, A2A message:send / get / cancel, peers and multi-IM inbound de
   assert.equal(verifyAgentCardSignature(card.json, "it-card-secret"), true);
   assert.equal(verifyAgentCardSignature(card.json, "wrong-secret"), false);
 
-  // ---- A2A message:send (flat) ---------------------------------------------
   const sent = await api(rt.baseUrl, "POST", "/a2a/message:send", {
-    body: { taskId: "a2a_task_1", targetBotId: "bot_a2a", sourcePeerId: "peer-remote", message: "请整理周报" },
+    body: {
+      taskId: "a2a_task_1",
+      targetBotId: "bot_a2a",
+      sourcePeerId: "peer-remote",
+      message: "请整理周报",
+    },
   });
   assert.equal(sent.status, 201, sent.text);
   const task1 = sent.json.task;
@@ -1567,7 +1887,6 @@ test("agent-card, A2A message:send / get / cancel, peers and multi-IM inbound de
   assert.equal(fetched.json.task.taskId, "a2a_task_1");
   assert.equal(fetched.json.task.state, "submitted");
 
-  // ---- A2A JSON-RPC follow-up message ---------------------------------------
   const rpcFollowUp = await api(rt.baseUrl, "POST", "/a2a/message:send", {
     body: {
       jsonrpc: "2.0",
@@ -1598,12 +1917,15 @@ test("agent-card, A2A message:send / get / cancel, peers and multi-IM inbound de
   const noTarget = await api(rt.baseUrl, "POST", "/a2a/message:send", { body: { message: "hi" } });
   assert.equal(noTarget.status, 400);
   assert.equal(noTarget.json.code, "TARGET_BOT_REQUIRED");
-  const noMessage = await api(rt.baseUrl, "POST", "/a2a/message:send", { body: { targetBotId: "bot_a2a" } });
+  const noMessage = await api(rt.baseUrl, "POST", "/a2a/message:send", {
+    body: { targetBotId: "bot_a2a" },
+  });
   assert.equal(noMessage.status, 400);
   assert.equal(noMessage.json.code, "MESSAGE_REQUIRED");
 
-  // ---- Cancel (colon suffix) → terminal, immutable --------------------------
-  const canceled = await api(rt.baseUrl, "POST", "/a2a/tasks/a2a_task_1:cancel", { body: { reason: "canceled" } });
+  const canceled = await api(rt.baseUrl, "POST", "/a2a/tasks/a2a_task_1:cancel", {
+    body: { reason: "canceled" },
+  });
   assert.equal(canceled.status, 200, canceled.text);
   assert.equal(canceled.json.task.state, "canceled");
   assert.equal(canceled.json.task.closureReason, "canceled");
@@ -1616,7 +1938,6 @@ test("agent-card, A2A message:send / get / cancel, peers and multi-IM inbound de
   assert.equal(missingTask.status, 404);
   assert.equal(missingTask.json.code, "TASK_NOT_FOUND");
 
-  // ---- Federation peers ------------------------------------------------------
   const peer = await api(rt.baseUrl, "POST", "/api/v3/peers", {
     body: {
       environmentId: "env-remote-1",
@@ -1634,11 +1955,12 @@ test("agent-card, A2A message:send / get / cancel, peers and multi-IM inbound de
   const peers = await api(rt.baseUrl, "GET", "/api/v3/peers");
   assert.equal(peers.status, 200);
   assert.ok(peers.json.peers.some((p) => p.environmentId === "env-remote-1"));
-  const badPeer = await api(rt.baseUrl, "POST", "/api/v3/peers", { body: { environmentId: "env-bad" } });
+  const badPeer = await api(rt.baseUrl, "POST", "/api/v3/peers", {
+    body: { environmentId: "env-bad" },
+  });
   assert.equal(badPeer.status, 400);
   assert.equal(badPeer.json.code, "INVALID_PEER_PARAMS");
 
-  // ---- Multi-IM channel instance (credentials redacted) ---------------------
   const channel = await api(rt.baseUrl, "POST", "/api/v3/channels/instances", {
     body: {
       instanceId: "feishu-main",
@@ -1665,13 +1987,26 @@ test("agent-card, A2A message:send / get / cancel, peers and multi-IM inbound de
   assert.deepEqual([...inst.credentialKeys].sort(), ["appId", "appSecret", "encryptKey"]);
   // The whole credentials object is masked in the response (belt-and-braces redaction).
   assert.equal(inst.credentials, "[REDACTED]");
-  assert.ok(!channel.text.includes("super-secret-value-1234567890"), "raw credentials must never be echoed");
+  assert.ok(
+    !channel.text.includes("super-secret-value-1234567890"),
+    "raw credentials must never be echoed",
+  );
   assert.ok(!channel.text.includes("enc-key-abcdefgh"), "raw credentials must never be echoed");
-  assert.ok(!channel.text.includes("must-not-be-stored"), "non-whitelisted credential fields must be dropped");
+  assert.ok(
+    !channel.text.includes("must-not-be-stored"),
+    "non-whitelisted credential fields must be dropped",
+  );
 
   // Inbound: leading @mention routes to member and cleans the text.
   const inMention = await api(rt.baseUrl, "POST", "/api/v3/channels/inbound", {
-    body: { platform: "feishu", instanceId: "feishu-main", chatId: "oc_chat_1", messageId: "om_1", senderId: "ou_1", text: "@botb 跑一下回归" },
+    body: {
+      platform: "feishu",
+      instanceId: "feishu-main",
+      chatId: "oc_chat_1",
+      messageId: "om_1",
+      senderId: "ou_1",
+      text: "@botb 跑一下回归",
+    },
   });
   assert.equal(inMention.status, 200, inMention.text);
   assert.equal(inMention.json.duplicate, false);
@@ -1682,7 +2017,14 @@ test("agent-card, A2A message:send / get / cancel, peers and multi-IM inbound de
 
   // Replaying the same messageId is deduplicated.
   const replay = await api(rt.baseUrl, "POST", "/api/v3/channels/inbound", {
-    body: { platform: "feishu", instanceId: "feishu-main", chatId: "oc_chat_1", messageId: "om_1", senderId: "ou_1", text: "@botb 跑一下回归" },
+    body: {
+      platform: "feishu",
+      instanceId: "feishu-main",
+      chatId: "oc_chat_1",
+      messageId: "om_1",
+      senderId: "ou_1",
+      text: "@botb 跑一下回归",
+    },
   });
   assert.equal(replay.status, 200);
   assert.equal(replay.json.duplicate, true);
@@ -1690,7 +2032,14 @@ test("agent-card, A2A message:send / get / cancel, peers and multi-IM inbound de
 
   // Default bound agent when no mention matches.
   const inDefault = await api(rt.baseUrl, "POST", "/api/v3/channels/inbound", {
-    body: { platform: "feishu", instanceId: "feishu-main", chatId: "oc_chat_1", messageId: "om_2", senderId: "ou_1", text: "@unknown_handle 日常巡检" },
+    body: {
+      platform: "feishu",
+      instanceId: "feishu-main",
+      chatId: "oc_chat_1",
+      messageId: "om_2",
+      senderId: "ou_1",
+      text: "@unknown_handle 日常巡检",
+    },
   });
   assert.equal(inDefault.status, 200);
   assert.equal(inDefault.json.duplicate, false);
@@ -1699,7 +2048,15 @@ test("agent-card, A2A message:send / get / cancel, peers and multi-IM inbound de
 
   // Explicit agent id overrides mention + bound default.
   const inExplicit = await api(rt.baseUrl, "POST", "/api/v3/channels/inbound", {
-    body: { platform: "feishu", instanceId: "feishu-main", chatId: "oc_chat_2", messageId: "om_3", senderId: "ou_2", text: "@botb hi", explicitAgentId: "bot_override" },
+    body: {
+      platform: "feishu",
+      instanceId: "feishu-main",
+      chatId: "oc_chat_2",
+      messageId: "om_3",
+      senderId: "ou_2",
+      text: "@botb hi",
+      explicitAgentId: "bot_override",
+    },
   });
   assert.equal(inExplicit.status, 200);
   assert.equal(inExplicit.json.targetAgentId, "bot_override");
@@ -1723,10 +2080,6 @@ test("agent-card, A2A message:send / get / cancel, peers and multi-IM inbound de
   assert.equal(mismatch.json.code, "CHANNEL_PLATFORM_MISMATCH");
 });
 
-// ---------------------------------------------------------------------------
-// 8. Optional syncAndPerf injection: delta sync (ETag/304) + metrics
-// ---------------------------------------------------------------------------
-
 test("optional syncAndPerf hook mounts incremental delta sync (ETag → 304) and metrics", async (t) => {
   let hooks = null;
   const rt = await startRuntime({
@@ -1749,46 +2102,89 @@ test("optional syncAndPerf hook mounts incremental delta sync (ETag → 304) and
   assert.equal(status.json.subsystems.syncAndPerf, true);
   assert.equal(status.json.subsystems.deltaSync, true);
 
-  hooks.messageStore.appendMessage({ botKey: "bot_sync", messageId: "m1", role: "assistant", content: "hello", metadata: { part: 1 } });
-  hooks.messageStore.appendMessage({ botKey: "bot_sync", messageId: "m2", role: "assistant", content: "world" });
+  hooks.messageStore.appendMessage({
+    botKey: "bot_sync",
+    messageId: "m1",
+    role: "assistant",
+    content: "hello",
+    metadata: { part: 1 },
+  });
+  hooks.messageStore.appendMessage({
+    botKey: "bot_sync",
+    messageId: "m2",
+    role: "assistant",
+    content: "world",
+  });
 
   const d1 = await api(rt.baseUrl, "GET", "/api/v3/bots/bot_sync/messages/delta?afterSeq=0");
   assert.equal(d1.status, 200, d1.text);
   assert.equal(d1.json.botKey, "bot_sync");
   assert.equal(d1.json.latestSeq, 2);
-  assert.deepEqual(d1.json.messages.map((m) => m.messageId), ["m1", "m2"]);
+  assert.deepEqual(
+    d1.json.messages.map((m) => m.messageId),
+    ["m1", "m2"],
+  );
   assert.deepEqual(d1.json.messages[0].metadata, { part: 1 });
   const etag = d1.headers.get("etag");
   assert.ok(etag, "delta response must carry an ETag");
 
   // If-None-Match + no new/updated rows → 304 with empty body.
   const future = Date.now() + 60_000;
-  const d304 = await api(rt.baseUrl, "GET", `/api/v3/bots/bot_sync/messages/delta?afterSeq=2&updatedSinceMs=${future}`, {
-    headers: { "If-None-Match": etag },
-  });
+  const d304 = await api(
+    rt.baseUrl,
+    "GET",
+    `/api/v3/bots/bot_sync/messages/delta?afterSeq=2&updatedSinceMs=${future}`,
+    {
+      headers: { "If-None-Match": etag },
+    },
+  );
   assert.equal(d304.status, 304);
   assert.equal(d304.text, "");
 
   // A new message changes the ETag → 200 with only the new row.
-  hooks.messageStore.appendMessage({ botKey: "bot_sync", messageId: "m3", role: "user", content: "again" });
+  hooks.messageStore.appendMessage({
+    botKey: "bot_sync",
+    messageId: "m3",
+    role: "user",
+    content: "again",
+  });
   const d2 = await api(rt.baseUrl, "GET", "/api/v3/bots/bot_sync/messages/delta?afterSeq=2", {
     headers: { "If-None-Match": etag },
   });
   assert.equal(d2.status, 200, d2.text);
-  assert.deepEqual(d2.json.messages.map((m) => m.messageId), ["m3"]);
+  assert.deepEqual(
+    d2.json.messages.map((m) => m.messageId),
+    ["m3"],
+  );
 
   // In-place patch shows up in updatedMessages for cursors after the row.
-  hooks.messageStore.patchMessage({ botKey: "bot_sync", messageId: "m1", content: "hello v2", status: "final" });
-  const d3 = await api(rt.baseUrl, "GET", "/api/v3/bots/bot_sync/messages/delta?afterSeq=3&updatedSinceMs=1");
+  hooks.messageStore.patchMessage({
+    botKey: "bot_sync",
+    messageId: "m1",
+    content: "hello v2",
+    status: "final",
+  });
+  const d3 = await api(
+    rt.baseUrl,
+    "GET",
+    "/api/v3/bots/bot_sync/messages/delta?afterSeq=3&updatedSinceMs=1",
+  );
   assert.equal(d3.status, 200, d3.text);
   assert.ok(d3.json.updatedMessages.some((m) => m.messageId === "m1" && m.content === "hello v2"));
 
   // Metrics endpoint aggregates injected pools + runtime counts.
-  hooks.agentPool.recordMetric("https://cli-proxy.test/v1/chat/completions", { ttftMs: 120, totalMs: 640, ok: true });
+  hooks.agentPool.recordMetric("https://cli-proxy.test/v1/chat/completions", {
+    ttftMs: 120,
+    totalMs: 640,
+    ok: true,
+  });
   const metrics = await api(rt.baseUrl, "GET", "/api/v3/metrics");
   assert.equal(metrics.status, 200, metrics.text);
   assert.equal(metrics.json.metrics.agentPool.total.count, 1);
-  assert.equal(metrics.json.metrics.agentPool["https://cli-proxy.test/v1/chat/completions"].p50Ms, 640);
+  assert.equal(
+    metrics.json.metrics.agentPool["https://cli-proxy.test/v1/chat/completions"].p50Ms,
+    640,
+  );
   assert.equal(metrics.json.metrics.agentPool.total.successRate, 1);
   assert.ok(metrics.json.counts && typeof metrics.json.counts.bots === "number");
 });

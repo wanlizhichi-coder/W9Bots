@@ -94,7 +94,10 @@ describe("electronClerkResilience snapshot cache", () => {
     });
     expect(loaded).not.toBeNull();
     expect(loaded?.client.id).toBe("client_real_123");
-    expect((loaded?.client.sessions as Array<{ last_active_token: unknown }>)[0]?.last_active_token).toBeNull();
+    expect(
+      (loaded?.client.sessions as Array<{ last_active_token: unknown }> | undefined)?.[0]
+        ?.last_active_token,
+    ).toBeNull();
   });
 
   it("rejects placeholder clients, mismatched tokens, expired snapshots, and missing tokens", () => {
@@ -251,7 +254,7 @@ describe("startClerkRecoveryLoop", () => {
 describe("createRetryableClerkUIPromise", () => {
   it("retries CDN failures and resolves once UI script loads without rejecting", async () => {
     vi.useFakeTimers();
-    class FakeClerkUI {}
+    const FakeClerkUI = function FakeClerkUI() {};
     let tries = 0;
     const win = createEventSource();
 

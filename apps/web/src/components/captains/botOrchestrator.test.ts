@@ -181,18 +181,16 @@ describe("normalizeWorkerStatus", () => {
 describe("reportAndAutoSettleWorker", () => {
   it("settles target worker routed to its environmentId ONLY when completed + report ok + clientFallbackAllowed", async () => {
     const worker = makeThread({ id: "worker-remote-1", environmentId: "env-macbook" });
-    const postReport = vi.fn(
-      async (): Promise<BotProactiveReportResult> => ({
-        ok: true,
-        deduplicated: false,
-        autoSettle: {
-          attempted: false,
-          settled: false,
-          skippedReason: "t3_mcp_unconfigured",
-          clientFallbackAllowed: true,
-        },
-      }),
-    );
+    const postReport = vi.fn(async (): Promise<BotProactiveReportResult> => ({
+      ok: true,
+      deduplicated: false,
+      autoSettle: {
+        attempted: false,
+        settled: false,
+        skippedReason: "t3_mcp_unconfigured",
+        clientFallbackAllowed: true,
+      },
+    }));
     const settleThread = vi.fn(async () => ({ _tag: "Success" as const }));
     const confirmSettled = vi.fn(async () => true);
 
@@ -427,20 +425,18 @@ describe("reportAndAutoSettleWorker", () => {
 
   it("still runs client fallback auto-settle when Gateway returns a quiet report (message: null, quiet: true)", async () => {
     const worker = makeThread({ id: "worker-quiet-1", environmentId: "env-macbook" });
-    const postReport = vi.fn(
-      async (): Promise<BotProactiveReportResult> => ({
-        ok: true,
-        deduplicated: false,
-        quiet: true,
-        message: null,
-        autoSettle: {
-          attempted: false,
-          settled: false,
-          skippedReason: "t3_mcp_unconfigured",
-          clientFallbackAllowed: true,
-        },
-      }),
-    );
+    const postReport = vi.fn(async (): Promise<BotProactiveReportResult> => ({
+      ok: true,
+      deduplicated: false,
+      quiet: true,
+      message: null,
+      autoSettle: {
+        attempted: false,
+        settled: false,
+        skippedReason: "t3_mcp_unconfigured",
+        clientFallbackAllowed: true,
+      },
+    }));
     const settleThread = vi.fn(async () => ({ _tag: "Success" as const }));
     const confirmSettled = vi.fn(async () => true);
 
@@ -638,10 +634,8 @@ describe("SSE bot_updated kind=read (cross-Mac read-marker sync)", () => {
     const store = useBotOrchestratorStore.getState();
     store.markBotUnread(botKey);
     expect(useBotOrchestratorStore.getState().unreadBotKeys).toContain(botKey);
-    const revisionBefore =
-      useBotOrchestratorStore.getState().revisionByBotKey[botKey] ?? 0;
-    const incomingBefore =
-      useBotOrchestratorStore.getState().incomingByBotKey[botKey] ?? [];
+    const revisionBefore = useBotOrchestratorStore.getState().revisionByBotKey[botKey] ?? 0;
+    const incomingBefore = useBotOrchestratorStore.getState().incomingByBotKey[botKey] ?? [];
     const toastSpy = vi.spyOn(toastManager, "add");
     const onOpen = vi.fn();
     try {
@@ -649,7 +643,12 @@ describe("SSE bot_updated kind=read (cross-Mac read-marker sync)", () => {
         {
           botKey,
           kind: "read",
-          message: { id: "msg-malformed-read", role: "assistant", content: "ignored", createdAt: NOW },
+          message: {
+            id: "msg-malformed-read",
+            role: "assistant",
+            content: "ignored",
+            createdAt: NOW,
+          },
         },
         { activeRouteKey: null, threads: [], onOpen },
       );
@@ -689,8 +688,12 @@ describe("SSE bot_updated kind=read (cross-Mac read-marker sync)", () => {
       expect(await reportBotChatReadIfNeeded(key, "msg-2")).toBe(true);
       expect(fetchSpy).toHaveBeenCalledTimes(2);
       expect(fetchSpy.mock.calls[0]?.[0]).toContain(`/api/bots/${encodeURIComponent(key)}/read`);
-      expect(fetchSpy.mock.calls[0]?.[1]).toMatchObject({ body: JSON.stringify({ lastReadMessageId: "msg-1" }) });
-      expect(fetchSpy.mock.calls[1]?.[1]).toMatchObject({ body: JSON.stringify({ lastReadMessageId: "msg-2" }) });
+      expect(fetchSpy.mock.calls[0]?.[1]).toMatchObject({
+        body: JSON.stringify({ lastReadMessageId: "msg-1" }),
+      });
+      expect(fetchSpy.mock.calls[1]?.[1]).toMatchObject({
+        body: JSON.stringify({ lastReadMessageId: "msg-2" }),
+      });
     } finally {
       vi.unstubAllGlobals();
     }
@@ -777,12 +780,10 @@ describe("mergeActionPatchMonotonic", () => {
 
   it("allows monotonic forward progress pending -> dispatched -> running -> done", () => {
     expect(
-      mergeActionPatchMonotonic(makeAction({ status: "pending" }), { status: "dispatched" })
-        .status,
+      mergeActionPatchMonotonic(makeAction({ status: "pending" }), { status: "dispatched" }).status,
     ).toBe("dispatched");
     expect(
-      mergeActionPatchMonotonic(makeAction({ status: "dispatched" }), { status: "running" })
-        .status,
+      mergeActionPatchMonotonic(makeAction({ status: "dispatched" }), { status: "running" }).status,
     ).toBe("running");
     const done = mergeActionPatchMonotonic(makeAction({ status: "running" }), {
       status: "done",
@@ -800,7 +801,11 @@ describe("mergeBotActionPatches", () => {
       makeAction({ id: "a2", status: "pending", name: "dispatch_task" }),
     ];
     const patches: BotChatActionPatchEvent[] = [
-      { messageId: "m1", actionId: "a1", patch: { status: "done", note: "完成", durationMs: 2000 } },
+      {
+        messageId: "m1",
+        actionId: "a1",
+        patch: { status: "done", note: "完成", durationMs: 2000 },
+      },
       { messageId: "m1", actionId: "a1", patch: { status: "running" } },
       {
         messageId: "m1",
@@ -1359,11 +1364,16 @@ describe("formatBotMessageMarkdown", () => {
       linkedTitle: "整理测试报告",
     });
     expect(dispatched).toContain(DELEGATE_HOME_DISPATCHED_TEXT);
-    expect(dispatched).toContain("已交由本 Bot 常驻主线程调度 T3 原生子智能体（可在右侧「子智能体」面板查看进度）");
+    expect(dispatched).toContain(
+      "已交由本 Bot 常驻主线程调度 T3 原生子智能体（可在右侧「子智能体」面板查看进度）",
+    );
     expect(dispatched).not.toContain("t3-thread://");
     expect(dispatched).not.toContain("后台执行中");
 
-    const attentionWithNote = render({ status: "attention", note: "主线程正在等待你的确认，请先到 T3 处理确认框后再派发" });
+    const attentionWithNote = render({
+      status: "attention",
+      note: "主线程正在等待你的确认，请先到 T3 处理确认框后再派发",
+    });
     expect(attentionWithNote).toContain("⚠️");
     expect(attentionWithNote).toContain("主线程正在等待你的确认，请先到 T3 处理确认框后再派发");
     expect(attentionWithNote).not.toContain("t3-thread://");
@@ -1406,7 +1416,10 @@ describe("describeBotActionChip (BotChatView action cards)", () => {
   });
 
   it("delegate_to_home_thread attention renders amber warning state with note or default copy", () => {
-    const withNote = chip({ status: "attention", note: "主线程正在等待你的确认，请先到 T3 处理确认框后再派发" });
+    const withNote = chip({
+      status: "attention",
+      note: "主线程正在等待你的确认，请先到 T3 处理确认框后再派发",
+    });
     expect(withNote).toMatchObject({
       tone: "attention",
       clickable: false,
@@ -1436,7 +1449,11 @@ describe("describeBotActionChip (BotChatView action cards)", () => {
         linkedTitle: "重构页面",
       }),
     );
-    expect(dispatched).toMatchObject({ clickable: true, tone: "dispatched", statusText: "后台运行中" });
+    expect(dispatched).toMatchObject({
+      clickable: true,
+      tone: "dispatched",
+      statusText: "后台运行中",
+    });
     const attention = describeBotActionChip(
       makeAction({ name: "dispatch_task", status: "attention", note: "等待确认" }),
     );
@@ -1652,7 +1669,12 @@ describe("pickCompensatablePendingActions", () => {
   });
 
   it("skips pending actions from an interrupted assistant message", () => {
-    const interrupted = { ...msg("m-interrupted", at(2_000), [makeAction({ id: "a-interrupted", name: "dispatch_task", status: "pending" })]), interrupted: true };
+    const interrupted = {
+      ...msg("m-interrupted", at(2_000), [
+        makeAction({ id: "a-interrupted", name: "dispatch_task", status: "pending" }),
+      ]),
+      interrupted: true,
+    };
     expect(pickCompensatablePendingActions([interrupted], new Set<string>(), NOW_MS)).toEqual([]);
   });
 
@@ -1666,7 +1688,12 @@ describe("pickCompensatablePendingActions", () => {
       makeAction({ id: "a-unknown", name: "mystery_tool", status: "pending" }),
       makeAction({ id: "a-exec", name: "dispatch_task", status: "pending" }),
     ]);
-    const picked = pickCompensatablePendingActions([actions], new Set<string>(), NOW_MS, 5 * 60 * 1000);
+    const picked = pickCompensatablePendingActions(
+      [actions],
+      new Set<string>(),
+      NOW_MS,
+      5 * 60 * 1000,
+    );
     expect(picked.map((entry) => entry.action.id)).toEqual(["a-exec"]);
     expect(EXECUTABLE_BOT_ACTION_NAMES).not.toContain("spawn_subagent");
     expect(EXECUTABLE_BOT_ACTION_NAMES).not.toContain("remember");
@@ -1722,11 +1749,15 @@ describe("pickCompensatablePendingActions", () => {
   });
 
   it("handles empty input and a zero max age without throwing", () => {
-    expect(pickCompensatablePendingActions([], new Set<string>(), NOW_MS, 5 * 60 * 1000)).toEqual([]);
+    expect(pickCompensatablePendingActions([], new Set<string>(), NOW_MS, 5 * 60 * 1000)).toEqual(
+      [],
+    );
     const boundary = msg("m-now", at(0), [
       makeAction({ id: "a-now", name: "dispatch_task", status: "pending" }),
     ]);
-    expect(pickCompensatablePendingActions([boundary], new Set<string>(), NOW_MS, 0)).toHaveLength(1);
+    expect(pickCompensatablePendingActions([boundary], new Set<string>(), NOW_MS, 0)).toHaveLength(
+      1,
+    );
     const oneMsOld = msg("m-1ms", at(1), [
       makeAction({ id: "a-1ms", name: "dispatch_task", status: "pending" }),
     ]);
@@ -1977,7 +2008,7 @@ describe("SSE bot_updated kind=stream-status & syncUnreadSummary (cross-Mac sync
       store.setBotRemoteStreaming(botStreamStopAfter, true);
 
       vi.setSystemTime(baseTime + 100);
-      const requestedAtMs = Date.now();
+      const requestedAtMs = baseTime + 100;
 
       // SSE events arrive WHILE GET /unread-summary is still in flight (> requestedAtMs).
       vi.setSystemTime(baseTime + 150);
@@ -2063,7 +2094,7 @@ describe("SSE bot_updated kind=stream-status & syncUnreadSummary (cross-Mac sync
       expect(useBotOrchestratorStore.getState().remoteStreamingByBotKey[botB]).toBe(true);
 
       // Direct prune check clears once >= 90s has elapsed since renewal.
-      store.pruneExpiredRemoteStreaming(Date.now() + REMOTE_STREAMING_TTL_MS);
+      store.pruneExpiredRemoteStreaming(startMs + REMOTE_STREAMING_TTL_MS * 2 + 100_000);
       expect(useBotOrchestratorStore.getState().remoteStreamingByBotKey[botB]).toBe(false);
       expect(useBotOrchestratorStore.getState().remoteStreamingSinceByBotKey[botB]).toBeUndefined();
 

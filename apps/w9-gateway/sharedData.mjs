@@ -1,11 +1,15 @@
-import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, unlink, writeFile, stat } from "node:fs/promises";
-import path from "node:path";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 import {
   acquireNonceFileLock,
   DEFAULT_LOCK_STALE_MS,
   DEFAULT_LOCK_TIMEOUT_MS,
 } from "./backgroundRuntime.mjs";
+
+const { randomBytes } = NodeCrypto;
+const { mkdir, readFile, rename, unlink, writeFile, stat } = NodeFSP;
+const path = NodePath;
 
 /**
  * User-facing table and column identifiers. Must start with an ASCII letter,
@@ -72,7 +76,9 @@ function validateColumnList(columns, label = "columns") {
   for (const column of columns) {
     assertIdentifier(column, "column");
     if (seen.has(column)) {
-      throw new Error(`Duplicate column name "${column}" in ${label}; column identifiers must be unique`);
+      throw new Error(
+        `Duplicate column name "${column}" in ${label}; column identifiers must be unique`,
+      );
     }
     seen.add(column);
   }
@@ -119,19 +125,25 @@ function sanitizeValue(value, redact, valuePath, seen) {
     throw new TypeError(`Unsupported undefined value at ${valuePath}; use null instead`);
   }
   if (typeof value !== "object") {
-    throw new TypeError(`Unsupported ${typeof value} value at ${valuePath}: only JSON values are allowed`);
+    throw new TypeError(
+      `Unsupported ${typeof value} value at ${valuePath}: only JSON values are allowed`,
+    );
   }
   if (seen.has(value)) {
     throw new TypeError(`Circular reference detected at ${valuePath}`);
   }
   if (!Array.isArray(value) && !isPlainObject(value)) {
-    throw new TypeError(`Unsupported object value at ${valuePath}: only plain objects and arrays are allowed`);
+    throw new TypeError(
+      `Unsupported object value at ${valuePath}: only plain objects and arrays are allowed`,
+    );
   }
 
   seen.add(value);
   try {
     if (Array.isArray(value)) {
-      return value.map((item, index) => sanitizeValue(item, redact, `${valuePath}[${index}]`, seen));
+      return value.map((item, index) =>
+        sanitizeValue(item, redact, `${valuePath}[${index}]`, seen),
+      );
     }
     const entries = [];
     for (const [key, nested] of Object.entries(value)) {
@@ -284,11 +296,7 @@ export function createSharedDataStore(options = {}) {
     ),
     maxRowBytes: readLimit(options.maxRowBytes, DEFAULT_LIMITS.maxRowBytes, "maxRowBytes"),
     maxQueryRows: readLimit(options.maxQueryRows, DEFAULT_LIMITS.maxQueryRows, "maxQueryRows"),
-    maxQueryBytes: readLimit(
-      options.maxQueryBytes,
-      DEFAULT_LIMITS.maxQueryBytes,
-      "maxQueryBytes",
-    ),
+    maxQueryBytes: readLimit(options.maxQueryBytes, DEFAULT_LIMITS.maxQueryBytes, "maxQueryBytes"),
   });
 
   const resolvedDir = path.resolve(dataDir);
@@ -321,7 +329,14 @@ export function createSharedDataStore(options = {}) {
 
   let queue = Promise.resolve();
   async function acquireFileLock() {
-    try { await mkdir(resolvedDir, { recursive: true }); } catch (error) { throw new Error(`Failed to access shared data directory ${resolvedDir}: ${error?.message ?? String(error)}`, { cause: error }); }
+    try {
+      await mkdir(resolvedDir, { recursive: true });
+    } catch (error) {
+      throw new Error(
+        `Failed to access shared data directory ${resolvedDir}: ${error?.message ?? String(error)}`,
+        { cause: error },
+      );
+    }
     try {
       return await acquireNonceFileLock(lockPath, lockOptions);
     } catch (error) {
@@ -334,7 +349,13 @@ export function createSharedDataStore(options = {}) {
   function withLock(task, createDir = true) {
     const run = queue.then(async () => {
       if (!createDir) {
-        try { const info = await stat(resolvedDir); if (!info.isDirectory()) return task(); } catch (error) { if (error?.code === "ENOENT") return task(); throw error; }
+        try {
+          const info = await stat(resolvedDir);
+          if (!info.isDirectory()) return task();
+        } catch (error) {
+          if (error?.code === "ENOENT") return task();
+          throw error;
+        }
       }
       const release = await acquireFileLock();
       try {
@@ -344,9 +365,14 @@ export function createSharedDataStore(options = {}) {
           loadedSignature = signature;
         }
         return await task();
-      } finally { await release(); }
+      } finally {
+        await release();
+      }
     });
-    queue = run.then(() => undefined, () => undefined);
+    queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
     return run;
   }
 
@@ -372,7 +398,10 @@ export function createSharedDataStore(options = {}) {
 
   function corruptError(detail, cause) {
     const suffix = cause && cause.message ? ` (${cause.message})` : detail ? `: ${detail}` : "";
-    return new Error(`Corrupt shared data store at ${filePath}${suffix}`, cause ? { cause } : undefined);
+    return new Error(
+      `Corrupt shared data store at ${filePath}${suffix}`,
+      cause ? { cause } : undefined,
+    );
   }
 
   async function loadTablesFromDisk() {
@@ -408,7 +437,8 @@ export function createSharedDataStore(options = {}) {
 
     const loadedTables = new Map();
     const tableEntries = Object.entries(parsed.tables);
-    if (tableEntries.length > limits.maxTables) throw corruptError(`maxTables limit (${limits.maxTables}) exceeded: ${tableEntries.length}`);
+    if (tableEntries.length > limits.maxTables)
+      throw corruptError(`maxTables limit (${limits.maxTables}) exceeded: ${tableEntries.length}`);
     for (const [key, rawTable] of tableEntries) {
       try {
         if (!isPlainObject(rawTable)) {
@@ -430,12 +460,14 @@ export function createSharedDataStore(options = {}) {
           throw new Error("description must be a string");
         }
         const columns = validateColumnList(rawTable.columns);
-        if (columns.length > limits.maxColumnsPerTable) throw new Error(`maxColumnsPerTable limit (${limits.maxColumnsPerTable}) exceeded`);
+        if (columns.length > limits.maxColumnsPerTable)
+          throw new Error(`maxColumnsPerTable limit (${limits.maxColumnsPerTable}) exceeded`);
         if (!Array.isArray(rawTable.rows)) {
           throw new Error("rows must be an array");
         }
 
-        if (rawTable.rows.length > limits.maxRowsPerTable) throw new Error(`maxRowsPerTable limit (${limits.maxRowsPerTable}) exceeded`);
+        if (rawTable.rows.length > limits.maxRowsPerTable)
+          throw new Error(`maxRowsPerTable limit (${limits.maxRowsPerTable}) exceeded`);
         const columnSet = new Set(columns);
         let seq = 1;
         const rows = rawTable.rows.map((rawRow, index) => {
@@ -458,9 +490,14 @@ export function createSharedDataStore(options = {}) {
             }
           }
           const cloned = sanitizeValue(rawRow, IDENTITY, `rows[${index}]`, new Set());
-          const rowData = Object.fromEntries(Object.entries(cloned).filter(([field]) => columnSet.has(field)));
+          const rowData = Object.fromEntries(
+            Object.entries(cloned).filter(([field]) => columnSet.has(field)),
+          );
           const rowBytes = Buffer.byteLength(JSON.stringify(rowData), "utf8");
-          if (rowBytes > limits.maxRowBytes) throw new Error(`row ${index} exceeds maxRowBytes (${limits.maxRowBytes} bytes): ${rowBytes} bytes`);
+          if (rowBytes > limits.maxRowBytes)
+            throw new Error(
+              `row ${index} exceeds maxRowBytes (${limits.maxRowBytes} bytes): ${rowBytes} bytes`,
+            );
           return stampRowSeq(cloned, seq++);
         });
 
@@ -628,7 +665,9 @@ export function createSharedDataStore(options = {}) {
       for (const column of addColumns) {
         assertIdentifier(column, "column");
         if (seen.has(column)) {
-          throw new Error(`Duplicate column name "${column}" in addColumns; column identifiers must be unique`);
+          throw new Error(
+            `Duplicate column name "${column}" in addColumns; column identifiers must be unique`,
+          );
         }
         seen.add(column);
         if (tableObj.columns.includes(column)) {
@@ -659,7 +698,8 @@ export function createSharedDataStore(options = {}) {
       const previousDescription = tableObj.description;
       const previousUpdatedAt = tableObj.updatedAt;
 
-      tableObj.columns = additions.length > 0 ? [...previousColumns, ...additions] : previousColumns;
+      tableObj.columns =
+        additions.length > 0 ? [...previousColumns, ...additions] : previousColumns;
       if (description !== undefined) tableObj.description = storedDescription;
       tableObj.updatedAt = nowIso();
 
@@ -716,10 +756,7 @@ export function createSharedDataStore(options = {}) {
 
       const sanitizedEntries = [];
       for (const [column, value] of Object.entries(row)) {
-        sanitizedEntries.push([
-          column,
-          sanitizeValue(value, redact, `row.${column}`, new Set()),
-        ]);
+        sanitizedEntries.push([column, sanitizeValue(value, redact, `row.${column}`, new Set())]);
       }
       const sanitizedRow = Object.fromEntries(sanitizedEntries);
 
@@ -764,15 +801,15 @@ export function createSharedDataStore(options = {}) {
 
       const rowBytes = Buffer.byteLength(JSON.stringify(rowData), "utf8");
       if (rowBytes > limits.maxRowBytes) {
-        throw new Error(
-          `Row exceeds maxRowBytes (${limits.maxRowBytes} bytes): ${rowBytes} bytes`,
-        );
+        throw new Error(`Row exceeds maxRowBytes (${limits.maxRowBytes} bytes): ${rowBytes} bytes`);
       }
 
       const now = nowIso();
       const seq = tableObj.nextSeq;
       const rowId =
-        existing && typeof ownValue(existing, "_id") === "string" && ownValue(existing, "_id").length > 0
+        existing &&
+        typeof ownValue(existing, "_id") === "string" &&
+        ownValue(existing, "_id").length > 0
           ? ownValue(existing, "_id")
           : generateRowId();
       const savedRow = buildStoredRow({
@@ -928,7 +965,9 @@ export function createSharedDataStore(options = {}) {
       }
       const direction = typeof orderDir === "string" ? orderDir.toLowerCase() : "";
       if (direction !== "asc" && direction !== "desc") {
-        throw new Error(`Invalid orderDir ${JSON.stringify(String(orderDir))}; expected "asc" or "desc"`);
+        throw new Error(
+          `Invalid orderDir ${JSON.stringify(String(orderDir))}; expected "asc" or "desc"`,
+        );
       }
       const sortMultiplier = direction === "asc" ? 1 : -1;
 

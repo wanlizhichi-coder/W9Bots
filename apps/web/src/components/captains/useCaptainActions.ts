@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- W9 Chinese bot/captain UI copy kept out of stock 11-locale i18n catalogs */
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
@@ -79,8 +80,7 @@ export function useCaptainActions() {
           type: "error",
           title,
           description:
-            thrownErrorMessage(squashAtomCommandFailure(result), m) ??
-            "请检查该机器的连接后重试。",
+            thrownErrorMessage(squashAtomCommandFailure(result), m) ?? "请检查该机器的连接后重试。",
         }),
       );
     }
@@ -362,10 +362,7 @@ export function useCaptainActions() {
     }) => Promise<AtomCommandResult<unknown, unknown>>,
   ) => {
     return async ({ environmentId, task }: Routine) =>
-      landed(
-        "无法更新定时任务",
-        await command({ environmentId, input: { id: task.id } }),
-      );
+      landed("无法更新定时任务", await command({ environmentId, input: { id: task.id } }));
   };
 
   return {

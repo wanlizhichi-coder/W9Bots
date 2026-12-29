@@ -738,7 +738,12 @@
     <title>T3 Code</title>
     <style data-t3-custom-frontend-patch>
       /* 1. Hide project icon in chat header breadcrumb */
-      [data-chat-header] nav ol > li:not([aria-current="page"]):first-child > :is(button, span) > :not([data-slot="workspace-breadcrumb-text"]):not([data-parent-breadcrumb-ellipsis]) {
+      [data-chat-header]
+        nav
+        ol
+        > li:not([aria-current="page"]):first-child
+        > :is(button, span)
+        > :not([data-slot="workspace-breadcrumb-text"]):not([data-parent-breadcrumb-ellipsis]) {
         display: none !important;
       }
 
@@ -760,41 +765,105 @@
       [data-right-panel-tabbar] {
         padding-right: 9rem;
       }
-      div:has(> [data-chat-column]):not(:has(> [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"]))) [data-chat-header] > div:last-child {
+      div:has(> [data-chat-column]):not(
+          :has(> [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"]))
+        )
+        [data-chat-header]
+        > div:last-child {
         padding-right: 9rem !important;
       }
 
       /* 4. Swap middle chat panel and right inline panel when enabled */
-      html[data-t3-panels-swapped="true"] div:has(> [data-chat-column][data-chat-column-maximized-away="false"]):has(> [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"]) {
+      html[data-t3-panels-swapped="true"]
+        div:has(> [data-chat-column][data-chat-column-maximized-away="false"]):has(
+          > [data-preview-panel-mode="inline"]:not(
+              [data-workspace-unavailable="true"]
+            )[data-preview-panel-maximized="false"]
+        ) {
         flex-direction: row-reverse !important;
       }
-      html[data-t3-panels-swapped="true"] div:has(> [data-chat-column][data-chat-column-maximized-away="false"]) > [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"] {
+      html[data-t3-panels-swapped="true"]
+        div:has(> [data-chat-column][data-chat-column-maximized-away="false"])
+        > [data-preview-panel-mode="inline"]:not(
+          [data-workspace-unavailable="true"]
+        )[data-preview-panel-maximized="false"] {
         border-left-width: 0 !important;
         border-right-width: 1px !important;
       }
-      html[data-t3-panels-swapped="true"] div:has(> [data-chat-column][data-chat-column-maximized-away="false"]) > [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"] > [role="separator"] {
+      html[data-t3-panels-swapped="true"]
+        div:has(> [data-chat-column][data-chat-column-maximized-away="false"])
+        > [data-preview-panel-mode="inline"]:not(
+          [data-workspace-unavailable="true"]
+        )[data-preview-panel-maximized="false"]
+        > [role="separator"] {
         left: auto !important;
         right: 0 !important;
       }
-      html[data-t3-panels-swapped="true"] div:has(> [data-chat-column][data-chat-column-maximized-away="false"]) > [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"] > [role="separator"] > span {
+      html[data-t3-panels-swapped="true"]
+        div:has(> [data-chat-column][data-chat-column-maximized-away="false"])
+        > [data-preview-panel-mode="inline"]:not(
+          [data-workspace-unavailable="true"]
+        )[data-preview-panel-maximized="false"]
+        > [role="separator"]
+        > span {
         left: auto !important;
         right: 0 !important;
         transform: translateX(50%) !important;
       }
-      html[data-t3-panels-swapped="true"] div:has(> [data-chat-column][data-chat-column-maximized-away="false"]) > [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"] [data-right-panel-tabbar] {
+      html[data-t3-panels-swapped="true"]
+        div:has(> [data-chat-column][data-chat-column-maximized-away="false"])
+        > [data-preview-panel-mode="inline"]:not(
+          [data-workspace-unavailable="true"]
+        )[data-preview-panel-maximized="false"]
+        [data-right-panel-tabbar] {
         padding-right: 0.75rem !important;
       }
-      html[data-t3-panels-swapped="true"] [data-sidebar-state="collapsed"]:not([data-sidebar-drag-state="expanded"]) div:has(> [data-chat-column][data-chat-column-maximized-away="false"]) > [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"] [data-right-panel-tabbar],
-      html[data-t3-panels-swapped="true"] [data-sidebar-drag-state="collapsed"] div:has(> [data-chat-column][data-chat-column-maximized-away="false"]) > [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"] [data-right-panel-tabbar] {
+      html[data-t3-panels-swapped="true"]
+        [data-sidebar-state="collapsed"]:not([data-sidebar-drag-state="expanded"])
+        div:has(> [data-chat-column][data-chat-column-maximized-away="false"])
+        > [data-preview-panel-mode="inline"]:not(
+          [data-workspace-unavailable="true"]
+        )[data-preview-panel-maximized="false"]
+        [data-right-panel-tabbar],
+      html[data-t3-panels-swapped="true"]
+        [data-sidebar-drag-state="collapsed"]
+        div:has(> [data-chat-column][data-chat-column-maximized-away="false"])
+        > [data-preview-panel-mode="inline"]:not(
+          [data-workspace-unavailable="true"]
+        )[data-preview-panel-maximized="false"]
+        [data-right-panel-tabbar] {
         padding-left: var(--workspace-titlebar-content-left) !important;
       }
-      html[data-t3-panels-swapped="true"] div:has(> [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"]) > [data-chat-column][data-chat-column-maximized-away="false"] [data-chat-header] {
+      html[data-t3-panels-swapped="true"]
+        div:has(
+          > [data-preview-panel-mode="inline"]:not(
+              [data-workspace-unavailable="true"]
+            )[data-preview-panel-maximized="false"]
+        )
+        > [data-chat-column][data-chat-column-maximized-away="false"]
+        [data-chat-header] {
         padding-left: 1rem !important;
       }
-      html[data-t3-panels-swapped="true"] div:has(> [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"]) > [data-chat-column][data-chat-column-maximized-away="false"] [data-chat-header] > [data-workspace-titlebar-controls] {
+      html[data-t3-panels-swapped="true"]
+        div:has(
+          > [data-preview-panel-mode="inline"]:not(
+              [data-workspace-unavailable="true"]
+            )[data-preview-panel-maximized="false"]
+        )
+        > [data-chat-column][data-chat-column-maximized-away="false"]
+        [data-chat-header]
+        > [data-workspace-titlebar-controls] {
         right: calc(var(--workspace-controls-right, 0.75rem) + 8rem) !important;
       }
-      html[data-t3-panels-swapped="true"] div:has(> [data-preview-panel-mode="inline"]:not([data-workspace-unavailable="true"])[data-preview-panel-maximized="false"]) > [data-chat-column][data-chat-column-maximized-away="false"] [data-chat-header] > div:last-child {
+      html[data-t3-panels-swapped="true"]
+        div:has(
+          > [data-preview-panel-mode="inline"]:not(
+              [data-workspace-unavailable="true"]
+            )[data-preview-panel-maximized="false"]
+        )
+        > [data-chat-column][data-chat-column-maximized-away="false"]
+        [data-chat-header]
+        > div:last-child {
         padding-right: 10.5rem !important;
       }
 
@@ -857,7 +926,10 @@
       }
 
       /* 7. Bot threads in native ChatView: keep T3 native user bubble untouched; give Bot replies the exact same native bubble geometry (rounded-2xl / p-3 / max-w-[80%]) with a distinct soft tinted surface */
-      [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"] {
+      [data-chat-column][data-w9-bot-thread="true"]
+        [data-timeline-row-kind="message"][data-message-role="assistant"]
+        > div
+        > [data-thread-find-text="true"] {
         width: fit-content;
         max-width: 80%;
         border-radius: 1rem;
@@ -867,17 +939,38 @@
         background-color: color-mix(in srgb, var(--primary) 9%, var(--background));
         color: var(--message-foreground, var(--foreground));
       }
-      html.dark [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"],
-      .dark [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"] {
+      html.dark
+        [data-chat-column][data-w9-bot-thread="true"]
+        [data-timeline-row-kind="message"][data-message-role="assistant"]
+        > div
+        > [data-thread-find-text="true"],
+      .dark
+        [data-chat-column][data-w9-bot-thread="true"]
+        [data-timeline-row-kind="message"][data-message-role="assistant"]
+        > div
+        > [data-thread-find-text="true"] {
         background-color: color-mix(in srgb, var(--primary) 16%, var(--background));
       }
-      [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"] .chat-markdown > :first-child {
+      [data-chat-column][data-w9-bot-thread="true"]
+        [data-timeline-row-kind="message"][data-message-role="assistant"]
+        > div
+        > [data-thread-find-text="true"]
+        .chat-markdown
+        > :first-child {
         margin-top: 0;
       }
-      [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"] .chat-markdown > :last-child {
+      [data-chat-column][data-w9-bot-thread="true"]
+        [data-timeline-row-kind="message"][data-message-role="assistant"]
+        > div
+        > [data-thread-find-text="true"]
+        .chat-markdown
+        > :last-child {
         margin-bottom: 0;
       }
-      [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"]:has([data-w9-bot-typing="true"]) {
+      [data-chat-column][data-w9-bot-thread="true"]
+        [data-timeline-row-kind="message"][data-message-role="assistant"]
+        > div
+        > [data-thread-find-text="true"]:has([data-w9-bot-typing="true"]) {
         padding: 0.75rem 0.9375rem;
         min-height: 2.5rem;
         display: inline-flex;
@@ -885,10 +978,16 @@
       }
       /* 7b. Subtle bubble entrance micro-animations, strictly scoped to Bot threads.
          User bubbles receive ONLY the entrance animation — never override native color, border, radius, padding or geometry. */
-      [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"] {
+      [data-chat-column][data-w9-bot-thread="true"]
+        [data-timeline-row-kind="message"][data-message-role="assistant"]
+        > div
+        > [data-thread-find-text="true"] {
         animation: w9-bot-bubble-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
       }
-      [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="user"] > div > [data-thread-find-text="true"] {
+      [data-chat-column][data-w9-bot-thread="true"]
+        [data-timeline-row-kind="message"][data-message-role="user"]
+        > div
+        > [data-thread-find-text="true"] {
         animation: w9-user-bubble-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
       }
       @keyframes w9-bot-bubble-in {
@@ -921,7 +1020,11 @@
         width: 0.4375rem;
         height: 0.4375rem;
         border-radius: 9999px;
-        background-color: color-mix(in srgb, var(--message-foreground, var(--foreground)) 52%, transparent);
+        background-color: color-mix(
+          in srgb,
+          var(--message-foreground, var(--foreground)) 52%,
+          transparent
+        );
         animation: w9-typing-bounce 1.25s infinite ease-in-out both;
       }
       .w9-typing-dots > span:nth-child(2) {
@@ -931,7 +1034,9 @@
         animation-delay: 0.32s;
       }
       @keyframes w9-typing-bounce {
-        0%, 80%, 100% {
+        0%,
+        80%,
+        100% {
           transform: translateY(0) scale(0.82);
           opacity: 0.38;
         }
@@ -945,8 +1050,14 @@
           animation: none;
           opacity: 0.65;
         }
-        [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="assistant"] > div > [data-thread-find-text="true"],
-        [data-chat-column][data-w9-bot-thread="true"] [data-timeline-row-kind="message"][data-message-role="user"] > div > [data-thread-find-text="true"] {
+        [data-chat-column][data-w9-bot-thread="true"]
+          [data-timeline-row-kind="message"][data-message-role="assistant"]
+          > div
+          > [data-thread-find-text="true"],
+        [data-chat-column][data-w9-bot-thread="true"]
+          [data-timeline-row-kind="message"][data-message-role="user"]
+          > div
+          > [data-thread-find-text="true"] {
           animation: none !important;
         }
       }
@@ -1031,7 +1142,8 @@
             if (swapped) btn.setAttribute("data-pressed", "");
             else btn.removeAttribute("data-pressed");
           });
-          if (forceSync || swappedChanged || keyChanged) scheduleLayoutSync(forceSync || swappedChanged);
+          if (forceSync || swappedChanged || keyChanged)
+            scheduleLayoutSync(forceSync || swappedChanged);
         };
         const syncCurrentThread = () => applyState(isCurrentSwapped());
         syncCurrentThread();
@@ -1056,7 +1168,9 @@
             const t = ev.target;
             if (
               t instanceof Element &&
-              t.matches('[data-preview-panel-mode="inline"], [data-slot^="sidebar"], [data-chat-column]')
+              t.matches(
+                '[data-preview-panel-mode="inline"], [data-slot^="sidebar"], [data-chat-column]',
+              )
             ) {
               syncSlotRects(false);
             }
@@ -1102,7 +1216,10 @@
             const target = rec.target;
             if (target instanceof Element) {
               if (target.closest(IGNORED_STREAMING_SEL)) continue;
-              if (target.matches(RELEVANT_SHELL_SEL) || target.closest("[data-workspace-titlebar-controls], [data-chat-header]")) {
+              if (
+                target.matches(RELEVANT_SHELL_SEL) ||
+                target.closest("[data-workspace-titlebar-controls], [data-chat-header]")
+              ) {
                 return true;
               }
             }

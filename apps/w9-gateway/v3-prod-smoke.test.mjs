@@ -1,25 +1,19 @@
-/**
- * Production v2.7 + v3 Runtime smooth-upgrade smoke tests.
- *
- * Verifies, against the real production `server.mjs`:
- *   1. Legacy v2.7 surface (version 2.7, subagentsEnabled, memoryReviewer, …) is intact
- *      and /health advertises the mounted v3 runtime.
- *   2. T3 Code Electron origins (`t3code://*`, `t3code-dev://*`), loopback origins
- *      (`http://localhost:*`, `http://127.0.0.1:*`) and Tailscale origins (`http://100.*:*`)
- *      pass v3 CORS preflight, regular requests and SSE, with the required headers.
- *   3. Malicious cross-site origins (`https://evil.example`) are still rejected on v3.
- *   4. v3 authority SQLite lands in the injected dataDir and survives a restart of
- *      createGatewayServer({ dataDir }) — rooms, tasks and approvals remain readable.
- *   5. The legacy incremental GET /api/bots/:botKey/messages endpoint serves mirrored
- *      messages with ETag / If-None-Match -> 304.
- *   6. server.close() tears down active v3 SSE streams + SQLite without hanging.
- */
-import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import test, { after } from "node:test";
+/* oxlint-disable t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
+/** Production v2.7 + v3 Runtime smooth-upgrade smoke tests. */
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+import * as NodeTest from "node:test";
+
+const assert = NodeAssert.default;
+const fs = NodeFSP;
+const os = NodeOS;
+const path = NodePath;
+const { DatabaseSync } = NodeSqlite;
+const test = NodeTest.default;
+const { after } = NodeTest;
 
 process.env.W9_DISABLE_PROACTIVE_LLM = "1";
 process.env.W9_DISABLE_BACKGROUND_LLM = "1";
@@ -38,7 +32,12 @@ after(async () => {
 });
 
 async function startServer(dataDir, extra = {}) {
-  const server = createGatewayServer({ dataDir, apiKey: "", enableMemoryReviewer: false, ...extra });
+  const server = createGatewayServer({
+    dataDir,
+    apiKey: "",
+    enableMemoryReviewer: false,
+    ...extra,
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   return { server, base: `http://127.0.0.1:${port}` };
@@ -64,11 +63,19 @@ function headerTokens(res, name) {
 }
 
 /** Minimal mock IncomingMessage for driving createV3Runtime().handleRequest(). */
-function mockReq({ method = "GET", url = "/", headers = {}, remoteAddress = "127.0.0.1", body = null } = {}) {
+function mockReq({
+  method = "GET",
+  url = "/",
+  headers = {},
+  remoteAddress = "127.0.0.1",
+  body = null,
+} = {}) {
   const req = {
     method,
     url,
-    headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [String(k).toLowerCase(), v])),
+    headers: Object.fromEntries(
+      Object.entries(headers).map(([k, v]) => [String(k).toLowerCase(), v]),
+    ),
     socket: { remoteAddress },
   };
   if (body !== null && body !== undefined) {
@@ -96,7 +103,8 @@ function mockRes() {
     },
     writeHead(status, headers = {}) {
       state.status = status;
-      for (const [k, v] of Object.entries(headers || {})) state.headers[String(k).toLowerCase()] = v;
+      for (const [k, v] of Object.entries(headers || {}))
+        state.headers[String(k).toLowerCase()] = v;
       this.headersSent = true;
     },
     end(chunk) {
@@ -162,32 +170,54 @@ test("v3 CORS accepts T3 Code Electron, loopback and Tailscale origins across pr
         headers: {
           Origin: origin,
           "Access-Control-Request-Method": "POST",
-          "Access-Control-Request-Headers": "content-type, authorization, last-event-id, if-none-match",
+          "Access-Control-Request-Headers":
+            "content-type, authorization, last-event-id, if-none-match",
         },
       });
       assert.equal(pre.status, 204, `preflight status for ${origin}`);
-      assert.equal(pre.headers.get("access-control-allow-origin"), origin, `preflight ACAO for ${origin}`);
+      assert.equal(
+        pre.headers.get("access-control-allow-origin"),
+        origin,
+        `preflight ACAO for ${origin}`,
+      );
       const allowMethods = headerTokens(pre, "access-control-allow-methods");
       for (const m of ["get", "post", "patch", "delete", "options"]) {
         assert.ok(allowMethods.includes(m), `allow-methods ${m} for ${origin}: ${allowMethods}`);
       }
       const allowHeaders = headerTokens(pre, "access-control-allow-headers");
       for (const hname of ["content-type", "authorization", "last-event-id", "if-none-match"]) {
-        assert.ok(allowHeaders.includes(hname), `allow-headers ${hname} for ${origin}: ${allowHeaders}`);
+        assert.ok(
+          allowHeaders.includes(hname),
+          `allow-headers ${hname} for ${origin}: ${allowHeaders}`,
+        );
       }
-      assert.ok(headerTokens(pre, "access-control-expose-headers").includes("etag"), `expose ETag for ${origin}`);
+      assert.ok(
+        headerTokens(pre, "access-control-expose-headers").includes("etag"),
+        `expose ETag for ${origin}`,
+      );
 
       // 2) GET /api/v3/kanban
       const kanban = await fetch(`${base}/api/v3/kanban`, { headers: { Origin: origin } });
       assert.equal(kanban.status, 200, `kanban status for ${origin}`);
-      assert.equal(kanban.headers.get("access-control-allow-origin"), origin, `kanban ACAO for ${origin}`);
-      assert.ok(headerTokens(kanban, "access-control-expose-headers").includes("etag"), `kanban expose ETag for ${origin}`);
+      assert.equal(
+        kanban.headers.get("access-control-allow-origin"),
+        origin,
+        `kanban ACAO for ${origin}`,
+      );
+      assert.ok(
+        headerTokens(kanban, "access-control-expose-headers").includes("etag"),
+        `kanban expose ETag for ${origin}`,
+      );
       await kanban.arrayBuffer();
 
       // 3) GET /api/v3/approvals
       const approvals = await fetch(`${base}/api/v3/approvals`, { headers: { Origin: origin } });
       assert.equal(approvals.status, 200, `approvals status for ${origin}`);
-      assert.equal(approvals.headers.get("access-control-allow-origin"), origin, `approvals ACAO for ${origin}`);
+      assert.equal(
+        approvals.headers.get("access-control-allow-origin"),
+        origin,
+        `approvals ACAO for ${origin}`,
+      );
       await approvals.arrayBuffer();
 
       // 4) GET /api/v3/approvals/stream (SSE) — check headers then cancel the body.
@@ -197,8 +227,16 @@ test("v3 CORS accepts T3 Code Electron, loopback and Tailscale origins across pr
         signal: ac.signal,
       });
       assert.equal(stream.status, 200, `approvals stream status for ${origin}`);
-      assert.match(String(stream.headers.get("content-type")), /text\/event-stream/, `stream content-type for ${origin}`);
-      assert.equal(stream.headers.get("access-control-allow-origin"), origin, `stream ACAO for ${origin}`);
+      assert.match(
+        String(stream.headers.get("content-type")),
+        /text\/event-stream/,
+        `stream content-type for ${origin}`,
+      );
+      assert.equal(
+        stream.headers.get("access-control-allow-origin"),
+        origin,
+        `stream ACAO for ${origin}`,
+      );
       ac.abort();
       try {
         await stream.body?.cancel();
@@ -243,11 +281,29 @@ test("v3 still rejects malicious cross-site origins with 403 and no CORS grant",
     // Explicit allowedOrigins passed to the runtime keeps merging with safe defaults,
     // and unrelated external origins stay forbidden.
     const { createV3Runtime } = await import("./v3/router.mjs");
-    const rt = createV3Runtime({ dbPath: ":memory:", allowedOrigins: ["https://trusted.example"], authMode: "permissive" });
+    const rt = createV3Runtime({
+      dbPath: ":memory:",
+      allowedOrigins: ["https://trusted.example"],
+      authMode: "permissive",
+    });
     try {
-      const res = { headers: {}, setHeader(k, v) { this.headers[k] = v; }, writeHead() {}, end() {} };
-      assert.equal(rt.security.applySecurityHeaders({ method: "POST", headers: { origin: evil } }, res).code, "ORIGIN_FORBIDDEN");
-      assert.equal(rt.security.checkOrigin({ method: "POST", headers: { origin: "https://trusted.example" } }).ok, true);
+      const res = {
+        headers: {},
+        setHeader(k, v) {
+          this.headers[k] = v;
+        },
+        writeHead() {},
+        end() {},
+      };
+      assert.equal(
+        rt.security.applySecurityHeaders({ method: "POST", headers: { origin: evil } }, res).code,
+        "ORIGIN_FORBIDDEN",
+      );
+      assert.equal(
+        rt.security.checkOrigin({ method: "POST", headers: { origin: "https://trusted.example" } })
+          .ok,
+        true,
+      );
     } finally {
       rt.close();
     }
@@ -303,17 +359,23 @@ test("v3 authority SQLite persists rooms, tasks and approvals across createGatew
     assert.ok(approvalId);
 
     // Incremental message mirror + ETag/304 on the legacy route.
-    const postMsg = await fetch(`${first.base}/api/bots/${encodeURIComponent("kckj:smoke")}/messages`, {
-      method: "POST",
-      headers: { Origin: "t3code://app", "Content-Type": "application/json" },
-      body: JSON.stringify({ id: "msg-smoke-1", role: "user", content: "hello v3 mirror" }),
-    });
+    const postMsg = await fetch(
+      `${first.base}/api/bots/${encodeURIComponent("kckj:smoke")}/messages`,
+      {
+        method: "POST",
+        headers: { Origin: "t3code://app", "Content-Type": "application/json" },
+        body: JSON.stringify({ id: "msg-smoke-1", role: "user", content: "hello v3 mirror" }),
+      },
+    );
     assert.equal(postMsg.status, 200);
     await postMsg.arrayBuffer();
 
-    const deltaRes = await fetch(`${first.base}/api/bots/${encodeURIComponent("kckj:smoke")}/messages?afterSeq=0`, {
-      headers: { Origin: "t3code://app" },
-    });
+    const deltaRes = await fetch(
+      `${first.base}/api/bots/${encodeURIComponent("kckj:smoke")}/messages?afterSeq=0`,
+      {
+        headers: { Origin: "t3code://app" },
+      },
+    );
     assert.equal(deltaRes.status, 200);
     assert.equal(deltaRes.headers.get("access-control-allow-origin"), "t3code://app");
     assert.ok(headerTokens(deltaRes, "access-control-expose-headers").includes("etag"));
@@ -322,7 +384,10 @@ test("v3 authority SQLite persists rooms, tasks and approvals across createGatew
     const delta = await deltaRes.json();
     const mirrored = delta.messages.find((m) => m.messageId === "msg-smoke-1");
     assert.ok(mirrored && mirrored.content === "hello v3 mirror");
-    const knownUpdatedAtMs = delta.messages.reduce((max, m) => Math.max(max, Number(m.updatedAtMs) || 0), 0);
+    const knownUpdatedAtMs = delta.messages.reduce(
+      (max, m) => Math.max(max, Number(m.updatedAtMs) || 0),
+      0,
+    );
 
     const notMod = await fetch(
       `${first.base}/api/bots/${encodeURIComponent("kckj:smoke")}/messages?afterSeq=${delta.nextSeq}&sinceUpdatedAtMs=${knownUpdatedAtMs}`,
@@ -351,23 +416,41 @@ test("v3 authority SQLite persists rooms, tasks and approvals across createGatew
   // Restart against the same dataDir: everything must still be readable.
   const second = await startServer(dataDir);
   try {
-    const rooms = await (await fetch(`${second.base}/api/v3/rooms`, { headers: { Origin: "t3code://app" } })).json();
-    assert.ok(rooms.rooms.some((r) => r.roomId === roomId), "room must survive restart");
+    const rooms = await (
+      await fetch(`${second.base}/api/v3/rooms`, { headers: { Origin: "t3code://app" } })
+    ).json();
+    assert.ok(
+      rooms.rooms.some((r) => r.roomId === roomId),
+      "room must survive restart",
+    );
 
-    const kanban = await (await fetch(`${second.base}/api/v3/kanban`, { headers: { Origin: "t3code://app" } })).json();
+    const kanban = await (
+      await fetch(`${second.base}/api/v3/kanban`, { headers: { Origin: "t3code://app" } })
+    ).json();
     const allTasks = JSON.stringify(kanban);
     assert.ok(allTasks.includes(taskId), "task must survive restart");
 
-    const approvals = await (await fetch(`${second.base}/api/v3/approvals`, { headers: { Origin: "t3code://app" } })).json();
-    assert.ok(approvals.approvals.some((a) => (a.approvalId ?? a.id) === approvalId), "approval must survive restart");
+    const approvals = await (
+      await fetch(`${second.base}/api/v3/approvals`, { headers: { Origin: "t3code://app" } })
+    ).json();
+    assert.ok(
+      approvals.approvals.some((a) => (a.approvalId ?? a.id) === approvalId),
+      "approval must survive restart",
+    );
 
     // Mirrored incremental messages also persist.
     const delta = await (
-      await fetch(`${second.base}/api/bots/${encodeURIComponent("kckj:smoke")}/messages?afterSeq=0`, {
-        headers: { Origin: "t3code://app" },
-      })
+      await fetch(
+        `${second.base}/api/bots/${encodeURIComponent("kckj:smoke")}/messages?afterSeq=0`,
+        {
+          headers: { Origin: "t3code://app" },
+        },
+      )
     ).json();
-    assert.ok(delta.messages.some((m) => m.messageId === "msg-smoke-1"), "mirrored message must survive restart");
+    assert.ok(
+      delta.messages.some((m) => m.messageId === "msg-smoke-1"),
+      "mirrored message must survive restart",
+    );
   } finally {
     await stopServer(second.server);
   }
@@ -526,7 +609,10 @@ test("POST /api/v3/auth/pair-code rejects anonymous non-loopback callers with 40
       method: "POST",
       url: "/api/v3/auth/pair-code",
       remoteAddress: remoteIp,
-      headers: { "content-type": "application/json", authorization: `Bearer ${workerPaired.json().token}` },
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${workerPaired.json().token}`,
+      },
       body: { role: "operator-ui" },
     });
     assert.equal(workerRemote.state.status, 403);
@@ -566,7 +652,9 @@ test("frozen task unfreeze loop: POST /api/v3/approvals → kanban pendingApprov
     try {
       db.exec("PRAGMA busy_timeout = 5000;");
       const updated = db
-        .prepare("UPDATE v3_tasks SET decision_status = 'frozen', stall_count = 3 WHERE task_id = ?")
+        .prepare(
+          "UPDATE v3_tasks SET decision_status = 'frozen', stall_count = 3 WHERE task_id = ?",
+        )
         .run(taskId);
       assert.equal(Number(updated.changes), 1);
     } finally {
@@ -608,19 +696,34 @@ test("frozen task unfreeze loop: POST /api/v3/approvals → kanban pendingApprov
       const kanbanPending = await (await fetch(`${base}${boardPath}`)).json();
       const pendingEntry = findTask(kanbanPending, taskId);
       assert.ok(pendingEntry, `task must appear on ${boardPath}`);
-      assert.equal(pendingEntry.task.pendingApprovalId, approvalId, `${boardPath} pendingApprovalId`);
-      assert.equal(pendingEntry.task.allowedApprovalId, null, `${boardPath} allowedApprovalId before decide`);
+      assert.equal(
+        pendingEntry.task.pendingApprovalId,
+        approvalId,
+        `${boardPath} pendingApprovalId`,
+      );
+      assert.equal(
+        pendingEntry.task.allowedApprovalId,
+        null,
+        `${boardPath} allowedApprovalId before decide`,
+      );
       // Existing fields remain intact.
       assert.equal(pendingEntry.task.decision_status, "frozen");
       assert.equal(pendingEntry.task.title, "frozen smoke task");
     }
 
     // 3) Approve the request.
-    const decideRes = await fetch(`${base}/api/v3/approvals/${encodeURIComponent(approvalId)}/decide`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ decision: "allow-once", resolvedBy: "operator-local", resolvedRole: "operator-ui" }),
-    });
+    const decideRes = await fetch(
+      `${base}/api/v3/approvals/${encodeURIComponent(approvalId)}/decide`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          decision: "allow-once",
+          resolvedBy: "operator-local",
+          resolvedRole: "operator-ui",
+        }),
+      },
+    );
     assert.equal(decideRes.status, 200);
     const decideBody = await decideRes.json();
     assert.equal(decideBody.outcome, "resolved");
@@ -654,7 +757,11 @@ test("frozen task unfreeze loop: POST /api/v3/approvals → kanban pendingApprov
     assert.notEqual(afterEntry.column, "archive");
     assert.equal(afterEntry.task.decision_status, "open");
     assert.equal(afterEntry.task.pendingApprovalId, null);
-    assert.equal(afterEntry.task.allowedApprovalId, null, "consumed approval must be cleared from the board");
+    assert.equal(
+      afterEntry.task.allowedApprovalId,
+      null,
+      "consumed approval must be cleared from the board",
+    );
   } finally {
     await stopServer(server);
   }
@@ -683,7 +790,9 @@ test("unfreeze approval gate: missing/expired/cross-task/consumed approvals are 
     const db = new DatabaseSync(dbPath);
     try {
       db.exec("PRAGMA busy_timeout = 5000;");
-      db.prepare("UPDATE v3_tasks SET decision_status = 'frozen', stall_count = 3 WHERE task_id = ?").run(taskId);
+      db.prepare(
+        "UPDATE v3_tasks SET decision_status = 'frozen', stall_count = 3 WHERE task_id = ?",
+      ).run(taskId);
     } finally {
       db.close();
     }
@@ -714,7 +823,11 @@ test("unfreeze approval gate: missing/expired/cross-task/consumed approvals are 
     });
     assert.equal(res.status, 200, `decide ${approvalId}`);
   };
-  const unfreeze = (taskId, approvalId, humanActor = { id: "operator-local", role: "operator-ui" }) =>
+  const unfreeze = (
+    taskId,
+    approvalId,
+    humanActor = { id: "operator-local", role: "operator-ui" },
+  ) =>
     fetch(`${base}/api/v3/tasks/${encodeURIComponent(taskId)}/unfreeze`, {
       method: "POST",
       headers,
@@ -727,7 +840,11 @@ test("unfreeze approval gate: missing/expired/cross-task/consumed approvals are 
     const bogus = await unfreeze("task-gate-missing", "apr_does_not_exist_anywhere");
     assert.equal(bogus.status, 404);
     assert.equal((await bogus.json()).code, "APPROVAL_NOT_FOUND");
-    assert.equal(findTask(await (await fetch(`${base}/api/v3/kanban`)).json(), "task-gate-missing").decision_status, "frozen");
+    assert.equal(
+      findTask(await (await fetch(`${base}/api/v3/kanban`)).json(), "task-gate-missing")
+        .decision_status,
+      "frozen",
+    );
 
     // 2) Expired approval → 409 APPROVAL_EXPIRED, task stays frozen.
     await createFrozenTask("task-gate-expired");
@@ -736,14 +853,21 @@ test("unfreeze approval gate: missing/expired/cross-task/consumed approvals are 
     const db = new DatabaseSync(dbPath);
     try {
       db.exec("PRAGMA busy_timeout = 5000;");
-      db.prepare("UPDATE approvals SET expires_at_ms = ? WHERE approval_id = ?").run(Date.now() - 5_000, expiredApproval);
+      db.prepare("UPDATE approvals SET expires_at_ms = ? WHERE approval_id = ?").run(
+        Date.now() - 5_000,
+        expiredApproval,
+      );
     } finally {
       db.close();
     }
     const expiredRes = await unfreeze("task-gate-expired", expiredApproval);
     assert.equal(expiredRes.status, 409);
     assert.equal((await expiredRes.json()).code, "APPROVAL_EXPIRED");
-    assert.equal(findTask(await (await fetch(`${base}/api/v3/kanban`)).json(), "task-gate-expired").decision_status, "frozen");
+    assert.equal(
+      findTask(await (await fetch(`${base}/api/v3/kanban`)).json(), "task-gate-expired")
+        .decision_status,
+      "frozen",
+    );
 
     // 3) Cross-task approval → 403 APPROVAL_TASK_MISMATCH; does not consume.
     await createFrozenTask("task-gate-a");
@@ -774,7 +898,11 @@ test("unfreeze approval gate: missing/expired/cross-task/consumed approvals are 
     // 5) Consumed approval must also not be reusable on another frozen task.
     const crossReuse = await unfreeze("task-gate-b", approvalA);
     assert.ok([403, 409].includes(crossReuse.status), `unexpected ${crossReuse.status}`);
-    assert.ok(["APPROVAL_TASK_MISMATCH", "APPROVAL_ALREADY_CONSUMED"].includes((await crossReuse.json()).code));
+    assert.ok(
+      ["APPROVAL_TASK_MISMATCH", "APPROVAL_ALREADY_CONSUMED"].includes(
+        (await crossReuse.json()).code,
+      ),
+    );
   } finally {
     await stopServer(server);
   }
@@ -842,11 +970,14 @@ test("W9_ALLOWED_ORIGINS='*' allows legal origins identically on legacy and v3 w
   const wild = await startServer(wildDir, { allowedOrigins: ["*"] });
   try {
     // Legacy write route with a foreign Origin is accepted when "*" is configured.
-    const legacyPost = await fetch(`${wild.base}/api/bots/${encodeURIComponent("kckj:origin")}/messages`, {
-      method: "POST",
-      headers: { Origin: partner, "Content-Type": "application/json" },
-      body: JSON.stringify({ id: "origin-legacy-1", role: "user", content: "hi" }),
-    });
+    const legacyPost = await fetch(
+      `${wild.base}/api/bots/${encodeURIComponent("kckj:origin")}/messages`,
+      {
+        method: "POST",
+        headers: { Origin: partner, "Content-Type": "application/json" },
+        body: JSON.stringify({ id: "origin-legacy-1", role: "user", content: "hi" }),
+      },
+    );
     assert.ok([200, 201].includes(legacyPost.status), `legacy POST status ${legacyPost.status}`);
     assert.equal(legacyPost.headers.get("access-control-allow-origin"), partner);
     assert.equal(legacyPost.headers.get("access-control-allow-credentials"), null);
@@ -878,11 +1009,14 @@ test("W9_ALLOWED_ORIGINS='*' allows legal origins identically on legacy and v3 w
   const strictDir = await makeDataDir("w9-v3-prod-origin-strict-");
   const strict = await startServer(strictDir);
   try {
-    const legacyDenied = await fetch(`${strict.base}/api/bots/${encodeURIComponent("kckj:origin")}/messages`, {
-      method: "POST",
-      headers: { Origin: partner, "Content-Type": "application/json" },
-      body: JSON.stringify({ id: "origin-legacy-2", role: "user", content: "hi" }),
-    });
+    const legacyDenied = await fetch(
+      `${strict.base}/api/bots/${encodeURIComponent("kckj:origin")}/messages`,
+      {
+        method: "POST",
+        headers: { Origin: partner, "Content-Type": "application/json" },
+        body: JSON.stringify({ id: "origin-legacy-2", role: "user", content: "hi" }),
+      },
+    );
     assert.equal(legacyDenied.status, 403);
     assert.equal(legacyDenied.headers.get("access-control-allow-origin"), null);
     await legacyDenied.arrayBuffer();
@@ -924,7 +1058,9 @@ test("unfreeze rejects an allowed approval of a different kind and keeps it off 
     const db = new DatabaseSync(dbPath);
     try {
       db.exec("PRAGMA busy_timeout = 5000;");
-      db.prepare("UPDATE v3_tasks SET decision_status = 'frozen', stall_count = 3 WHERE task_id = ?").run(taskId);
+      db.prepare(
+        "UPDATE v3_tasks SET decision_status = 'frozen', stall_count = 3 WHERE task_id = ?",
+      ).run(taskId);
     } finally {
       db.close();
     }
@@ -948,11 +1084,18 @@ test("unfreeze rejects an allowed approval of a different kind and keeps it off 
     const approvalId = approvalBody.approval?.approvalId ?? approvalBody.approvalId;
     assert.ok(approvalId);
 
-    const decideRes = await fetch(`${base}/api/v3/approvals/${encodeURIComponent(approvalId)}/decide`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ decision: "allow-once", resolvedBy: "operator-local", resolvedRole: "operator-ui" }),
-    });
+    const decideRes = await fetch(
+      `${base}/api/v3/approvals/${encodeURIComponent(approvalId)}/decide`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          decision: "allow-once",
+          resolvedBy: "operator-local",
+          resolvedRole: "operator-ui",
+        }),
+      },
+    );
     assert.equal(decideRes.status, 200);
 
     // Wrong-kind approval must not be advertised on the board.
@@ -967,7 +1110,10 @@ test("unfreeze rejects an allowed approval of a different kind and keeps it off 
     const unfreezeRes = await fetch(`${base}/api/v3/tasks/${encodeURIComponent(taskId)}/unfreeze`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ approvalId, humanActor: { id: "operator-local", role: "operator-ui" } }),
+      body: JSON.stringify({
+        approvalId,
+        humanActor: { id: "operator-local", role: "operator-ui" },
+      }),
     });
     assert.equal(unfreezeRes.status, 403);
     assert.equal((await unfreezeRes.json()).code, "APPROVAL_KIND_MISMATCH");
@@ -1019,7 +1165,9 @@ test("K3 smoke: room members auto-register on the real gateway, status exposes w
     assert.equal(memberJson.botRegistered, true);
     const bots = await (await fetch(`${base}/api/v3/bots`)).json();
     assert.ok(
-      bots.bots.some((b) => b.botId === "bot:smoke-captain" && b.name === "Captain" && b.status === "ready"),
+      bots.bots.some(
+        (b) => b.botId === "bot:smoke-captain" && b.name === "Captain" && b.status === "ready",
+      ),
       `auto-registered bot missing: ${JSON.stringify(bots)}`,
     );
 
@@ -1027,7 +1175,11 @@ test("K3 smoke: room members auto-register on the real gateway, status exposes w
     const msgRes = await fetch(`${base}/api/v3/rooms/smoke-k3-room/messages`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ senderType: "human", senderName: "Alice", content: "@Captain status?" }),
+      body: JSON.stringify({
+        senderType: "human",
+        senderName: "Alice",
+        content: "@Captain status?",
+      }),
     });
     assert.equal(msgRes.status, 201);
     const msgJson = await msgRes.json();
@@ -1037,7 +1189,9 @@ test("K3 smoke: room members auto-register on the real gateway, status exposes w
     assert.equal(typeof msgJson.executorActive, "boolean");
 
     // 4) DELETE clears the bot's incremental-sync messages and resets the delta cursor.
-    const cleared = await fetch(`${base}/api/v3/bots/bot%3Asmoke-captain/messages`, { method: "DELETE" });
+    const cleared = await fetch(`${base}/api/v3/bots/bot%3Asmoke-captain/messages`, {
+      method: "DELETE",
+    });
     assert.equal(cleared.status, 200);
     const clearedJson = await cleared.json();
     assert.equal(clearedJson.ok, true);
@@ -1067,15 +1221,26 @@ test("M2 smoke: real gateway supports room PATCH/DELETE, task create-with-assign
     assert.equal(status.counts.abnormalBots, 0);
 
     // 2) Room management: rename / replyPolicy / maxAgentHops via PATCH, archive + hard delete via DELETE.
-    const roomRes = await json("POST", "/api/v3/rooms", { roomId: "smoke-m2-room", title: "Before", maxAgentHops: 4 });
+    const roomRes = await json("POST", "/api/v3/rooms", {
+      roomId: "smoke-m2-room",
+      title: "Before",
+      maxAgentHops: 4,
+    });
     assert.equal(roomRes.status, 201);
-    const patched = await json("PATCH", "/api/v3/rooms/smoke-m2-room", { title: "After", replyPolicy: "leader", maxAgentHops: 2 });
+    const patched = await json("PATCH", "/api/v3/rooms/smoke-m2-room", {
+      title: "After",
+      replyPolicy: "leader",
+      maxAgentHops: 2,
+    });
     assert.equal(patched.status, 200);
     const patchedJson = await patched.json();
     assert.equal(patchedJson.room.title, "After");
     assert.equal(patchedJson.room.unmentionedPolicy, "leader");
     assert.equal(patchedJson.room.maxAgentHops, 2);
-    assert.equal((await json("PATCH", "/api/v3/rooms/smoke-m2-room", { replyPolicy: "bogus" })).status, 400);
+    assert.equal(
+      (await json("PATCH", "/api/v3/rooms/smoke-m2-room", { replyPolicy: "bogus" })).status,
+      400,
+    );
 
     const archived = await json("DELETE", "/api/v3/rooms/smoke-m2-room");
     assert.equal(archived.status, 200);
@@ -1083,7 +1248,11 @@ test("M2 smoke: real gateway supports room PATCH/DELETE, task create-with-assign
     assert.equal(archivedJson.archived, true);
     assert.equal(archivedJson.room.relayPaused, true);
     assert.equal(archivedJson.room.relayPauseReason, "archived");
-    assert.equal((await fetch(`${base}/api/v3/rooms/smoke-m2-room`)).status, 200, "archived room still readable");
+    assert.equal(
+      (await fetch(`${base}/api/v3/rooms/smoke-m2-room`)).status,
+      200,
+      "archived room still readable",
+    );
     const hardDeleted = await json("DELETE", "/api/v3/rooms/smoke-m2-room?hard=true");
     assert.equal(hardDeleted.status, 200);
     assert.equal((await hardDeleted.json()).deleted, true);
@@ -1101,8 +1270,13 @@ test("M2 smoke: real gateway supports room PATCH/DELETE, task create-with-assign
     const createdJson = await createdTask.json();
     assert.equal(createdJson.task.assignee, "bot:smoke-builder");
     assert.equal(createdJson.task.spec, "Smoke description");
-    const ready = await (await fetch(`${base}/api/v3/tasks/ready?assignee=bot%3Asmoke-builder`)).json();
-    assert.ok(ready.tasks.some((t) => t.task_id === "smoke-m2-task"), "initial assignee shows in ready tasks");
+    const ready = await (
+      await fetch(`${base}/api/v3/tasks/ready?assignee=bot%3Asmoke-builder`)
+    ).json();
+    assert.ok(
+      ready.tasks.some((t) => t.task_id === "smoke-m2-task"),
+      "initial assignee shows in ready tasks",
+    );
 
     const patchedTask = await json("PATCH", "/api/v3/tasks/smoke-m2-task", {
       title: "Ship M2 (edited)",
@@ -1128,28 +1302,35 @@ test("M2 smoke: real gateway supports room PATCH/DELETE, task create-with-assign
     assert.equal(deletedAgainJson.deleted, false);
     assert.equal(deletedAgainJson.alreadyTerminal, true);
     const kanban = await (await fetch(`${base}/api/v3/board/kanban`)).json();
-    assert.ok(kanban.archive.some((t) => t.task_id === "smoke-m2-task"), "archived task lands in the archive column");
+    assert.ok(
+      kanban.archive.some((t) => t.task_id === "smoke-m2-task"),
+      "archived task lands in the archive column",
+    );
 
     // 4) Dream retracts + proposalDecisions over HTTP with an inline plan.
     const ns = "private:bot:smoke-m2";
-    const remembered = await (await json("POST", "/api/v3/memory/remember", {
-      namespace: ns,
-      subject: "user",
-      predicate: "city",
-      value: "Shanghai",
-      factText: "用户住在上海",
-      sourceRef: "smoke:msg-1",
-    })).json();
+    const remembered = await (
+      await json("POST", "/api/v3/memory/remember", {
+        namespace: ns,
+        subject: "user",
+        predicate: "city",
+        value: "Shanghai",
+        factText: "用户住在上海",
+        sourceRef: "smoke:msg-1",
+      })
+    ).json();
     const factId = remembered.fact.id;
-    const proposed = await (await json("POST", "/api/v3/memory/proposals", {
-      namespace: ns,
-      branchId: "w1",
-      subject: "user",
-      predicate: "editor",
-      value: "vim",
-      factText: "用户使用 vim",
-      sourceRef: "smoke:w1:1",
-    })).json();
+    const proposed = await (
+      await json("POST", "/api/v3/memory/proposals", {
+        namespace: ns,
+        branchId: "w1",
+        subject: "user",
+        predicate: "editor",
+        value: "vim",
+        factText: "用户使用 vim",
+        sourceRef: "smoke:w1:1",
+      })
+    ).json();
     const proposalId = proposed.proposalId ?? proposed.id ?? proposed.proposal?.id;
     const dreamRes = await json("POST", "/api/v3/memory/dream", {
       botKey: "bot:smoke-m2",
@@ -1162,11 +1343,24 @@ test("M2 smoke: real gateway supports room PATCH/DELETE, task create-with-assign
     const dreamJson = await dreamRes.json();
     assert.equal(dreamJson.factsRetracted, 1);
     assert.equal(dreamJson.proposalsAccepted, 1);
-    const active = await (await fetch(`${base}/api/v3/memory/active?namespace=${encodeURIComponent(ns)}`)).json();
-    assert.ok(!active.facts.some((f) => f.factId === factId), "retracted fact removed from active memory");
-    assert.ok(active.facts.some((f) => f.predicate === "editor" && f.value === "vim"), "accepted proposal landed as a fact");
-    const proposals = await (await fetch(`${base}/api/v3/memory/proposals?namespace=${encodeURIComponent(ns)}`)).json();
-    assert.equal(proposals.proposals.find((p) => (p.proposalId ?? p.id) === proposalId).status, "accepted");
+    const active = await (
+      await fetch(`${base}/api/v3/memory/active?namespace=${encodeURIComponent(ns)}`)
+    ).json();
+    assert.ok(
+      !active.facts.some((f) => f.factId === factId),
+      "retracted fact removed from active memory",
+    );
+    assert.ok(
+      active.facts.some((f) => f.predicate === "editor" && f.value === "vim"),
+      "accepted proposal landed as a fact",
+    );
+    const proposals = await (
+      await fetch(`${base}/api/v3/memory/proposals?namespace=${encodeURIComponent(ns)}`)
+    ).json();
+    assert.equal(
+      proposals.proposals.find((p) => (p.proposalId ?? p.id) === proposalId).status,
+      "accepted",
+    );
   } finally {
     await stopServer(server);
     await fs.rm(dataDir, { recursive: true, force: true });

@@ -1,23 +1,19 @@
 #!/usr/bin/env node
-/**
- * Reproducible local mock micro-benchmark for P5 (TOOL CALL WINS):
- * Compares legacy unpooled/serial behavior (`W9_T3_MCP_POOL=0`) vs pooled/concurrent
- * behavior (`W9_T3_MCP_POOL=1`) using the real `createT3McpClient` and
- * `createGatewayServer().pollActiveDispatchedWorkersOnce()` against a local mock
- * Streamable HTTP MCP server with configurable per-request RTT.
- *
- * Usage:
- *   node apps/w9-gateway/benchmark-mcp-pool.mjs
- *   BENCH_RTT_MS=15 node apps/w9-gateway/benchmark-mcp-pool.mjs
- */
+/** Reproducible local mock micro-benchmark for P5 (TOOL CALL WINS): */
 
-import http from "node:http";
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { performance } from "node:perf_hooks";
+import * as NodeHttp from "node:http";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodePerfHooks from "node:perf_hooks";
 import { createT3McpClient } from "./autoSettle.mjs";
 import { createGatewayServer } from "./server.mjs";
+
+const http = NodeHttp;
+const fs = NodeFSP;
+const os = NodeOS;
+const path = NodePath;
+const { performance } = NodePerfHooks;
 
 const RTT_MS = Math.max(1, Number(process.env.BENCH_RTT_MS ?? 15));
 const WORKER_COUNT = 9;
@@ -58,7 +54,11 @@ function createMockMcpServer(rttMs) {
         JSON.stringify({
           jsonrpc: "2.0",
           id: body.id,
-          result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "mock-t3", version: "1.0" } },
+          result: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            serverInfo: { name: "mock-t3", version: "1.0" },
+          },
         }),
       );
       return;
@@ -124,7 +124,11 @@ function createMockMcpServer(rttMs) {
 async function benchRpcSeries(mcpUrl, pooled) {
   const prev = process.env.W9_T3_MCP_POOL;
   process.env.W9_T3_MCP_POOL = pooled ? "1" : "0";
-  const client = createT3McpClient({ mcpUrl, token: "bench-token", localEnvironmentId: "env-bench" });
+  const client = createT3McpClient({
+    mcpUrl,
+    token: "bench-token",
+    localEnvironmentId: "env-bench",
+  });
   try {
     // Cold-to-warm batch (RPC_CALLS sequential calls)
     const t0 = performance.now();
@@ -177,7 +181,14 @@ async function benchMultiWorkerPoll(mcpUrl, mock, pooled) {
           id: `msg-${i}`,
           role: "assistant",
           content: `Dispatched Worker ${i}`,
-          actions: [{ id: `act-${i}`, name: "dispatch_task", args: { title: `Worker ${i}` }, status: "pending" }],
+          actions: [
+            {
+              id: `act-${i}`,
+              name: "dispatch_task",
+              args: { title: `Worker ${i}` },
+              status: "pending",
+            },
+          ],
         }),
       });
       if (!addRes.ok) throw new Error(`add message failed: HTTP ${addRes.status}`);
@@ -259,17 +270,29 @@ try {
     simulatedRttMs: RTT_MS,
     rpcSeries: {
       callsPerPhase: RPC_CALLS,
-      before: { ...rpcBefore, totalHttpRequests: rpcBeforeCounts.httpRequests, initializeCalls: rpcBeforeCounts.initialize },
-      after: { ...rpcAfter, totalHttpRequests: rpcAfterCounts.httpRequests, initializeCalls: rpcAfterCounts.initialize },
+      before: {
+        ...rpcBefore,
+        totalHttpRequests: rpcBeforeCounts.httpRequests,
+        initializeCalls: rpcBeforeCounts.initialize,
+      },
+      after: {
+        ...rpcAfter,
+        totalHttpRequests: rpcAfterCounts.httpRequests,
+        initializeCalls: rpcAfterCounts.initialize,
+      },
       warmRpcSpeedupX: Number((rpcBefore.warmBatchMs / rpcAfter.warmBatchMs).toFixed(2)),
-      httpReductionX: Number((rpcBeforeCounts.httpRequests / rpcAfterCounts.httpRequests).toFixed(2)),
+      httpReductionX: Number(
+        (rpcBeforeCounts.httpRequests / rpcAfterCounts.httpRequests).toFixed(2),
+      ),
     },
     multiWorkerPoll: {
       before: pollBefore,
       after: pollAfter,
       coldTickSpeedupX: Number((pollBefore.coldTickMs / pollAfter.coldTickMs).toFixed(2)),
       warmTickSpeedupX: Number((pollBefore.avgWarmTickMs / pollAfter.avgWarmTickMs).toFixed(2)),
-      warmHttpReductionX: Number((pollBefore.warmHttpRequestsPerTick / pollAfter.warmHttpRequestsPerTick).toFixed(2)),
+      warmHttpReductionX: Number(
+        (pollBefore.warmHttpRequestsPerTick / pollAfter.warmHttpRequestsPerTick).toFixed(2),
+      ),
     },
   };
 

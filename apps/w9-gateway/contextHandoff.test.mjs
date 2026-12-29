@@ -1,5 +1,6 @@
-import test from "node:test";
-import assert from "node:assert/strict";
+/* oxlint-disable t3code/no-wall-clock-in-tests -- standalone node:test suite outside Effect/Vitest TestClock */
+import * as NodeTest from "node:test";
+import * as NodeAssert from "node:assert/strict";
 
 import {
   DEFAULT_RECENT_BUDGET_CHARS,
@@ -20,9 +21,8 @@ import {
   searchBotHistory,
 } from "./contextHandoff.mjs";
 
-// ---------------------------------------------------------------------------
-// Test helpers
-// ---------------------------------------------------------------------------
+const test = NodeTest.default;
+const assert = NodeAssert.default;
 
 function hasLoneSurrogate(s) {
   for (let i = 0; i < s.length; i++) {
@@ -54,10 +54,6 @@ function deepFreeze(obj) {
 const EMOJI = "😀";
 const RARE_CJK = "\u{20000}"; // CJK Unified Ideographs Extension B (surrogate pair)
 
-// ---------------------------------------------------------------------------
-// 1. Constants
-// ---------------------------------------------------------------------------
-
 test("frozen constants have the documented values", () => {
   assert.equal(DEFAULT_RECENT_BUDGET_CHARS, 22000);
   assert.equal(DEFAULT_OLDER_BUDGET_CHARS, 4000);
@@ -66,10 +62,6 @@ test("frozen constants have the documented values", () => {
   assert.equal(MAX_WORKER_DIGEST_ENTRY_CHARS, 600);
   assert.equal(MAX_WORKER_DIGEST_TOTAL_CHARS, 4500);
 });
-
-// ---------------------------------------------------------------------------
-// 2. safeSliceUtf16
-// ---------------------------------------------------------------------------
 
 test("safeSliceUtf16 slices plain ASCII and clamps out-of-range bounds", () => {
   assert.equal(safeSliceUtf16("abcdef", 1, 4), "bcd");
@@ -118,7 +110,11 @@ test("safeSliceUtf16 never produces lone surrogates for any boundary of surrogat
     for (let start = 0; start <= sample.length + 1; start++) {
       for (let end = start; end <= sample.length + 1; end++) {
         const out = safeSliceUtf16(sample, start, end);
-        assert.equal(hasLoneSurrogate(out), false, `lone surrogate for ${start}..${end} in ${sample}`);
+        assert.equal(
+          hasLoneSurrogate(out),
+          false,
+          `lone surrogate for ${start}..${end} in ${sample}`,
+        );
         assert.ok(out.length <= Math.max(0, Math.min(end, sample.length) - Math.max(start, 0)) + 1);
       }
     }
@@ -130,10 +126,6 @@ test("safeSliceUtf16 never produces lone surrogates for any boundary of surrogat
   assert.equal(safeSliceUtf16(`a${RARE_CJK}b`, 0, 2), "a");
   assert.equal(safeSliceUtf16(`a${RARE_CJK}b`, 0, 3), `a${RARE_CJK}`);
 });
-
-// ---------------------------------------------------------------------------
-// 3. historyExcerpt
-// ---------------------------------------------------------------------------
 
 test("historyExcerpt returns short text unchanged", () => {
   assert.equal(historyExcerpt("", 100), "");
@@ -203,9 +195,10 @@ test("historyExcerpt preserves ~62% head and ~38% tail around the plain omission
 test("historyExcerpt with msgId embeds a search_history hint that names the message id", () => {
   const text = "甲".repeat(1000);
   const out = historyExcerpt(text, 300, "msg_abc123");
-  const marker = '\n[... 已省略中间内容，可用 search_history 按消息 ID "msg_abc123" 检索全文 ...]\n';
+  const marker =
+    '\n[... 已省略中间内容，可用 search_history 按消息 ID "msg_abc123" 检索全文 ...]\n';
   assert.ok(out.includes(marker));
-  assert.ok(out.includes('search_history'));
+  assert.ok(out.includes("search_history"));
   assert.ok(out.includes('"msg_abc123"'));
   assert.ok(out.length <= 300);
   assert.ok(out.startsWith("甲"));
@@ -241,7 +234,9 @@ test("historyExcerpt handles emoji head/tail boundaries without dangling surroga
     const out = historyExcerpt(text, limit, "m1");
     assert.ok(out.length <= limit);
     assert.equal(hasLoneSurrogate(out), false);
-    const [head, tail] = out.split('\n[... 已省略中间内容，可用 search_history 按消息 ID "m1" 检索全文 ...]\n');
+    const [head, tail] = out.split(
+      '\n[... 已省略中间内容，可用 search_history 按消息 ID "m1" 检索全文 ...]\n',
+    );
     assert.ok(head.length > 0 && head.length % 2 === 0, `head length ${head.length} must be even`);
     assert.ok(tail.length > 0 && tail.length % 2 === 0, `tail length ${tail.length} must be even`);
     assert.equal(head, EMOJI.repeat(head.length / 2));
@@ -262,10 +257,6 @@ test("historyExcerpt degrades gracefully when the msgId marker alone exceeds a t
   assert.ok(tight.length <= marker.length + 2);
   assert.ok(tight.includes(marker));
 });
-
-// ---------------------------------------------------------------------------
-// 4. appendWorkerDigest & formatWorkerDigestsForPrompt
-// ---------------------------------------------------------------------------
 
 test("appendWorkerDigest is pure and does not mutate its inputs", () => {
   const existing = [
@@ -303,7 +294,11 @@ test("appendWorkerDigest is pure and does not mutate its inputs", () => {
   assert.equal(next[1].createdAt, "");
 
   // Handles non-array existing input
-  const fromNull = appendWorkerDigest(null, { workerTitle: "T", eventKind: "completed", summary: "S" });
+  const fromNull = appendWorkerDigest(null, {
+    workerTitle: "T",
+    eventKind: "completed",
+    summary: "S",
+  });
   assert.equal(fromNull.length, 1);
   // Invalid incoming entry returns only a normalized copy of existing
   const unchanged = appendWorkerDigest(existing, null);
@@ -329,7 +324,11 @@ test("appendWorkerDigest normalizes summary (single line, trimmed, capped at 600
   assert.match(digest.summary, /…\[省略 \d+ 字符\]…/);
   assert.equal(digest.summary.includes('按消息 ID "修复" 检索全文'), false); // no stray msgId hint
 
-  const short = appendWorkerDigest([], { workerTitle: "T", eventKind: "completed", summary: "  简短摘要  " });
+  const short = appendWorkerDigest([], {
+    workerTitle: "T",
+    eventKind: "completed",
+    summary: "  简短摘要  ",
+  });
   assert.equal(short[0].summary, "简短摘要");
   assert.equal(short[0].summary.includes("\n"), false);
 
@@ -338,23 +337,49 @@ test("appendWorkerDigest normalizes summary (single line, trimmed, capped at 600
   assert.equal(rendered.split("\n").length, 1);
   assert.ok(rendered.startsWith("- ["));
   assert.ok(rendered.includes("修复 登录：第一行 第二行 内容"));
-  assert.match(rendered, /…\[省略 \d+ 字符\]…/, "flattened head/tail omission marker stays on the bullet line");
+  assert.match(
+    rendered,
+    /…\[省略 \d+ 字符\]…/,
+    "flattened head/tail omission marker stays on the bullet line",
+  );
   // The tail of the summary survives (head + tail truncation, not a head-only cut).
   assert.ok(rendered.endsWith("内容"), "summary tail must survive on the bullet line");
 
   // Entries with neither title nor summary are rejected
-  const rejected = appendWorkerDigest([], { reportId: "r9", eventKind: "completed", summary: "   " });
+  const rejected = appendWorkerDigest([], {
+    reportId: "r9",
+    eventKind: "completed",
+    summary: "   ",
+  });
   assert.deepEqual(rejected, []);
 });
 
 test("appendWorkerDigest deduplicates by reportId, replacing the previous entry", () => {
   let list = [];
-  list = appendWorkerDigest(list, { reportId: "r1", workerTitle: "A", eventKind: "completed", summary: "第一次" });
-  list = appendWorkerDigest(list, { reportId: "r2", workerTitle: "B", eventKind: "completed", summary: "第二任务" });
-  list = appendWorkerDigest(list, { reportId: "r1", workerTitle: "A", eventKind: "failed", summary: "更新后的摘要" });
+  list = appendWorkerDigest(list, {
+    reportId: "r1",
+    workerTitle: "A",
+    eventKind: "completed",
+    summary: "第一次",
+  });
+  list = appendWorkerDigest(list, {
+    reportId: "r2",
+    workerTitle: "B",
+    eventKind: "completed",
+    summary: "第二任务",
+  });
+  list = appendWorkerDigest(list, {
+    reportId: "r1",
+    workerTitle: "A",
+    eventKind: "failed",
+    summary: "更新后的摘要",
+  });
 
   assert.equal(list.length, 2);
-  assert.deepEqual(list.map((d) => d.reportId), ["r2", "r1"]);
+  assert.deepEqual(
+    list.map((d) => d.reportId),
+    ["r2", "r1"],
+  );
   assert.equal(list[1].eventKind, "failed");
   assert.equal(list[1].summary, "更新后的摘要");
 
@@ -394,7 +419,10 @@ test("appendWorkerDigest trims oldest entries until total title+summary chars fi
     });
   }
   const total = list.reduce((sum, d) => sum + d.workerTitle.length + d.summary.length, 0);
-  assert.ok(total <= MAX_WORKER_DIGEST_TOTAL_CHARS, `total ${total} > ${MAX_WORKER_DIGEST_TOTAL_CHARS}`);
+  assert.ok(
+    total <= MAX_WORKER_DIGEST_TOTAL_CHARS,
+    `total ${total} > ${MAX_WORKER_DIGEST_TOTAL_CHARS}`,
+  );
   assert.ok(list.length >= 7 && list.length <= 8, `expected 7-8 entries, got ${list.length}`);
   // The newest entry is always retained and the oldest retained ones are the most recent
   assert.equal(list.at(-1).reportId, "r12");
@@ -448,11 +476,15 @@ test("formatWorkerDigestsForPrompt formats Chinese markdown bullets and handles 
 
   // Missing summary -> title only; missing title -> default label; nothing -> just tag
   assert.equal(
-    formatWorkerDigestsForPrompt([{ workerTitle: "仅标题", eventKind: "completed", createdAt: created }]),
+    formatWorkerDigestsForPrompt([
+      { workerTitle: "仅标题", eventKind: "completed", createdAt: created },
+    ]),
     "- [09:05 | 已完成] 仅标题",
   );
   assert.equal(
-    formatWorkerDigestsForPrompt([{ summary: "仅摘要", eventKind: "completed", createdAt: created }]),
+    formatWorkerDigestsForPrompt([
+      { summary: "仅摘要", eventKind: "completed", createdAt: created },
+    ]),
     "- [09:05 | 已完成] 后台任务：仅摘要",
   );
 
@@ -476,11 +508,10 @@ test("formatWorkerDigestsForPrompt formats Chinese markdown bullets and handles 
   assert.ok(charCount <= MAX_WORKER_DIGEST_TOTAL_CHARS + boundedLines.length * 40);
 });
 
-// ---------------------------------------------------------------------------
-// 5. buildBudgetedChatWindow
-// ---------------------------------------------------------------------------
-
-function makeMsg(i, { role = i % 2 === 0 ? "user" : "assistant", length = 1000, ch = "x", model } = {}) {
+function makeMsg(
+  i,
+  { role = i % 2 === 0 ? "user" : "assistant", length = 1000, ch = "x", model } = {},
+) {
   const base = Date.UTC(2026, 11, 24, 1, 0, i);
   return {
     id: `m${i}`,
@@ -503,15 +534,30 @@ test("buildBudgetedChatWindow handles empty and invalid input", () => {
   assert.deepEqual(buildBudgetedChatWindow(null).selectedMessages, []);
   assert.deepEqual(buildBudgetedChatWindow(undefined, null).stats.totalMessages, 0);
   // Invalid entries are ignored
-  const withGarbage = buildBudgetedChatWindow([null, 42, "x", { id: "a", role: "user", content: "hi" }]);
+  const withGarbage = buildBudgetedChatWindow([
+    null,
+    42,
+    "x",
+    { id: "a", role: "user", content: "hi" },
+  ]);
   assert.equal(withGarbage.stats.totalMessages, 1);
   assert.equal(withGarbage.selectedMessages[0].content, "hi");
 });
 
 test("buildBudgetedChatWindow keeps everything (chronological) when within budget", () => {
-  const messages = [makeMsg(0, { length: 10 }), makeMsg(1, { length: 20, model: "gpt-6.2-sol" }), makeMsg(2, { length: 30 })];
-  const res = buildBudgetedChatWindow(messages, { chosenModel: "gpt-6.2-sol", currentUserMsgId: "m2" });
-  assert.deepEqual(res.selectedMessages.map((m) => m.id), ["m0", "m1", "m2"]);
+  const messages = [
+    makeMsg(0, { length: 10 }),
+    makeMsg(1, { length: 20, model: "gpt-6.2-sol" }),
+    makeMsg(2, { length: 30 }),
+  ];
+  const res = buildBudgetedChatWindow(messages, {
+    chosenModel: "gpt-6.2-sol",
+    currentUserMsgId: "m2",
+  });
+  assert.deepEqual(
+    res.selectedMessages.map((m) => m.id),
+    ["m0", "m1", "m2"],
+  );
   assert.equal(res.olderContextBlock, "");
   assert.equal(res.switchedFromModel, null);
   assert.equal(res.handoffNotice, "");
@@ -554,7 +600,10 @@ test("buildBudgetedChatWindow enforces recentBudgetChars and compresses older me
 
   // Older block respects its budget and has the Chinese searchable header
   assert.ok(res.olderContextBlock.length > 0);
-  assert.ok(res.olderContextBlock.length <= 2000, `older block ${res.olderContextBlock.length} > 2000`);
+  assert.ok(
+    res.olderContextBlock.length <= 2000,
+    `older block ${res.olderContextBlock.length} > 2000`,
+  );
   const lines = res.olderContextBlock.split("\n");
   assert.ok(lines[0].includes("更早") && lines[0].includes("search_history"));
   assert.ok(lines[0].includes("摘要"));
@@ -579,7 +628,11 @@ test("buildBudgetedChatWindow enforces recentBudgetChars and compresses older me
   assert.equal(idOrder.at(-1), 24);
 
   // Time label matches the message's createdAt in local time
-  assert.ok(bodyLines.at(-1).startsWith(`[${localTime(messages[24].createdAt)} | user | id=m24] `.slice(0, 3)));
+  assert.ok(
+    bodyLines
+      .at(-1)
+      .startsWith(`[${localTime(messages[24].createdAt)} | user | id=m24] `.slice(0, 3)),
+  );
 });
 
 test("buildBudgetedChatWindow enforces maxRecentMessages", () => {
@@ -587,7 +640,10 @@ test("buildBudgetedChatWindow enforces maxRecentMessages", () => {
   const res = buildBudgetedChatWindow(messages, { currentUserMsgId: "m19", maxRecentMessages: 5 });
   assert.equal(res.stats.selectedCount, 5);
   assert.equal(res.stats.olderCount, 15);
-  assert.deepEqual(res.selectedMessages.map((m) => m.id), ["m15", "m16", "m17", "m18", "m19"]);
+  assert.deepEqual(
+    res.selectedMessages.map((m) => m.id),
+    ["m15", "m16", "m17", "m18", "m19"],
+  );
   assert.equal(res.stats.recentChars, 50);
   assert.ok(res.olderContextBlock.includes("id=m14"));
   assert.ok(res.olderContextBlock.includes("id=m0"));
@@ -638,7 +694,13 @@ test("buildBudgetedChatWindow keeps a current user message above maxSingleMessag
 test("buildBudgetedChatWindow falls back to the last user message when currentUserMsgId is missing or unknown", () => {
   const messages = [
     { id: "u1", role: "user", content: "first", createdAt: new Date().toISOString() },
-    { id: "a1", role: "assistant", content: "reply", createdAt: new Date().toISOString(), model: "gpt-6.2-sol" },
+    {
+      id: "a1",
+      role: "assistant",
+      content: "reply",
+      createdAt: new Date().toISOString(),
+      model: "gpt-6.2-sol",
+    },
     { id: "u2", role: "user", content: "second", createdAt: new Date().toISOString() },
   ];
   const implicit = buildBudgetedChatWindow(messages, { recentBudgetChars: 10 });
@@ -662,7 +724,10 @@ test("buildBudgetedChatWindow still includes the current user message when a new
     recentBudgetChars: 100,
     maxSingleMessageChars: 500,
   });
-  assert.deepEqual(res.selectedMessages.map((m) => m.id), ["cur", "m2"]);
+  assert.deepEqual(
+    res.selectedMessages.map((m) => m.id),
+    ["cur", "m2"],
+  );
   assert.equal(res.stats.selectedCount, 2);
   assert.equal(res.stats.olderCount, 1);
   assert.equal(res.stats.recentChars, 110);
@@ -685,7 +750,10 @@ test("buildBudgetedChatWindow honors maxRecentMessages when the current user mes
   });
   // 3 newest (m2, m3, m4) + current would be 4 -> oldest non-current (m2) is evicted
   assert.equal(res.stats.selectedCount, 3);
-  assert.deepEqual(res.selectedMessages.map((m) => m.id), ["cur", "m3", "m4"]);
+  assert.deepEqual(
+    res.selectedMessages.map((m) => m.id),
+    ["cur", "m3", "m4"],
+  );
   assert.equal(res.stats.recentChars, "current question".length + "c3".length + "d4".length);
   assert.equal(res.stats.olderCount, 2);
   assert.ok(res.olderContextBlock.includes("id=m1"));
@@ -716,7 +784,10 @@ test("buildBudgetedChatWindow truncates oversized historical messages and never 
     maxSingleMessageChars: 500,
   });
 
-  assert.deepEqual(res.selectedMessages.map((m) => m.id), ["m0", "big-1", "cur"]);
+  assert.deepEqual(
+    res.selectedMessages.map((m) => m.id),
+    ["m0", "big-1", "cur"],
+  );
   const truncated = res.selectedMessages[1];
   assert.ok(truncated.content.length <= 500);
   assert.ok(truncated.content.startsWith("开头-"));
@@ -734,7 +805,10 @@ test("buildBudgetedChatWindow truncates oversized historical messages and never 
   // Caller's stored messages are unchanged
   assert.equal(big.content, originalBigContent);
   assert.equal(big.content.length, originalBigContent.length);
-  assert.equal(res.stats.recentChars, "earlier".length + truncated.content.length + "latest question".length);
+  assert.equal(
+    res.stats.recentChars,
+    "earlier".length + truncated.content.length + "latest question".length,
+  );
 });
 
 test("buildBudgetedChatWindow handles olderBudgetChars of 0 or too small for the header", () => {
@@ -751,13 +825,18 @@ test("buildBudgetedChatWindow handles olderBudgetChars of 0 or too small for the
 });
 
 test("buildBudgetedChatWindow older block prioritizes newest older turns under a tight budget", () => {
-  const messages = Array.from({ length: 12 }, (_, i) => makeMsg(i, { length: 300, ch: String.fromCharCode(97 + i) }));
+  const messages = Array.from({ length: 12 }, (_, i) =>
+    makeMsg(i, { length: 300, ch: String.fromCharCode(97 + i) }),
+  );
   const res = buildBudgetedChatWindow(messages, {
     recentBudgetChars: 700, // selects m10, m11
     olderBudgetChars: 250,
     maxSingleMessageChars: 600,
   });
-  assert.deepEqual(res.selectedMessages.map((m) => m.id), ["m10", "m11"]);
+  assert.deepEqual(
+    res.selectedMessages.map((m) => m.id),
+    ["m10", "m11"],
+  );
   assert.ok(res.olderContextBlock.length <= 250);
   assert.ok(res.olderContextBlock.includes("id=m9"));
   assert.equal(res.olderContextBlock.includes("id=m0]"), false);
@@ -769,7 +848,13 @@ test("buildBudgetedChatWindow detects a cross-model switch and emits a neutral h
   const base = new Date().toISOString();
   const messages = [
     { id: "u1", role: "user", content: "解释一下网关", createdAt: base },
-    { id: "a1", role: "assistant", content: "好的，网关是……", createdAt: base, model: "gpt-6.2-sol" },
+    {
+      id: "a1",
+      role: "assistant",
+      content: "好的，网关是……",
+      createdAt: base,
+      model: "gpt-6.2-sol",
+    },
     { id: "u2", role: "user", content: "继续", createdAt: base },
   ];
   const res = buildBudgetedChatWindow(messages, {
@@ -811,7 +896,10 @@ test("buildBudgetedChatWindow model detection uses the latest assistant message 
     { id: "a4", role: "assistant", content: "blank model", createdAt: base, model: "   " },
     { id: "u1", role: "user", content: "next", createdAt: base },
   ];
-  const res = buildBudgetedChatWindow(messages, { chosenModel: "claude-sonnet-5-6", currentUserMsgId: "u1" });
+  const res = buildBudgetedChatWindow(messages, {
+    chosenModel: "claude-sonnet-5-6",
+    currentUserMsgId: "u1",
+  });
   assert.equal(res.switchedFromModel, "gpt-6.2-sol");
   assert.ok(res.handoffNotice.includes("gpt-6.2-sol"));
   assert.ok(res.handoffNotice.includes("claude-sonnet-5-6"));
@@ -833,9 +921,12 @@ test("buildBudgetedChatWindow model detection uses the latest assistant message 
   assert.equal(noChosen.handoffNotice, "");
 
   // No previous assistant model -> no switch
-  const fresh = buildBudgetedChatWindow([{ id: "u1", role: "user", content: "hi", createdAt: base }], {
-    chosenModel: "claude-sonnet-5-6",
-  });
+  const fresh = buildBudgetedChatWindow(
+    [{ id: "u1", role: "user", content: "hi", createdAt: base }],
+    {
+      chosenModel: "claude-sonnet-5-6",
+    },
+  );
   assert.equal(fresh.switchedFromModel, null);
   assert.equal(fresh.handoffNotice, "");
 });
@@ -861,10 +952,6 @@ test("buildBudgetedChatWindow switch detection survives older-window truncation"
   assert.equal(res.switchedFromModel, "gpt-6.2-sol");
   assert.ok(res.handoffNotice.includes("claude-sonnet-5-6"));
 });
-
-// ---------------------------------------------------------------------------
-// 6. searchBotHistory
-// ---------------------------------------------------------------------------
 
 function makeSearchHistory() {
   return [
@@ -900,11 +987,23 @@ function makeSearchHistory() {
 test("searchBotHistory returns empty results for empty query, empty id, or invalid input", () => {
   const history = makeSearchHistory();
   assert.deepEqual(searchBotHistory(history), { matches: [], totalMatched: 0 });
-  assert.deepEqual(searchBotHistory(history, { query: "", messageId: "" }), { matches: [], totalMatched: 0 });
-  assert.deepEqual(searchBotHistory(history, { query: "   \t\n " }), { matches: [], totalMatched: 0 });
-  assert.deepEqual(searchBotHistory(history, { query: "   ", messageId: "   " }), { matches: [], totalMatched: 0 });
+  assert.deepEqual(searchBotHistory(history, { query: "", messageId: "" }), {
+    matches: [],
+    totalMatched: 0,
+  });
+  assert.deepEqual(searchBotHistory(history, { query: "   \t\n " }), {
+    matches: [],
+    totalMatched: 0,
+  });
+  assert.deepEqual(searchBotHistory(history, { query: "   ", messageId: "   " }), {
+    matches: [],
+    totalMatched: 0,
+  });
   assert.deepEqual(searchBotHistory(null, { query: "gateway" }), { matches: [], totalMatched: 0 });
-  assert.deepEqual(searchBotHistory("not-an-array", { messageId: "m1" }), { matches: [], totalMatched: 0 });
+  assert.deepEqual(searchBotHistory("not-an-array", { messageId: "m1" }), {
+    matches: [],
+    totalMatched: 0,
+  });
   assert.deepEqual(searchBotHistory([], { query: "anything" }), { matches: [], totalMatched: 0 });
   assert.deepEqual(searchBotHistory(history, null), { matches: [], totalMatched: 0 });
   assert.deepEqual(searchBotHistory(history, { query: "   ", messageId: "missing" }), {
@@ -928,7 +1027,14 @@ test("searchBotHistory scores Chinese multi-keyword queries and counts all match
   assert.equal(res.matches[1].model, "");
   assert.equal(res.matches[1].createdAt, "2026-12-20T01:00:00.000Z");
   assert.equal(res.matches[1].excerpt, "请帮我检查跨模型交接的预算设置");
-  assert.deepEqual(Object.keys(res.matches[0]).sort(), ["createdAt", "excerpt", "id", "model", "role", "score"]);
+  assert.deepEqual(Object.keys(res.matches[0]).sort(), [
+    "createdAt",
+    "excerpt",
+    "id",
+    "model",
+    "role",
+    "score",
+  ]);
 
   // Limit truncates the returned list but totalMatched still reports everything
   const limited = searchBotHistory(history, { query: "跨模型交接 摘要", limit: 1 });
@@ -947,8 +1053,18 @@ test("searchBotHistory matches English words case-insensitively and rewards exac
   assert.equal(res.matches[0].excerpt, "已经分析 Gateway budget 和 handoff 参数");
 
   const phraseHistory = [
-    { id: "scattered", role: "assistant", content: "cross something model and handoff", createdAt: "2026-12-10T00:00:00.000Z" },
-    { id: "phrase", role: "assistant", content: "the cross model handoff path works", createdAt: "2026-12-01T00:00:00.000Z" },
+    {
+      id: "scattered",
+      role: "assistant",
+      content: "cross something model and handoff",
+      createdAt: "2026-12-10T00:00:00.000Z",
+    },
+    {
+      id: "phrase",
+      role: "assistant",
+      content: "the cross model handoff path works",
+      createdAt: "2026-12-01T00:00:00.000Z",
+    },
   ];
   const phraseRes = searchBotHistory(phraseHistory, { query: "Cross   Model Handoff" });
   assert.equal(phraseRes.totalMatched, 2);
@@ -960,8 +1076,18 @@ test("searchBotHistory matches English words case-insensitively and rewards exac
 
 test("searchBotHistory breaks score ties by recency", () => {
   const history = [
-    { id: "older-but-first", role: "assistant", content: "budget note", createdAt: "2026-12-01T00:00:00.000Z" },
-    { id: "newer-but-second", role: "assistant", content: "budget note", createdAt: "2026-12-10T00:00:00.000Z" },
+    {
+      id: "older-but-first",
+      role: "assistant",
+      content: "budget note",
+      createdAt: "2026-12-01T00:00:00.000Z",
+    },
+    {
+      id: "newer-but-second",
+      role: "assistant",
+      content: "budget note",
+      createdAt: "2026-12-10T00:00:00.000Z",
+    },
     { id: "no-created-at", role: "assistant", content: "budget note" },
   ];
   const res = searchBotHistory(history, { query: "budget" });
@@ -1001,10 +1127,13 @@ test("searchBotHistory clamps limit to [1, 20]", () => {
 
 test("searchBotHistory extracts a focused, bounded snippet around the first match", () => {
   const content = `${"A".repeat(1500)}目标关键词${"B".repeat(1500)}`;
-  const res = searchBotHistory([{ id: "focus", role: "assistant", content, createdAt: "2026-12-20T00:00:00.000Z" }], {
-    query: "目标关键词",
-    maxExcerptChars: 200,
-  });
+  const res = searchBotHistory(
+    [{ id: "focus", role: "assistant", content, createdAt: "2026-12-20T00:00:00.000Z" }],
+    {
+      query: "目标关键词",
+      maxExcerptChars: 200,
+    },
+  );
   assert.equal(res.matches.length, 1);
   const { excerpt } = res.matches[0];
   assert.ok(excerpt.length <= 200, `excerpt ${excerpt.length} > 200`);
@@ -1040,13 +1169,18 @@ test("searchBotHistory extracts a focused, bounded snippet around the first matc
   assert.ok(ee.length <= 120);
 
   // Short content is returned verbatim
-  const shortRes = searchBotHistory([{ id: "short", role: "user", content: "  short needle text  " }], { query: "needle" });
+  const shortRes = searchBotHistory(
+    [{ id: "short", role: "user", content: "  short needle text  " }],
+    { query: "needle" },
+  );
   assert.equal(shortRes.matches[0].excerpt, "  short needle text  ");
 });
 
 test("searchBotHistory snippets are surrogate-safe and bounded over emoji-heavy content", () => {
   const content = `${EMOJI.repeat(300)}KEYWORD${"😁".repeat(300)}`;
-  const history = [{ id: "emoji", role: "assistant", content, createdAt: "2026-12-20T00:00:00.000Z" }];
+  const history = [
+    { id: "emoji", role: "assistant", content, createdAt: "2026-12-20T00:00:00.000Z" },
+  ];
   for (const maxExcerptChars of [8, 9, 50, 51, 52, 120, 121, 333]) {
     const res = searchBotHistory(history, { query: "keyword", maxExcerptChars });
     assert.equal(res.matches.length, 1);
@@ -1089,10 +1223,11 @@ test("searchBotHistory applies the redact callback before matching and excerptin
   // Redaction is applied to the full content first, so a secret straddling a snippet
   // boundary can never leak partially into the excerpt.
   const boundaryContent = `${"x".repeat(90)} sk-supersecretvalue ${"x".repeat(400)}`;
-  const boundary = searchBotHistory(
-    [{ id: "edge", role: "assistant", content: boundaryContent }],
-    { query: "x", maxExcerptChars: 100, redact },
-  );
+  const boundary = searchBotHistory([{ id: "edge", role: "assistant", content: boundaryContent }], {
+    query: "x",
+    maxExcerptChars: 100,
+    redact,
+  });
   const excerpt = boundary.matches[0].excerpt;
   assert.equal(excerpt.includes("sk-"), false);
   assert.equal(excerpt.includes("super"), false);
@@ -1129,7 +1264,14 @@ test("searchBotHistory messageId lookup: exact match, full redacted content, 240
 
   const longContent = `${EMOJI.repeat(1600)}END`;
   const longRes = searchBotHistory(
-    [{ id: "big-msg", role: "assistant", content: longContent, createdAt: "2026-12-20T00:00:00.000Z" }],
+    [
+      {
+        id: "big-msg",
+        role: "assistant",
+        content: longContent,
+        createdAt: "2026-12-20T00:00:00.000Z",
+      },
+    ],
     { messageId: "big-msg" },
   );
   const excerpt = longRes.matches[0].excerpt;
@@ -1142,7 +1284,12 @@ test("searchBotHistory messageId lookup: exact match, full redacted content, 240
 
 test("searchBotHistory messageId fallback: unique substring matches, ambiguous or missing returns empty", () => {
   const history = [
-    { id: "msg_abc123_tail", role: "assistant", content: "唯一匹配", createdAt: "2026-12-20T00:00:00.000Z" },
+    {
+      id: "msg_abc123_tail",
+      role: "assistant",
+      content: "唯一匹配",
+      createdAt: "2026-12-20T00:00:00.000Z",
+    },
     { id: "msg_dup_1", role: "user", content: "dup one", createdAt: "2026-12-20T00:00:00.000Z" },
     { id: "msg_dup_2", role: "user", content: "dup two", createdAt: "2026-12-20T00:00:00.000Z" },
   ];
@@ -1166,9 +1313,15 @@ test("searchBotHistory messageId fallback: unique substring matches, ambiguous o
   assert.equal(exactWins.matches[0].excerpt, "exact");
 
   // Ambiguous substring -> no match
-  assert.deepEqual(searchBotHistory(history, { messageId: "msg_dup" }), { matches: [], totalMatched: 0 });
+  assert.deepEqual(searchBotHistory(history, { messageId: "msg_dup" }), {
+    matches: [],
+    totalMatched: 0,
+  });
   // Unknown id -> no match
-  assert.deepEqual(searchBotHistory(history, { messageId: "zzz" }), { matches: [], totalMatched: 0 });
+  assert.deepEqual(searchBotHistory(history, { messageId: "zzz" }), {
+    matches: [],
+    totalMatched: 0,
+  });
 });
 
 test("searchBotHistory does not mutate stored messages and tolerates non-string content", () => {
@@ -1187,10 +1340,6 @@ test("searchBotHistory does not mutate stored messages and tolerates non-string 
   assert.equal(win.stats.totalMessages, 2);
   assert.equal(win.selectedMessages[1].content, "");
 });
-
-// ---------------------------------------------------------------------------
-// 7. headTailExcerpt — head/tail truncation with an explicit omission count
-// ---------------------------------------------------------------------------
 
 test("headTailExcerpt returns short text unchanged and handles invalid limits", () => {
   assert.equal(headTailExcerpt("", 100), "");
@@ -1222,8 +1371,14 @@ test("headTailExcerpt keeps ~60-65% head and ~35-40% tail and reports the exact 
     const visible = head.length + tail.length;
     const headRatio = head.length / visible;
     const tailRatio = tail.length / visible;
-    assert.ok(headRatio >= 0.6 && headRatio <= 0.66, `head ratio ${headRatio} out of 60-65% window (limit ${limit})`);
-    assert.ok(tailRatio >= 0.34 && tailRatio <= 0.41, `tail ratio ${tailRatio} out of 35-40% window (limit ${limit})`);
+    assert.ok(
+      headRatio >= 0.6 && headRatio <= 0.66,
+      `head ratio ${headRatio} out of 60-65% window (limit ${limit})`,
+    );
+    assert.ok(
+      tailRatio >= 0.34 && tailRatio <= 0.41,
+      `tail ratio ${tailRatio} out of 35-40% window (limit ${limit})`,
+    );
   }
 });
 
@@ -1273,7 +1428,13 @@ test("buildBudgetedChatWindow truncates oversized messages head+tail so the tail
   const stack = "TypeError: boom at foo.mjs:1:1\n    at bar.mjs:2:2";
   const content = `开头说明-${"中间日志".repeat(600)}\n${stack}`;
   const messages = [
-    { id: "log-1", role: "assistant", content, createdAt: new Date().toISOString(), model: "gpt-6.2-sol" },
+    {
+      id: "log-1",
+      role: "assistant",
+      content,
+      createdAt: new Date().toISOString(),
+      model: "gpt-6.2-sol",
+    },
     { id: "cur", role: "user", content: "继续", createdAt: new Date().toISOString() },
   ];
   const res = buildBudgetedChatWindow(messages, {
@@ -1285,7 +1446,10 @@ test("buildBudgetedChatWindow truncates oversized messages head+tail so the tail
   assert.ok(truncated.content.length <= 400);
   assert.ok(truncated.content.startsWith("开头说明-"));
   assert.ok(truncated.content.endsWith(stack), "error stack tail must be preserved");
-  assert.match(truncated.content, /…\[省略 \d+ 字符，可用 search_history 按消息 ID "log-1" 检索全文\]…/);
+  assert.match(
+    truncated.content,
+    /…\[省略 \d+ 字符，可用 search_history 按消息 ID "log-1" 检索全文\]…/,
+  );
   assert.equal(hasLoneSurrogate(truncated.content), false);
   assert.equal(messages[0].content, content, "input must not be mutated");
 
@@ -1304,7 +1468,12 @@ test("buildBudgetedChatWindow truncates oversized messages head+tail so the tail
 
 test("buildBudgetedChatWindow older block excerpts keep the tail and stay within budget", () => {
   const messages = [
-    { id: "m0", role: "assistant", content: `早期结论-${"过".repeat(3000)}-最终结论OK`, createdAt: new Date().toISOString() },
+    {
+      id: "m0",
+      role: "assistant",
+      content: `早期结论-${"过".repeat(3000)}-最终结论OK`,
+      createdAt: new Date().toISOString(),
+    },
     { id: "m1", role: "user", content: "q".repeat(50), createdAt: new Date().toISOString() },
   ];
   const res = buildBudgetedChatWindow(messages, {
@@ -1319,27 +1488,46 @@ test("buildBudgetedChatWindow older block excerpts keep the tail and stay within
   assert.equal(res.stats.olderChars, res.olderContextBlock.length);
 });
 
-// ---------------------------------------------------------------------------
-// 8. Pinned State — durable constraints / open work / decisions / paths & IDs
-// ---------------------------------------------------------------------------
-
 test("extractPinnedState extracts constraints, open work, decisions, paths/IDs and conclusions", () => {
   const messages = [
-    { id: "u1", role: "user", content: "记住：必须保持所有既有导出向后兼容，不要修改 server.mjs", createdAt: "2026-12-24T01:00:00.000Z" },
+    {
+      id: "u1",
+      role: "user",
+      content: "记住：必须保持所有既有导出向后兼容，不要修改 server.mjs",
+      createdAt: "2026-12-24T01:00:00.000Z",
+    },
     {
       id: "a1",
       role: "assistant",
-      content: "决定采用 headTailExcerpt 作为统一截断策略，文件在 /workspace/w9bots/gateway/contextHandoff.mjs",
+      content:
+        "决定采用 headTailExcerpt 作为统一截断策略，文件在 /workspace/w9bots/gateway/contextHandoff.mjs",
       createdAt: "2026-12-24T01:01:00.000Z",
       model: "gpt-6.2-sol",
     },
-    { id: "w1", role: "event", status: "dispatched", content: "后台任务：迁移 sharedData.mjs 文件锁 (threadId=t-1234)", createdAt: "2026-12-24T01:02:00.000Z" },
-    { id: "t1", role: "tool", content: "测试通过 91 项，日志见 /tmp/w9-run.log", createdAt: "2026-12-24T01:03:00.000Z" },
+    {
+      id: "w1",
+      role: "event",
+      status: "dispatched",
+      content: "后台任务：迁移 sharedData.mjs 文件锁 (threadId=t-1234)",
+      createdAt: "2026-12-24T01:02:00.000Z",
+    },
+    {
+      id: "t1",
+      role: "tool",
+      content: "测试通过 91 项，日志见 /tmp/w9-run.log",
+      createdAt: "2026-12-24T01:03:00.000Z",
+    },
     { id: "u2", role: "user", content: "你好", createdAt: "2026-12-24T01:04:00.000Z" },
   ];
   const state = extractPinnedState(messages);
-  assert.ok(state.constraints.some((x) => x.id === "u1" && x.summary.includes("必须保持所有既有导出向后兼容")));
-  assert.ok(state.keyDecisions.some((x) => x.id === "a1" && x.summary.includes("决定采用 headTailExcerpt")));
+  assert.ok(
+    state.constraints.some(
+      (x) => x.id === "u1" && x.summary.includes("必须保持所有既有导出向后兼容"),
+    ),
+  );
+  assert.ok(
+    state.keyDecisions.some((x) => x.id === "a1" && x.summary.includes("决定采用 headTailExcerpt")),
+  );
   assert.ok(state.pendingActions.some((x) => x.id === "w1" && x.status === "dispatched"));
   assert.ok(state.recentConclusions.some((x) => x.id === "t1"));
   assert.ok(state.paths.includes("/workspace/w9bots/gateway/contextHandoff.mjs"));
@@ -1358,8 +1546,17 @@ test("extractPinnedState extracts constraints, open work, decisions, paths/IDs a
 
 test("extractPinnedState recognizes TODO-style open work and deduplicates references", () => {
   const messages = [
-    { id: "a1", role: "assistant", content: "TODO: 还需要补充 reportOutbox.test.mjs 的锁测试，环境 environmentId=env-demo-client" },
-    { id: "a2", role: "assistant", content: "再次提到 reportOutbox.test.mjs 与 environmentId=env-demo-client" },
+    {
+      id: "a1",
+      role: "assistant",
+      content:
+        "TODO: 还需要补充 reportOutbox.test.mjs 的锁测试，环境 environmentId=env-demo-client",
+    },
+    {
+      id: "a2",
+      role: "assistant",
+      content: "再次提到 reportOutbox.test.mjs 与 environmentId=env-demo-client",
+    },
   ];
   const state = extractPinnedState(messages);
   assert.ok(state.pendingActions.some((x) => x.id === "a1"));
@@ -1375,8 +1572,13 @@ test("formatPinnedState enforces the character budget and handles empty state", 
 
   const big = {
     constraints: Array.from({ length: 8 }, (_, i) => ({ summary: `约束${i}-` + "甲".repeat(400) })),
-    pendingActions: Array.from({ length: 8 }, (_, i) => ({ status: "attention", summary: `待办${i}-` + "乙".repeat(400) })),
-    keyDecisions: Array.from({ length: 8 }, (_, i) => ({ summary: `决策${i}-` + "丙".repeat(400) })),
+    pendingActions: Array.from({ length: 8 }, (_, i) => ({
+      status: "attention",
+      summary: `待办${i}-` + "乙".repeat(400),
+    })),
+    keyDecisions: Array.from({ length: 8 }, (_, i) => ({
+      summary: `决策${i}-` + "丙".repeat(400),
+    })),
     recentConclusions: [{ summary: "结论尾标" }],
     paths: ["/tmp/a.mjs"],
     ids: ["threadId=t-9"],
@@ -1395,19 +1597,28 @@ test("formatPinnedState enforces the character budget and handles empty state", 
 
 test("extractPinnedState keeps the tail of very long constraints and conclusions", () => {
   const longContent = "必须保留尾部结论 " + "甲".repeat(5000) + " 末尾标记";
-  const state = extractPinnedState([{ id: "u1", role: "user", content: longContent, createdAt: "2026-12-24T01:00:00.000Z" }]);
+  const state = extractPinnedState([
+    { id: "u1", role: "user", content: longContent, createdAt: "2026-12-24T01:00:00.000Z" },
+  ]);
   assert.equal(state.constraints.length, 1);
   assert.ok(state.constraints[0].summary.length <= 360);
   assert.ok(state.constraints[0].summary.startsWith("必须保留尾部结论"));
-  assert.ok(state.constraints[0].summary.includes("末尾标记"), "tail of a long constraint must survive");
+  assert.ok(
+    state.constraints[0].summary.includes("末尾标记"),
+    "tail of a long constraint must survive",
+  );
   assert.match(state.constraints[0].summary, /…\[省略 \d+ 字符\]…/);
-  const tight = extractPinnedState([{ id: "u1", role: "user", content: longContent }], { maxChars: 300 });
+  const tight = extractPinnedState([{ id: "u1", role: "user", content: longContent }], {
+    maxChars: 300,
+  });
   assert.ok(tight.text.length <= 300);
   assert.ok(tight.text.includes("末尾标记"), "tail survives the pinned block budget squeeze");
 });
 
 test("extractPinnedConversationState remains a backwards-compatible alias", () => {
-  const messages = [{ id: "u1", role: "user", content: "必须保持兼容", createdAt: "2026-12-24T01:00:00.000Z" }];
+  const messages = [
+    { id: "u1", role: "user", content: "必须保持兼容", createdAt: "2026-12-24T01:00:00.000Z" },
+  ];
   const alias = extractPinnedConversationState(messages);
   const direct = extractPinnedState(messages);
   assert.deepEqual(alias, direct);
@@ -1423,7 +1634,8 @@ test("buildBudgetedChatWindow pins durable constraints, paths and IDs inside old
     {
       id: "u1",
       role: "user",
-      content: "规则：禁止修改 server.mjs，必须保留所有导出。关键文件 /workspace/w9bots/gateway/sharedData.mjs",
+      content:
+        "规则：禁止修改 server.mjs，必须保留所有导出。关键文件 /workspace/w9bots/gateway/sharedData.mjs",
       createdAt: new Date(base).toISOString(),
     },
     ...Array.from({ length: 6 }, (_, i) => ({
@@ -1442,7 +1654,10 @@ test("buildBudgetedChatWindow pins durable constraints, paths and IDs inside old
   });
   assert.equal(res.selectedMessages.at(-1).id, "cur");
   assert.ok(res.stats.olderCount >= 7);
-  assert.ok(res.olderContextBlock.length <= 1200, `older block ${res.olderContextBlock.length} > 1200`);
+  assert.ok(
+    res.olderContextBlock.length <= 1200,
+    `older block ${res.olderContextBlock.length} > 1200`,
+  );
   assert.ok(res.olderContextBlock.includes("【Pinned State / 固定约束】"));
   assert.ok(res.olderContextBlock.includes("禁止修改 server.mjs"));
   assert.ok(res.olderContextBlock.includes("sharedData.mjs"));
@@ -1467,17 +1682,21 @@ test("buildBudgetedChatWindow never emits a pinned block when the older budget i
     { id: "m1", role: "assistant", content: "a".repeat(500), createdAt: new Date().toISOString() },
     { id: "cur", role: "user", content: "继续", createdAt: new Date().toISOString() },
   ];
-  const zero = buildBudgetedChatWindow(messages, { currentUserMsgId: "cur", recentBudgetChars: 100, olderBudgetChars: 0 });
+  const zero = buildBudgetedChatWindow(messages, {
+    currentUserMsgId: "cur",
+    recentBudgetChars: 100,
+    olderBudgetChars: 0,
+  });
   assert.equal(zero.olderContextBlock, "");
-  const tiny = buildBudgetedChatWindow(messages, { currentUserMsgId: "cur", recentBudgetChars: 100, olderBudgetChars: 200 });
+  const tiny = buildBudgetedChatWindow(messages, {
+    currentUserMsgId: "cur",
+    recentBudgetChars: 100,
+    olderBudgetChars: 200,
+  });
   assert.ok(tiny.olderContextBlock.length <= 200);
   assert.equal(tiny.olderContextBlock.includes("【Pinned State / 固定约束】"), false);
   assert.ok(tiny.olderContextBlock.includes("id=u0") || tiny.olderContextBlock.includes("id=m1"));
 });
-
-// ---------------------------------------------------------------------------
-// Wave 2 / Slice W2 — older context block truncation near the 400-char window
-// ---------------------------------------------------------------------------
 
 test("W2 buildOlderContextBlock truncates within small remaining budgets without dropping older context prematurely", () => {
   const messages = [];
@@ -1485,13 +1704,16 @@ test("W2 buildOlderContextBlock truncates within small remaining budgets without
     messages.push({
       id: `m${i}`,
       role: i % 2 === 0 ? "user" : "assistant",
-      content: i === 6
-        ? `LONG-${i} ` + "x".repeat(900) + ` TAIL-${i}`
-        : `short older message ${i}`,
+      content: i === 6 ? `LONG-${i} ` + "x".repeat(900) + ` TAIL-${i}` : `short older message ${i}`,
       createdAt: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(),
     });
   }
-  messages.push({ id: "cur", role: "user", content: "latest question", createdAt: new Date(Date.UTC(2026, 0, 1, 1)).toISOString() });
+  messages.push({
+    id: "cur",
+    role: "user",
+    content: "latest question",
+    createdAt: new Date(Date.UTC(2026, 0, 1, 1)).toISOString(),
+  });
 
   for (const olderBudgetChars of [300, 420, 500, 760]) {
     const res = buildBudgetedChatWindow(messages, {
@@ -1500,12 +1722,22 @@ test("W2 buildOlderContextBlock truncates within small remaining budgets without
       olderBudgetChars,
       maxRecentMessages: 1,
     });
-    assert.ok(res.olderContextBlock.length <= olderBudgetChars, `budget ${olderBudgetChars}: ${res.olderContextBlock.length}`);
+    assert.ok(
+      res.olderContextBlock.length <= olderBudgetChars,
+      `budget ${olderBudgetChars}: ${res.olderContextBlock.length}`,
+    );
     assert.equal(res.stats.olderChars, res.olderContextBlock.length);
-    assert.ok(res.olderContextBlock.includes("id=m6"), `budget ${olderBudgetChars} should include truncated newest older item`);
+    assert.ok(
+      res.olderContextBlock.includes("id=m6"),
+      `budget ${olderBudgetChars} should include truncated newest older item`,
+    );
     assert.match(res.olderContextBlock, /id=m6\]/, "prefix with message id remains searchable");
     if (olderBudgetChars >= 420) {
-      assert.ok(res.olderContextBlock.includes("TAIL-6") || res.olderContextBlock.includes("…") || res.olderContextBlock.includes("省略"));
+      assert.ok(
+        res.olderContextBlock.includes("TAIL-6") ||
+          res.olderContextBlock.includes("…") ||
+          res.olderContextBlock.includes("省略"),
+      );
     }
     // Every rendered older line must respect the per-line budget and no line may exceed total budget.
     for (const line of res.olderContextBlock.split("\n").slice(1)) {

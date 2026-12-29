@@ -1,5 +1,6 @@
-import assert from "node:assert/strict";
-import { describe, it, beforeEach } from "node:test";
+/* oxlint-disable t3code/no-untranslated-copy, t3code/no-real-time-wait-in-tests -- W9 Chinese copy and standalone node:test SSE timeout guards */
+import * as NodeAssert from "node:assert/strict";
+import * as NodeTest from "node:test";
 
 import {
   V3GatewayError,
@@ -31,6 +32,9 @@ import {
   unfreezeV3Task,
   updateV3RoomMemory,
 } from "./v3Client.ts";
+
+const assert = NodeAssert.default;
+const { describe, it, beforeEach } = NodeTest;
 
 function makeSseResponse(chunks, { status = 200, errorAfterChunks = null } = {}) {
   const encoder = new TextEncoder();
@@ -117,11 +121,7 @@ describe("1. Happy Eyeballs parallel gateway racing (raceFastestGatewayUrl)", ()
     };
 
     const winner = await raceFastestGatewayUrl(
-      [
-        "http://slow.local:8319/",
-        "http://dead.local:8319",
-        "http://fast.local:8319///",
-      ],
+      ["http://slow.local:8319/", "http://dead.local:8319", "http://fast.local:8319///"],
       { fetchImpl: mockFetch, timeoutMs: 1000 },
     );
 
@@ -142,7 +142,11 @@ describe("1. Happy Eyeballs parallel gateway racing (raceFastestGatewayUrl)", ()
   it("rejects with V3GatewayError when all candidates fail or time out", async () => {
     const mockFetch = async () => new Response("down", { status: 503 });
     await assert.rejects(
-      () => raceFastestGatewayUrl(["http://a.local:8319", "http://b.local:8319"], { fetchImpl: mockFetch, timeoutMs: 100 }),
+      () =>
+        raceFastestGatewayUrl(["http://a.local:8319", "http://b.local:8319"], {
+          fetchImpl: mockFetch,
+          timeoutMs: 100,
+        }),
       (err) => err instanceof V3GatewayError && err.code === "GATEWAY_UNREACHABLE",
     );
   });
@@ -204,7 +208,11 @@ describe("2. SWR 0ms cache & incremental delta/304 merging (createBotSwrCache + 
     cache.set("bot-beta", { data: { botKey: "bot-beta", messages: [] }, etag: null, latestSeq: 0 });
     // Touch bot-alpha so bot-beta becomes least recently used
     assert.ok(cache.get("bot-alpha"));
-    cache.set("bot-gamma", { data: { botKey: "bot-gamma", messages: [] }, etag: null, latestSeq: 0 });
+    cache.set("bot-gamma", {
+      data: { botKey: "bot-gamma", messages: [] },
+      etag: null,
+      latestSeq: 0,
+    });
     assert.equal(cache.has("bot-alpha"), true);
     assert.equal(cache.has("bot-beta"), false, "Least recently used entry should be evicted");
     assert.equal(cache.has("bot-gamma"), true);
@@ -222,7 +230,10 @@ describe("2. SWR 0ms cache & incremental delta/304 merging (createBotSwrCache + 
       return makeJsonResponse(
         {
           latestSeq: 7,
-          messages: [{ id: "m6", seq: 6, content: "new" }, { id: "m7", seq: 7, content: "newer" }],
+          messages: [
+            { id: "m6", seq: 6, content: "new" },
+            { id: "m7", seq: 7, content: "newer" },
+          ],
           updatedMessages: [{ id: "m5", seq: 5, content: "patched" }],
         },
         { status: 200, headers: { ETag: 'W/"seq-7"' } },
@@ -275,7 +286,7 @@ describe("3. Resumable SSE with Bearer + Last-Event-ID + resync (subscribeResuma
 
     const mockFetch = async (_url, init = {}) => {
       attempt += 1;
-      seenHeaders.push({ ...(init.headers || {}) });
+      seenHeaders.push({ ...init.headers });
 
       if (attempt === 1) {
         // Send events 1 and 2 across split chunks, then abruptly drop the stream
@@ -332,7 +343,11 @@ describe("3. Resumable SSE with Bearer + Last-Event-ID + resync (subscribeResuma
     assert.equal(seenHeaders[0].Authorization, "Bearer w9d_sse_bearer_xyz");
     assert.equal(seenHeaders[0]["Last-Event-ID"], "0");
     assert.equal(seenHeaders[1].Authorization, "Bearer w9d_sse_bearer_xyz");
-    assert.equal(seenHeaders[1]["Last-Event-ID"], "2", "Reconnect must carry latest received event id");
+    assert.equal(
+      seenHeaders[1]["Last-Event-ID"],
+      "2",
+      "Reconnect must carry latest received event id",
+    );
 
     assert.deepEqual(receivedEvents, [
       { id: "1", event: "delta", data: { seq: 1, text: "hi" } },
@@ -353,21 +368,51 @@ describe("4. TaskDock auto-dismiss pure predicate (shouldAutoDismissDockTask)", 
   };
 
   it("auto-dismisses success task without result after >= 3000ms", () => {
-    assert.equal(shouldAutoDismissDockTask({ ...base, status: "success", hasResult: false }, 12_999), false);
-    assert.equal(shouldAutoDismissDockTask({ ...base, status: "success", hasResult: false }, 13_000), true);
+    assert.equal(
+      shouldAutoDismissDockTask({ ...base, status: "success", hasResult: false }, 12_999),
+      false,
+    );
+    assert.equal(
+      shouldAutoDismissDockTask({ ...base, status: "success", hasResult: false }, 13_000),
+      true,
+    );
     assert.equal(shouldAutoDismissDockTask({ ...base, status: "success" }, 15_000), true);
   });
 
   it("retains success task when hasResult is true", () => {
-    assert.equal(shouldAutoDismissDockTask({ ...base, status: "success", hasResult: true }, 99_999), false);
+    assert.equal(
+      shouldAutoDismissDockTask({ ...base, status: "success", hasResult: true }, 99_999),
+      false,
+    );
   });
 
   it("retains failed, cancelled, pending, running, or incomplete tasks", () => {
-    assert.equal(shouldAutoDismissDockTask({ ...base, status: "error", hasResult: false, error: "boom" }, 99_999), false);
-    assert.equal(shouldAutoDismissDockTask({ ...base, status: "cancelled", hasResult: false }, 99_999), false);
-    assert.equal(shouldAutoDismissDockTask({ ...base, status: "pending", hasResult: false }, 99_999), false);
-    assert.equal(shouldAutoDismissDockTask({ ...base, status: "running", hasResult: false }, 99_999), false);
-    assert.equal(shouldAutoDismissDockTask({ id: "t2", title: "No ts", groupLabel: "W9", status: "success" }, 99_999), false);
+    assert.equal(
+      shouldAutoDismissDockTask(
+        { ...base, status: "error", hasResult: false, error: "boom" },
+        99_999,
+      ),
+      false,
+    );
+    assert.equal(
+      shouldAutoDismissDockTask({ ...base, status: "cancelled", hasResult: false }, 99_999),
+      false,
+    );
+    assert.equal(
+      shouldAutoDismissDockTask({ ...base, status: "pending", hasResult: false }, 99_999),
+      false,
+    );
+    assert.equal(
+      shouldAutoDismissDockTask({ ...base, status: "running", hasResult: false }, 99_999),
+      false,
+    );
+    assert.equal(
+      shouldAutoDismissDockTask(
+        { id: "t2", title: "No ts", groupLabel: "W9", status: "success" },
+        99_999,
+      ),
+      false,
+    );
   });
 
   it("computes earliest pending auto-dismiss timestamp and returns null when no idle timer is needed", () => {
@@ -376,9 +421,29 @@ describe("4. TaskDock auto-dismiss pure predicate (shouldAutoDismissDockTask)", 
       getNextDockAutoDismissAtMs(
         [
           { id: "r1", title: "Running", groupLabel: "W9", status: "running" },
-          { id: "e1", title: "Failed", groupLabel: "W9", status: "error", error: "boom", completedAtMs: 10_000 },
-          { id: "s1", title: "With result", groupLabel: "W9", status: "success", hasResult: true, completedAtMs: 10_000 },
-          { id: "s2", title: "Already dismissed", groupLabel: "W9", status: "success", completedAtMs: 6_000 },
+          {
+            id: "e1",
+            title: "Failed",
+            groupLabel: "W9",
+            status: "error",
+            error: "boom",
+            completedAtMs: 10_000,
+          },
+          {
+            id: "s1",
+            title: "With result",
+            groupLabel: "W9",
+            status: "success",
+            hasResult: true,
+            completedAtMs: 10_000,
+          },
+          {
+            id: "s2",
+            title: "Already dismissed",
+            groupLabel: "W9",
+            status: "success",
+            completedAtMs: 6_000,
+          },
         ],
         10_000,
       ),
@@ -387,9 +452,27 @@ describe("4. TaskDock auto-dismiss pure predicate (shouldAutoDismissDockTask)", 
     assert.equal(
       getNextDockAutoDismissAtMs(
         [
-          { id: "s-later", title: "Later", groupLabel: "W9", status: "success", completedAtMs: 11_500 },
-          { id: "s-sooner", title: "Sooner", groupLabel: "W9", status: "success", completedAtMs: 10_000 },
-          { id: "s-old", title: "Dismissed", groupLabel: "W9", status: "success", completedAtMs: 5_000 },
+          {
+            id: "s-later",
+            title: "Later",
+            groupLabel: "W9",
+            status: "success",
+            completedAtMs: 11_500,
+          },
+          {
+            id: "s-sooner",
+            title: "Sooner",
+            groupLabel: "W9",
+            status: "success",
+            completedAtMs: 10_000,
+          },
+          {
+            id: "s-old",
+            title: "Dismissed",
+            groupLabel: "W9",
+            status: "success",
+            completedAtMs: 5_000,
+          },
         ],
         10_200,
       ),
@@ -398,8 +481,20 @@ describe("4. TaskDock auto-dismiss pure predicate (shouldAutoDismissDockTask)", 
     assert.equal(
       getNextDockAutoDismissAtMs(
         [
-          { id: "s-later", title: "Later", groupLabel: "W9", status: "success", completedAtMs: 11_500 },
-          { id: "s-sooner", title: "Sooner", groupLabel: "W9", status: "success", completedAtMs: 10_000 },
+          {
+            id: "s-later",
+            title: "Later",
+            groupLabel: "W9",
+            status: "success",
+            completedAtMs: 11_500,
+          },
+          {
+            id: "s-sooner",
+            title: "Sooner",
+            groupLabel: "W9",
+            status: "success",
+            completedAtMs: 10_000,
+          },
         ],
         13_000,
       ),
@@ -531,14 +626,46 @@ describe("5. Approvals, Group Rooms & Kanban v3 APIs + token management", () => 
       }),
     );
     routes.set("PATCH /api/v3/rooms/room_1/memory", () =>
-      makeJsonResponse({ room: { roomId: "room_1", title: "War Room", memoryVersion: 2, memoryMd: "updated", members: [] } }),
+      makeJsonResponse({
+        room: {
+          roomId: "room_1",
+          title: "War Room",
+          memoryVersion: 2,
+          memoryMd: "updated",
+          members: [],
+        },
+      }),
     );
     routes.set("POST /api/v3/rooms/room_1/stop-relay", () =>
-      makeJsonResponse({ room: { roomId: "room_1", title: "War Room", relayPaused: true, relayPauseReason: "manual_stop", members: [] } }),
+      makeJsonResponse({
+        room: {
+          roomId: "room_1",
+          title: "War Room",
+          relayPaused: true,
+          relayPauseReason: "manual_stop",
+          members: [],
+        },
+      }),
     );
     routes.set("GET /api/v3/kanban", () =>
       makeJsonResponse({
-        building: [{ task_id: "tsk_1", title: "Build UI", spec: "v3", status: "in_progress", decision_status: "none", stall_count: 0, assignee: "w1", priority: 1, row_version: 1, submission_id: null, pr_checks_json: "[]", created_at_ms: 1, updated_at_ms: 2 }],
+        building: [
+          {
+            task_id: "tsk_1",
+            title: "Build UI",
+            spec: "v3",
+            status: "in_progress",
+            decision_status: "none",
+            stall_count: 0,
+            assignee: "w1",
+            priority: 1,
+            row_version: 1,
+            submission_id: null,
+            pr_checks_json: "[]",
+            created_at_ms: 1,
+            updated_at_ms: 2,
+          },
+        ],
         validating: [],
         needs_review: [],
         ready: [],
@@ -546,13 +673,61 @@ describe("5. Approvals, Group Rooms & Kanban v3 APIs + token management", () => 
       }),
     );
     routes.set("POST /api/v3/tasks/tsk_1/claim", () =>
-      makeJsonResponse({ task: { taskId: "tsk_1", title: "Build UI", spec: "v3", status: "in_progress", decisionStatus: "none", stallCount: 0, assignee: "w2", priority: 1, rowVersion: 2, submissionId: null, prChecks: [], createdAtMs: 1, updatedAtMs: 3 } }),
+      makeJsonResponse({
+        task: {
+          taskId: "tsk_1",
+          title: "Build UI",
+          spec: "v3",
+          status: "in_progress",
+          decisionStatus: "none",
+          stallCount: 0,
+          assignee: "w2",
+          priority: 1,
+          rowVersion: 2,
+          submissionId: null,
+          prChecks: [],
+          createdAtMs: 1,
+          updatedAtMs: 3,
+        },
+      }),
     );
     routes.set("POST /api/v3/tasks/tsk_1/review", () =>
-      makeJsonResponse({ task: { taskId: "tsk_1", title: "Build UI", spec: "v3", status: "completed", decisionStatus: "approved", stallCount: 0, assignee: "w2", priority: 1, rowVersion: 3, submissionId: "sub_1", prChecks: [], createdAtMs: 1, updatedAtMs: 4 } }),
+      makeJsonResponse({
+        task: {
+          taskId: "tsk_1",
+          title: "Build UI",
+          spec: "v3",
+          status: "completed",
+          decisionStatus: "approved",
+          stallCount: 0,
+          assignee: "w2",
+          priority: 1,
+          rowVersion: 3,
+          submissionId: "sub_1",
+          prChecks: [],
+          createdAtMs: 1,
+          updatedAtMs: 4,
+        },
+      }),
     );
     routes.set("POST /api/v3/tasks/tsk_1/unfreeze", () =>
-      makeJsonResponse({ task: { taskId: "tsk_1", title: "Build UI", spec: "v3", status: "in_progress", decisionStatus: "none", stallCount: 0, assignee: "w2", priority: 1, rowVersion: 4, submissionId: null, prChecks: [], createdAtMs: 1, updatedAtMs: 5 } }),
+      makeJsonResponse({
+        task: {
+          taskId: "tsk_1",
+          title: "Build UI",
+          spec: "v3",
+          status: "in_progress",
+          decisionStatus: "none",
+          stallCount: 0,
+          assignee: "w2",
+          priority: 1,
+          rowVersion: 4,
+          submissionId: null,
+          prChecks: [],
+          createdAtMs: 1,
+          updatedAtMs: 5,
+        },
+      }),
     );
 
     const reqOpts = { baseUrl: "http://gw.test:8319", fetchImpl: mockFetch };
@@ -562,11 +737,18 @@ describe("5. Approvals, Group Rooms & Kanban v3 APIs + token management", () => 
     assert.equal(pending[0].approvalId, "appr_1");
     assert.equal(pending[0].presentation.riskLevel, "high");
 
-    const decided = await decideV3Approval("appr_1", { decision: "allow-once", resolvedBy: "user-1" }, reqOpts);
+    const decided = await decideV3Approval(
+      "appr_1",
+      { decision: "allow-once", resolvedBy: "user-1" },
+      reqOpts,
+    );
     assert.equal(decided.status, "allowed");
     assert.equal(decided.revision, 2);
 
-    const createdRoom = await createV3Room({ title: "War Room", unmentionedPolicy: "leader", maxAgentHops: 4 }, reqOpts);
+    const createdRoom = await createV3Room(
+      { title: "War Room", unmentionedPolicy: "leader", maxAgentHops: 4 },
+      reqOpts,
+    );
     assert.equal(createdRoom.roomId, "room_1");
     assert.equal((await listV3Rooms(reqOpts)).length, 1);
     assert.equal((await getV3Room("room_1", reqOpts)).roomId, "room_1");
@@ -583,7 +765,11 @@ describe("5. Approvals, Group Rooms & Kanban v3 APIs + token management", () => 
     assert.equal(posted.seq, 2);
     assert.deepEqual(posted.wakeTargets, ["m_chief"]);
 
-    const memRoom = await updateV3RoomMemory("room_1", { expectedVersion: 1, memoryMd: "updated" }, reqOpts);
+    const memRoom = await updateV3RoomMemory(
+      "room_1",
+      { expectedVersion: 1, memoryMd: "updated" },
+      reqOpts,
+    );
     assert.equal(memRoom.memoryVersion, 2);
 
     const stopped = await stopV3RoomRelay("room_1", reqOpts);
@@ -638,17 +824,43 @@ describe("5. Approvals, Group Rooms & Kanban v3 APIs + token management", () => 
     // Verify Memory APIs & 409 error propagation
     routes.set("GET /api/v3/memory/facts?namespace=team%3Aw9", () =>
       makeJsonResponse({
-        facts: [{ fact_id: "f1", namespace: "team:w9", content: "Use v3", status: "active", confidence: 0.9, visibility: "team", updated_at_ms: 42 }],
+        facts: [
+          {
+            fact_id: "f1",
+            namespace: "team:w9",
+            content: "Use v3",
+            status: "active",
+            confidence: 0.9,
+            visibility: "team",
+            updated_at_ms: 42,
+          },
+        ],
       }),
     );
     routes.set("GET /api/v3/memory/proposals?namespace=team%3Aw9", () =>
       makeJsonResponse({
-        proposals: [{ proposal_id: "p1", namespace: "team:w9", fact_text: "Enable dream", status: "pending", proposed_by: "bot-a", created_at_ms: 43 }],
+        proposals: [
+          {
+            proposal_id: "p1",
+            namespace: "team:w9",
+            fact_text: "Enable dream",
+            status: "pending",
+            proposed_by: "bot-a",
+            created_at_ms: 43,
+          },
+        ],
       }),
     );
     routes.set("POST /api/v3/memory/proposals/p1/decide", () =>
       makeJsonResponse({
-        proposal: { proposalId: "p1", namespace: "team:w9", factText: "Enable dream", status: "approved", proposedBy: "bot-a", createdAtMs: 43 },
+        proposal: {
+          proposalId: "p1",
+          namespace: "team:w9",
+          factText: "Enable dream",
+          status: "approved",
+          proposedBy: "bot-a",
+          createdAtMs: 43,
+        },
       }),
     );
     routes.set("POST /api/v3/memory/dream", () =>
@@ -662,7 +874,11 @@ describe("5. Approvals, Group Rooms & Kanban v3 APIs + token management", () => 
     assert.equal(facts[0].factId, "f1");
     const proposals = await listV3MemoryProposals("team:w9", reqOpts);
     assert.equal(proposals[0].proposalId, "p1");
-    const decidedProposal = await decideV3MemoryProposal("p1", { approve: true, reviewerId: "frank" }, reqOpts);
+    const decidedProposal = await decideV3MemoryProposal(
+      "p1",
+      { approve: true, reviewerId: "frank" },
+      reqOpts,
+    );
     assert.equal(decidedProposal.status, "approved");
     const dreamRes = await triggerV3MemoryDream("bot-a", reqOpts);
     assert.equal(dreamRes.ok, true);

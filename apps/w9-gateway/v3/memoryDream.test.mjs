@@ -1,8 +1,5 @@
-import test from "node:test";
-import assert from "node:assert/strict";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import * as NodeTest from "node:test";
+import * as NodeAssert from "node:assert/strict";
 
 import { openV3Database } from "./db.mjs";
 import { looksLikeCredential, W9Error } from "./contracts.mjs";
@@ -16,9 +13,8 @@ import {
   MEMORY_VISIBILITY,
 } from "./memoryDream.mjs";
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+const test = NodeTest.default;
+const assert = NodeAssert.default;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const T0 = Date.parse("2026-01-01T00:00:00.000Z");
@@ -50,7 +46,7 @@ function count(store, sql, ...params) {
   return Number(r ? Object.values(r)[0] : 0);
 }
 
-function expectCode(fn, code, msgPattern = undefined) {
+function expectCode(fn, code, msgPattern) {
   let error = null;
   try {
     fn();
@@ -64,7 +60,7 @@ function expectCode(fn, code, msgPattern = undefined) {
   return error;
 }
 
-async function expectReject(promiseOrFn, code, msgPattern = undefined) {
+async function expectReject(promiseOrFn, code, msgPattern) {
   let error = null;
   try {
     if (typeof promiseOrFn === "function") await promiseOrFn();
@@ -73,19 +69,17 @@ async function expectReject(promiseOrFn, code, msgPattern = undefined) {
     error = err;
   }
   assert.ok(error, `expected rejection with code ${code}, but nothing was rejected`);
-  if (code !== undefined) assert.ok(error instanceof W9Error, `expected W9Error, got ${error?.name}: ${error?.message}`);
-  if (code !== undefined) assert.equal(error.code, code, `unexpected error code ${error.code} (${error.message})`);
+  if (code !== undefined)
+    assert.ok(error instanceof W9Error, `expected W9Error, got ${error?.name}: ${error?.message}`);
+  if (code !== undefined)
+    assert.equal(error.code, code, `unexpected error code ${error.code} (${error.message})`);
   if (msgPattern) assert.match(error.message, msgPattern);
   return error;
 }
 
-const FAKE_OPENAI_STYLE_KEY = "sk-" + "ant-" + "api03-" + "A".repeat(24);
+const FAKE_OPENAI_STYLE_KEY = ["sk", "ant", "api03", "A".repeat(24)].join("-");
 const FAKE_GITHUB_TOKEN = "ghp_" + "Z".repeat(24);
 const UNSCRUBBED_QUOTED_PASSWORD = 'password="hunter2hunter2"';
-
-// ---------------------------------------------------------------------------
-// 1. Secret scrubbing / rejection & read-only global namespace protection
-// ---------------------------------------------------------------------------
 
 test("rememberFact scrubs embedded secrets, rejects unscrubbed credentials, and protects global_readonly", () => {
   const { store, engine, close } = makeEngine();
@@ -231,10 +225,6 @@ test("rememberFact scrubs embedded secrets, rejects unscrubbed credentials, and 
   }
 });
 
-// ---------------------------------------------------------------------------
-// 2. Duplicate facts merge evidence; memory_revision bumps per write
-// ---------------------------------------------------------------------------
-
 test("rememberFact dedupes identical active facts by appending evidence and only bumps memory_revision on real changes", () => {
   const { store, engine, close } = makeEngine();
   try {
@@ -336,10 +326,6 @@ test("rememberFact dedupes identical active facts by appending evidence and only
   }
 });
 
-// ---------------------------------------------------------------------------
-// 3. Bi-temporal soft invalidation + as-of history + query isolation/ranking
-// ---------------------------------------------------------------------------
-
 test("explicitSupersede soft-invalidates old facts (no physical delete) and queryFactsAsOf reconstructs history", () => {
   const clock = makeClock(T0);
   const { store, engine, close } = makeEngine(clock);
@@ -394,24 +380,58 @@ test("explicitSupersede soft-invalidates old facts (no physical delete) and quer
 
     // Active view: only v3.
     const active = engine.queryActiveFacts({ namespace: "bot:a" });
-    assert.deepEqual(active.map((f) => f.id), [v3.id]);
+    assert.deepEqual(
+      active.map((f) => f.id),
+      [v3.id],
+    );
 
     // As-of reconstruction.
     const atT0 = engine.queryFactsAsOf({ namespace: "bot:a", atIso: t0 });
-    assert.deepEqual(atT0.map((f) => f.id), [v1.id]);
-    const beforeT1 = engine.queryFactsAsOf({ namespace: "bot:a", atIso: new Date(T0 + 2 * DAY_MS).toISOString() });
-    assert.deepEqual(beforeT1.map((f) => f.id), [v1.id]);
+    assert.deepEqual(
+      atT0.map((f) => f.id),
+      [v1.id],
+    );
+    const beforeT1 = engine.queryFactsAsOf({
+      namespace: "bot:a",
+      atIso: new Date(T0 + 2 * DAY_MS).toISOString(),
+    });
+    assert.deepEqual(
+      beforeT1.map((f) => f.id),
+      [v1.id],
+    );
     const exactlyT1 = engine.queryFactsAsOf({ namespace: "bot:a", atIso: t1 });
-    assert.deepEqual(exactlyT1.map((f) => f.id), [v2.id], "at invalid_at boundary the old truth is no longer valid");
-    const betweenT1T2 = engine.queryFactsAsOf({ namespace: "bot:a", atIso: new Date(T0 + 7 * DAY_MS).toISOString() });
-    assert.deepEqual(betweenT1T2.map((f) => f.id), [v2.id]);
+    assert.deepEqual(
+      exactlyT1.map((f) => f.id),
+      [v2.id],
+      "at invalid_at boundary the old truth is no longer valid",
+    );
+    const betweenT1T2 = engine.queryFactsAsOf({
+      namespace: "bot:a",
+      atIso: new Date(T0 + 7 * DAY_MS).toISOString(),
+    });
+    assert.deepEqual(
+      betweenT1T2.map((f) => f.id),
+      [v2.id],
+    );
     const exactlyT2 = engine.queryFactsAsOf({ namespace: "bot:a", atIso: t2 });
-    assert.deepEqual(exactlyT2.map((f) => f.id), [v3.id]);
-    const afterT2 = engine.queryFactsAsOf({ namespace: "bot:a", atIso: new Date(clock() + 30 * DAY_MS).toISOString() });
-    assert.deepEqual(afterT2.map((f) => f.id), [v3.id]);
+    assert.deepEqual(
+      exactlyT2.map((f) => f.id),
+      [v3.id],
+    );
+    const afterT2 = engine.queryFactsAsOf({
+      namespace: "bot:a",
+      atIso: new Date(clock() + 30 * DAY_MS).toISOString(),
+    });
+    assert.deepEqual(
+      afterT2.map((f) => f.id),
+      [v3.id],
+    );
 
     // Invalid atIso is rejected.
-    expectCode(() => engine.queryFactsAsOf({ namespace: "bot:a", atIso: "not-a-date" }), MEMORY_ERROR_CODES.INVALID_INPUT);
+    expectCode(
+      () => engine.queryFactsAsOf({ namespace: "bot:a", atIso: "not-a-date" }),
+      MEMORY_ERROR_CODES.INVALID_INPUT,
+    );
 
     // Re-remembering the exact current triple supersedes nothing (dedupe path).
     const sameAgain = engine.rememberFact({
@@ -494,7 +514,10 @@ test("queryActiveFacts isolates private namespaces, optionally includes team nam
     assert.ok(!aOnly.some((f) => f.fact_text.includes("bot:b")));
 
     // includeTeamNamespace pulls only team:w9 team facts, never bot:b private facts or other teams.
-    const withTeam = engine.queryActiveFacts({ namespace: "bot:a", includeTeamNamespace: TEAM_NAMESPACE_DEFAULT });
+    const withTeam = engine.queryActiveFacts({
+      namespace: "bot:a",
+      includeTeamNamespace: TEAM_NAMESPACE_DEFAULT,
+    });
     assert.equal(withTeam.length, 3);
     assert.ok(withTeam.some((f) => f.fact_text === "团队每日十点站会"));
     assert.ok(!withTeam.some((f) => f.namespace === "bot:b"));
@@ -518,10 +541,6 @@ test("queryActiveFacts isolates private namespaces, optionally includes team nam
     close();
   }
 });
-
-// ---------------------------------------------------------------------------
-// 4. Worker proposal isolation
-// ---------------------------------------------------------------------------
 
 test("submitProposal only writes memory_proposals; decideProposal accept/reject/promote mutates main memory atomically", () => {
   const { store, engine, close } = makeEngine();
@@ -548,7 +567,11 @@ test("submitProposal only writes memory_proposals; decideProposal accept/reject/
     assert.equal(engine.listPendingProposals("bot:a").length, 1);
 
     // Reject path
-    const rejected = engine.decideProposal(p1.id, { accept: false, reason: "证据不足", reviewer: "human:alice" });
+    const rejected = engine.decideProposal(p1.id, {
+      accept: false,
+      reason: "证据不足",
+      reviewer: "human:alice",
+    });
     assert.equal(rejected.status, "rejected");
     assert.equal(count(store, "SELECT COUNT(*) FROM memory_facts"), 0);
     const r1 = rows(store, "SELECT * FROM memory_proposals WHERE id = ?", p1.id)[0];
@@ -558,8 +581,14 @@ test("submitProposal only writes memory_proposals; decideProposal accept/reject/
     assert.equal(engine.getMemoryRevision("bot:a"), 0);
 
     // Already decided => conflict; unknown => 404
-    expectCode(() => engine.decideProposal(p1.id, { accept: true }), MEMORY_ERROR_CODES.PROPOSAL_ALREADY_DECIDED);
-    expectCode(() => engine.decideProposal("prop_missing", { accept: true }), MEMORY_ERROR_CODES.PROPOSAL_NOT_FOUND);
+    expectCode(
+      () => engine.decideProposal(p1.id, { accept: true }),
+      MEMORY_ERROR_CODES.PROPOSAL_ALREADY_DECIDED,
+    );
+    expectCode(
+      () => engine.decideProposal("prop_missing", { accept: true }),
+      MEMORY_ERROR_CODES.PROPOSAL_NOT_FOUND,
+    );
 
     // Accept path
     const p2 = engine.submitProposal({
@@ -572,7 +601,11 @@ test("submitProposal only writes memory_proposals; decideProposal accept/reject/
       sourceRef: "worker-1:task-10",
       confidence: 0.8,
     });
-    const accepted = engine.decideProposal(p2.id, { accept: true, reason: "多次确认", reviewer: "dream" });
+    const accepted = engine.decideProposal(p2.id, {
+      accept: true,
+      reason: "多次确认",
+      reviewer: "dream",
+    });
     assert.equal(accepted.status, "accepted");
     assert.equal(accepted.namespace, "bot:a");
     assert.equal(accepted.promotedToTeam, false);
@@ -584,7 +617,10 @@ test("submitProposal only writes memory_proposals; decideProposal accept/reject/
     assert.equal(fact1.source_ref, "worker-1:task-10");
     assert.equal(fact1.confidence, 0.8);
     assert.equal(engine.getMemoryRevision("bot:a"), 1);
-    assert.equal(rows(store, "SELECT status FROM memory_proposals WHERE id = ?", p2.id)[0].status, "accepted");
+    assert.equal(
+      rows(store, "SELECT status FROM memory_proposals WHERE id = ?", p2.id)[0].status,
+      "accepted",
+    );
     assert.equal(engine.queryActiveFacts({ namespace: "bot:a" }).length, 1);
     assert.equal(engine.getEvidence(fact1.id).length, 1);
 
@@ -603,7 +639,10 @@ test("submitProposal only writes memory_proposals; decideProposal accept/reject/
     assert.deepEqual(accepted3.supersededIds, [fact1.id]);
     assert.equal(engine.getFact(fact1.id).status, "superseded");
     assert.equal(engine.queryActiveFacts({ namespace: "bot:a" }).length, 1);
-    assert.equal(engine.queryActiveFacts({ namespace: "bot:a" })[0].fact_text, "用户已搬到北京居住");
+    assert.equal(
+      engine.queryActiveFacts({ namespace: "bot:a" })[0].fact_text,
+      "用户已搬到北京居住",
+    );
 
     // Promote-to-team path
     const p4 = engine.submitProposal({
@@ -624,7 +663,10 @@ test("submitProposal only writes memory_proposals; decideProposal accept/reject/
     // Not in private namespace listing unless team namespace included.
     const priv = engine.queryActiveFacts({ namespace: "bot:a" });
     assert.ok(!priv.some((f) => f.id === teamFact.id));
-    const withTeam = engine.queryActiveFacts({ namespace: "bot:a", includeTeamNamespace: TEAM_NAMESPACE_DEFAULT });
+    const withTeam = engine.queryActiveFacts({
+      namespace: "bot:a",
+      includeTeamNamespace: TEAM_NAMESPACE_DEFAULT,
+    });
     assert.ok(withTeam.some((f) => f.id === teamFact.id));
     assert.equal(engine.queryActiveFacts({ namespace: TEAM_NAMESPACE_DEFAULT }).length, 1);
     assert.equal(engine.getEvidence(teamFact.id)[0].source_ref, "worker-2:task-3");
@@ -665,10 +707,6 @@ test("submitProposal only writes memory_proposals; decideProposal accept/reject/
   }
 });
 
-// ---------------------------------------------------------------------------
-// 5. Dream state machine: triggers, single-flight, rollback, success audit
-// ---------------------------------------------------------------------------
-
 test("recordTurnEnded triggers Dream on 12 turns, compaction, or idle >= 15min with unconsolidated turns/proposals", async () => {
   const clock = makeClock(T0);
   const { engine, close } = makeEngine(clock);
@@ -679,7 +717,9 @@ test("recordTurnEnded triggers Dream on 12 turns, compaction, or idle >= 15min w
       assert.equal(r.turnsSinceDream, i);
       assert.equal(r.shouldTriggerDream, false, `turn ${i} should not trigger yet`);
     }
-    const twelfth = engine.recordTurnEnded("bot:turns", { lastMessageId: `m-${DEFAULT_DREAM_TURNS}` });
+    const twelfth = engine.recordTurnEnded("bot:turns", {
+      lastMessageId: `m-${DEFAULT_DREAM_TURNS}`,
+    });
     assert.equal(twelfth.turnsSinceDream, DEFAULT_DREAM_TURNS);
     assert.equal(twelfth.shouldTriggerDream, true);
     assert.equal(twelfth.trigger, "turns");
@@ -687,7 +727,10 @@ test("recordTurnEnded triggers Dream on 12 turns, compaction, or idle >= 15min w
     assert.equal(twelfth.lastMessageId, `m-${DEFAULT_DREAM_TURNS}`);
 
     // compaction flag
-    const compacted = engine.recordTurnEnded("bot:compact", { lastMessageId: "m-1", compacted: true });
+    const compacted = engine.recordTurnEnded("bot:compact", {
+      lastMessageId: "m-1",
+      compacted: true,
+    });
     assert.equal(compacted.shouldTriggerDream, true);
     assert.equal(compacted.trigger, "compaction");
     assert.deepEqual(compacted.reasons, ["compaction"]);
@@ -738,11 +781,18 @@ test("recordTurnEnded triggers Dream on 12 turns, compaction, or idle >= 15min w
 
     // invalid trigger / missing consolidatorFn
     await expectReject(
-      () => engine.runDreamConsolidation({ botKey: "bot:x", namespace: "bot:x", trigger: "bogus", consolidatorFn: () => ({}) }),
+      () =>
+        engine.runDreamConsolidation({
+          botKey: "bot:x",
+          namespace: "bot:x",
+          trigger: "bogus",
+          consolidatorFn: () => ({}),
+        }),
       MEMORY_ERROR_CODES.DREAM_INVALID_TRIGGER,
     );
     await expectReject(
-      () => engine.runDreamConsolidation({ botKey: "bot:x", namespace: "bot:x", trigger: "manual" }),
+      () =>
+        engine.runDreamConsolidation({ botKey: "bot:x", namespace: "bot:x", trigger: "manual" }),
       MEMORY_ERROR_CODES.INVALID_INPUT,
     );
   } finally {
@@ -754,7 +804,6 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
   const clock = makeClock(T0);
   const { store, engine, close } = makeEngine(clock);
   try {
-    // --- seed facts, proposal, cursor ---
     const latte = engine.rememberFact({
       namespace: "bot:d",
       subject: "user",
@@ -815,10 +864,12 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
       assert.equal(c.turns_since_dream, 3);
       assert.equal(c.last_compacted_message_id, null);
       assert.equal(c.last_dream_at, null);
-      assert.equal(rows(store, "SELECT status FROM memory_proposals WHERE id = ?", pendingProp.id)[0].status, "pending");
+      assert.equal(
+        rows(store, "SELECT status FROM memory_proposals WHERE id = ?", pendingProp.id)[0].status,
+        "pending",
+      );
     };
 
-    // --- Case A: supersedes references unknown old_id => whole batch rolls back ---
     const errA = await expectReject(
       () =>
         engine.runDreamConsolidation({
@@ -827,9 +878,22 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
           trigger: "turns",
           messages: [{ id: "m-4", content: "..." }],
           consolidatorFn: () => ({
-            adds: [{ subject: "user", predicate: "timezone", value: "Asia/Shanghai", factText: "用户所在时区为 Asia/Shanghai" }],
+            adds: [
+              {
+                subject: "user",
+                predicate: "timezone",
+                value: "Asia/Shanghai",
+                factText: "用户所在时区为 Asia/Shanghai",
+              },
+            ],
             supersedes: [
-              { old_id: "fact_does_not_exist", subject: "user", predicate: "drink", value: "americano", factText: "用户现在偏好美式咖啡" },
+              {
+                old_id: "fact_does_not_exist",
+                subject: "user",
+                predicate: "drink",
+                value: "americano",
+                factText: "用户现在偏好美式咖啡",
+              },
             ],
             team_promotions: [{ fact_id: mergeTarget.id }],
             rejected_proposals: [pendingProp.id],
@@ -841,11 +905,23 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
     assert.equal(errA.status, 422);
     assertUntouched();
     assert.equal(count(store, "SELECT COUNT(*) FROM memory_facts WHERE namespace = 'team:w9'"), 0);
-    assert.equal(count(store, "SELECT COUNT(*) FROM memory_consolidation_runs WHERE status = 'completed'"), 0);
-    assert.equal(count(store, "SELECT COUNT(*) FROM memory_consolidation_runs WHERE status = 'failed'"), 1);
+    assert.equal(
+      count(store, "SELECT COUNT(*) FROM memory_consolidation_runs WHERE status = 'completed'"),
+      0,
+    );
+    assert.equal(
+      count(store, "SELECT COUNT(*) FROM memory_consolidation_runs WHERE status = 'failed'"),
+      1,
+    );
 
-    // --- Case B: structural garbage ---
-    for (const bad of [null, "nope", 42, [], { adds: "not-an-array" }, { supersedes: [{ subject: "a" }] }]) {
+    for (const bad of [
+      null,
+      "nope",
+      42,
+      [],
+      { adds: "not-an-array" },
+      { supersedes: [{ subject: "a" }] },
+    ]) {
       await expectReject(
         () =>
           engine.runDreamConsolidation({
@@ -854,14 +930,17 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
             trigger: "manual",
             consolidatorFn: () => bad,
           }),
-        bad === null || typeof bad !== "object" || Array.isArray(bad) || typeof bad === "string" || typeof bad === "number"
+        bad === null ||
+          typeof bad !== "object" ||
+          Array.isArray(bad) ||
+          typeof bad === "string" ||
+          typeof bad === "number"
           ? MEMORY_ERROR_CODES.DREAM_INVALID_OUTPUT
           : MEMORY_ERROR_CODES.DREAM_INVALID_OUTPUT,
       );
     }
     assertUntouched();
 
-    // --- Case C: merges referencing an unknown source / target self-merge ---
     await expectReject(
       () =>
         engine.runDreamConsolidation({
@@ -869,7 +948,14 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
           namespace: "bot:d",
           trigger: "manual",
           consolidatorFn: () => ({
-            adds: [{ subject: "user", predicate: "timezone", value: "Asia/Shanghai", factText: "用户所在时区为 Asia/Shanghai" }],
+            adds: [
+              {
+                subject: "user",
+                predicate: "timezone",
+                value: "Asia/Shanghai",
+                factText: "用户所在时区为 Asia/Shanghai",
+              },
+            ],
             merges: [{ target_id: mergeTarget.id, source_ids: ["fact_missing"] }],
           }),
         }),
@@ -882,13 +968,14 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
           botKey: "bot:d",
           namespace: "bot:d",
           trigger: "manual",
-          consolidatorFn: () => ({ merges: [{ target_id: mergeTarget.id, source_ids: [mergeTarget.id] }] }),
+          consolidatorFn: () => ({
+            merges: [{ target_id: mergeTarget.id, source_ids: [mergeTarget.id] }],
+          }),
         }),
       MEMORY_ERROR_CODES.DREAM_INVALID_OUTPUT,
     );
     assertUntouched();
 
-    // --- Case D: unknown proposal / unscrubbed secret in adds ---
     await expectReject(
       () =>
         engine.runDreamConsolidation({
@@ -896,7 +983,14 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
           namespace: "bot:d",
           trigger: "manual",
           consolidatorFn: () => ({
-            adds: [{ subject: "user", predicate: "timezone", value: "Asia/Shanghai", factText: "用户所在时区为 Asia/Shanghai" }],
+            adds: [
+              {
+                subject: "user",
+                predicate: "timezone",
+                value: "Asia/Shanghai",
+                factText: "用户所在时区为 Asia/Shanghai",
+              },
+            ],
             rejected_proposals: ["prop_unknown"],
           }),
         }),
@@ -910,14 +1004,20 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
           namespace: "bot:d",
           trigger: "manual",
           consolidatorFn: () => ({
-            adds: [{ subject: "user", predicate: "login", value: "x", factText: `口令 ${UNSCRUBBED_QUOTED_PASSWORD}` }],
+            adds: [
+              {
+                subject: "user",
+                predicate: "login",
+                value: "x",
+                factText: `口令 ${UNSCRUBBED_QUOTED_PASSWORD}`,
+              },
+            ],
           }),
         }),
       MEMORY_ERROR_CODES.SECRET_REJECTED,
     );
     assertUntouched();
 
-    // --- Case E: consolidatorFn throws (raw error propagates, nothing mutated) ---
     let rawErr = null;
     try {
       await engine.runDreamConsolidation({
@@ -934,7 +1034,6 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
     assert.ok(rawErr && /LLM timeout again/.test(rawErr.message));
     assertUntouched();
 
-    // --- Single-flight lock ---
     let releaseGate;
     const gate = new Promise((resolve) => {
       releaseGate = resolve;
@@ -948,7 +1047,11 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
       consolidatorFn: async () => {
         consolidatorCalls++;
         await gate;
-        return { adds: [{ subject: "user", predicate: "theme", value: "dark", factText: "用户偏好深色主题" }] };
+        return {
+          adds: [
+            { subject: "user", predicate: "theme", value: "dark", factText: "用户偏好深色主题" },
+          ],
+        };
       },
     });
     const concurrent = await engine.runDreamConsolidation({
@@ -978,7 +1081,6 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
     assert.equal(afterLock.skipped, false);
     assert.equal(afterLock.status, "completed");
 
-    // --- Case F: valid consolidation applies everything atomically and audits ---
     clock.advance(60 * 1000);
     let capturedArgs = null;
     const messages = [
@@ -998,17 +1100,40 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
         capturedArgs = args;
         return {
           adds: [
-            { subject: "user", predicate: "timezone", value: "Asia/Shanghai", factText: "用户所在时区为 Asia/Shanghai", confidence: 0.92 },
+            {
+              subject: "user",
+              predicate: "timezone",
+              value: "Asia/Shanghai",
+              factText: "用户所在时区为 Asia/Shanghai",
+              confidence: 0.92,
+            },
             // exact duplicate of mergeTarget: deduped, evidence appended, not counted as added
-            { subject: "project", predicate: "stack", value: "Node.js + PostgreSQL", factText: "项目技术栈为 Node.js 与 PostgreSQL" },
+            {
+              subject: "project",
+              predicate: "stack",
+              value: "Node.js + PostgreSQL",
+              factText: "项目技术栈为 Node.js 与 PostgreSQL",
+            },
           ],
           supersedes: [
-            { old_id: latte.id, subject: "user", predicate: "drink", value: "americano", factText: "用户现在偏好美式咖啡", confidence: 0.9 },
+            {
+              old_id: latte.id,
+              subject: "user",
+              predicate: "drink",
+              value: "americano",
+              factText: "用户现在偏好美式咖啡",
+              confidence: 0.9,
+            },
           ],
           merges: [{ target_id: mergeTarget.id, source_ids: [mergeSource.id], confidence: 0.95 }],
           team_promotions: [
             { fact_id: mergeTarget.id },
-            { subject: "team", predicate: "ritual", value: "daily standup 10:00", factText: "团队每日 10:00 站会" },
+            {
+              subject: "team",
+              predicate: "ritual",
+              value: "daily standup 10:00",
+              factText: "团队每日 10:00 站会",
+            },
           ],
           rejected_proposals: [{ id: pendingProp.id, reason: "与既有事实重复" }],
         };
@@ -1028,7 +1153,13 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
     assert.equal(result.trigger, "turns");
     assert.equal(result.cursorFrom, null);
     assert.equal(result.cursorTo, "m-3");
-    assert.deepEqual(result.counts, { added: 2, superseded: 1, merged: 1, teamPromoted: 2, rejectedProposals: 1 });
+    assert.deepEqual(result.counts, {
+      added: 2,
+      superseded: 1,
+      merged: 1,
+      teamPromoted: 2,
+      rejectedProposals: 1,
+    });
     assert.equal(result.factsAdded, 2);
     assert.equal(result.factsSuperseded, 1);
     assert.equal(result.factsMerged, 1);
@@ -1040,14 +1171,18 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
     assert.equal(latteAfter.status, "superseded");
     assert.ok(latteAfter.invalid_at);
     assert.ok(latteAfter.expired_at);
-    const americano = engine.queryActiveFacts({ namespace: "bot:d", query: "美式" }).find((f) => f.predicate === "drink");
+    const americano = engine
+      .queryActiveFacts({ namespace: "bot:d", query: "美式" })
+      .find((f) => f.predicate === "drink");
     assert.ok(americano);
     assert.equal(americano.value, "americano");
     assert.equal(latteAfter.superseded_by, americano.id);
     assert.equal(latteAfter.invalid_at, americano.valid_at);
 
     // Add applied
-    const tz = engine.queryActiveFacts({ namespace: "bot:d", query: "时区" }).find((f) => f.predicate === "timezone");
+    const tz = engine
+      .queryActiveFacts({ namespace: "bot:d", query: "时区" })
+      .find((f) => f.predicate === "timezone");
     assert.ok(tz);
     assert.equal(tz.value, "Asia/Shanghai");
     assert.equal(tz.source_type, "dream_add");
@@ -1061,10 +1196,21 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
     const tgtAfter = engine.getFact(mergeTarget.id);
     assert.equal(tgtAfter.status, "active");
     assert.equal(tgtAfter.confidence, 0.95);
-    const tgtEvidenceRefs = engine.getEvidence(mergeTarget.id).map((e) => e.source_ref).sort();
-    assert.deepEqual(tgtEvidenceRefs, ["dream:add:".concat(result.startedAt, ":1"), "src-ms-1", "src-ms-2", "src-target-1"]);
+    const tgtEvidenceRefs = engine
+      .getEvidence(mergeTarget.id)
+      .map((e) => e.source_ref)
+      .sort();
+    assert.deepEqual(tgtEvidenceRefs, [
+      "dream:add:".concat(result.startedAt, ":1"),
+      "src-ms-1",
+      "src-ms-2",
+      "src-target-1",
+    ]);
     // Historical as-of still sees the source fact before it was merged.
-    const asOfBeforeMerge = engine.queryFactsAsOf({ namespace: "bot:d", atIso: new Date(T0 + 30 * 1000).toISOString() });
+    const asOfBeforeMerge = engine.queryFactsAsOf({
+      namespace: "bot:d",
+      atIso: new Date(T0 + 30 * 1000).toISOString(),
+    });
     assert.ok(asOfBeforeMerge.some((f) => f.id === mergeSource.id));
 
     // Team promotions landed in team:w9 with visibility team
@@ -1072,7 +1218,11 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
     assert.equal(teamFacts.length, 2);
     assert.ok(teamFacts.every((f) => f.visibility === "team"));
     assert.ok(teamFacts.some((f) => f.fact_text === "团队每日 10:00 站会"));
-    assert.ok(teamFacts.some((f) => f.predicate === "stack" && f.fact_text === "项目技术栈为 Node.js 与 PostgreSQL"));
+    assert.ok(
+      teamFacts.some(
+        (f) => f.predicate === "stack" && f.fact_text === "项目技术栈为 Node.js 与 PostgreSQL",
+      ),
+    );
 
     // Proposal rejected by Dream
     const propAfter = rows(store, "SELECT * FROM memory_proposals WHERE id = ?", pendingProp.id)[0];
@@ -1081,7 +1231,11 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
     assert.ok(propAfter.decided_at);
 
     // Audit row
-    const runRow = rows(store, "SELECT * FROM memory_consolidation_runs WHERE id = ?", result.runId)[0];
+    const runRow = rows(
+      store,
+      "SELECT * FROM memory_consolidation_runs WHERE id = ?",
+      result.runId,
+    )[0];
     assert.ok(runRow);
     assert.equal(runRow.status, "completed");
     assert.equal(runRow.bot_key, "bot:d");
@@ -1114,18 +1268,47 @@ test("runDreamConsolidation enforces per-bot single-flight and rolls back the wh
   }
 });
 
-// ---------------------------------------------------------------------------
-// Wave 2 / Slice M2 — Dream retracts & proposalDecisions
-// ---------------------------------------------------------------------------
 test("runDreamConsolidation applies retracts and proposalDecisions, records audit, and rolls back invalid decisions", async () => {
   const clock = makeClock(T0);
   const { store, engine, close } = makeEngine(clock);
   try {
     const ns = "bot:dream-m2";
-    const oldFact = engine.rememberFact({ namespace: ns, subject: "user", predicate: "city", value: "Shanghai", factText: "用户住在上海", sourceRef: "msg-1" });
-    const keepFact = engine.rememberFact({ namespace: ns, subject: "user", predicate: "drink", value: "tea", factText: "用户喜欢喝茶", sourceRef: "msg-2" });
-    const acceptProp = engine.submitProposal({ namespace: ns, branchId: "w1", subject: "user", predicate: "editor", value: "vim", factText: "用户使用 vim 编辑器", sourceRef: "w1:t1", confidence: 0.7 });
-    const rejectProp = engine.submitProposal({ namespace: ns, branchId: "w1", subject: "user", predicate: "pet", value: "dragon", factText: "用户养了一条龙", sourceRef: "w1:t2", confidence: 0.3 });
+    const oldFact = engine.rememberFact({
+      namespace: ns,
+      subject: "user",
+      predicate: "city",
+      value: "Shanghai",
+      factText: "用户住在上海",
+      sourceRef: "msg-1",
+    });
+    const keepFact = engine.rememberFact({
+      namespace: ns,
+      subject: "user",
+      predicate: "drink",
+      value: "tea",
+      factText: "用户喜欢喝茶",
+      sourceRef: "msg-2",
+    });
+    const acceptProp = engine.submitProposal({
+      namespace: ns,
+      branchId: "w1",
+      subject: "user",
+      predicate: "editor",
+      value: "vim",
+      factText: "用户使用 vim 编辑器",
+      sourceRef: "w1:t1",
+      confidence: 0.7,
+    });
+    const rejectProp = engine.submitProposal({
+      namespace: ns,
+      branchId: "w1",
+      subject: "user",
+      predicate: "pet",
+      value: "dragon",
+      factText: "用户养了一条龙",
+      sourceRef: "w1:t2",
+      confidence: 0.3,
+    });
     const revBefore = engine.getMemoryRevision(ns);
 
     // Case A: retract + accept + reject in one consolidation (retracts passed via opts, decisions via output).
@@ -1158,30 +1341,58 @@ test("runDreamConsolidation applies retracts and proposalDecisions, records audi
     assert.equal(retracted.superseded_by, null);
     assert.equal(engine.getFact(keepFact.id).status, "active", "unrelated facts stay active");
 
-    const acceptedRow = rows(store, "SELECT * FROM memory_proposals WHERE id = ?", acceptProp.id)[0];
+    const acceptedRow = rows(
+      store,
+      "SELECT * FROM memory_proposals WHERE id = ?",
+      acceptProp.id,
+    )[0];
     assert.equal(acceptedRow.status, "accepted");
     assert.equal(acceptedRow.decision_reason, "confirmed by user");
     assert.ok(acceptedRow.decided_at);
-    const rejectedRow = rows(store, "SELECT * FROM memory_proposals WHERE id = ?", rejectProp.id)[0];
+    const rejectedRow = rows(
+      store,
+      "SELECT * FROM memory_proposals WHERE id = ?",
+      rejectProp.id,
+    )[0];
     assert.equal(rejectedRow.status, "rejected");
     assert.equal(rejectedRow.decision_reason, "hallucinated");
     const activeAfter = engine.queryActiveFacts({ namespace: ns, query: "", limit: 50 });
-    assert.ok(activeAfter.some((f) => f.predicate === "editor" && f.value === "vim"), "accepted proposal lands as a fact");
-    assert.ok(!activeAfter.some((f) => f.predicate === "city"), "retracted fact is no longer active");
+    assert.ok(
+      activeAfter.some((f) => f.predicate === "editor" && f.value === "vim"),
+      "accepted proposal lands as a fact",
+    );
+    assert.ok(
+      !activeAfter.some((f) => f.predicate === "city"),
+      "retracted fact is no longer active",
+    );
     assert.ok(engine.getMemoryRevision(ns) > revBefore, "real changes bump memory revision");
 
     // Audit record lives in memory_consolidation_runs.summary.
-    const runRow = rows(store, "SELECT * FROM memory_consolidation_runs WHERE id = ?", result.runId)[0];
+    const runRow = rows(
+      store,
+      "SELECT * FROM memory_consolidation_runs WHERE id = ?",
+      result.runId,
+    )[0];
     const summary = JSON.parse(runRow.summary);
     assert.equal(summary.ops.retracts, 1);
     assert.equal(summary.ops.proposal_decisions, 2);
-    assert.deepEqual(summary.retracts, [{ factId: oldFact.id, reason: "user moved away", applied: true }]);
+    assert.deepEqual(summary.retracts, [
+      { factId: oldFact.id, reason: "user moved away", applied: true },
+    ]);
     assert.equal(summary.proposalDecisions.length, 2);
     assert.equal(summary.proposalDecisions[0].decision, "accept");
     assert.equal(summary.proposalDecisions[1].decision, "reject");
 
     // Case B: retracting a non-active / unknown fact rolls the whole batch back.
-    const batchProp = engine.submitProposal({ namespace: ns, branchId: "w1", subject: "user", predicate: "lang", value: "rust", factText: "用户使用 rust", sourceRef: "w1:t3" });
+    const batchProp = engine.submitProposal({
+      namespace: ns,
+      branchId: "w1",
+      subject: "user",
+      predicate: "lang",
+      value: "rust",
+      factText: "用户使用 rust",
+      sourceRef: "w1:t3",
+    });
     const revBeforeBad = engine.getMemoryRevision(ns);
     await expectReject(
       () =>
@@ -1191,7 +1402,14 @@ test("runDreamConsolidation applies retracts and proposalDecisions, records audi
           trigger: "manual",
           messages: [],
           consolidatorFn: async () => ({
-            adds: [{ subject: "user", predicate: "noise", value: "should-rollback", factText: "should rollback" }],
+            adds: [
+              {
+                subject: "user",
+                predicate: "noise",
+                value: "should-rollback",
+                factText: "should rollback",
+              },
+            ],
             retracts: [{ factId: oldFact.id, reason: "already retracted" }],
             proposalDecisions: [{ proposalId: batchProp.id, decision: "accept" }],
           }),
@@ -1199,9 +1417,14 @@ test("runDreamConsolidation applies retracts and proposalDecisions, records audi
       MEMORY_ERROR_CODES.DREAM_INVALID_OUTPUT,
     );
     assert.equal(engine.getMemoryRevision(ns), revBeforeBad, "failed batch must not bump revision");
-    assert.equal(rows(store, "SELECT status FROM memory_proposals WHERE id = ?", batchProp.id)[0].status, "pending");
+    assert.equal(
+      rows(store, "SELECT status FROM memory_proposals WHERE id = ?", batchProp.id)[0].status,
+      "pending",
+    );
     assert.ok(
-      !engine.queryActiveFacts({ namespace: ns, query: "", limit: 50 }).some((f) => f.value === "should-rollback"),
+      !engine
+        .queryActiveFacts({ namespace: ns, query: "", limit: 50 })
+        .some((f) => f.value === "should-rollback"),
       "adds rolled back with the batch",
     );
 
@@ -1244,7 +1467,13 @@ test("runDreamConsolidation applies retracts and proposalDecisions, records audi
         adds: [{ subject: "user", predicate: "legacy", value: "yes", factText: "旧格式仍可用" }],
       }),
     });
-    assert.deepEqual(Object.keys(legacy.counts).sort(), ["added", "merged", "rejectedProposals", "superseded", "teamPromoted"]);
+    assert.deepEqual(Object.keys(legacy.counts).sort(), [
+      "added",
+      "merged",
+      "rejectedProposals",
+      "superseded",
+      "teamPromoted",
+    ]);
     assert.equal(legacy.counts.added, 1);
   } finally {
     close();

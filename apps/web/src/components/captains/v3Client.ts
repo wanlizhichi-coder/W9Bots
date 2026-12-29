@@ -1,17 +1,4 @@
-/**
- * W9Bots v3 Frontend Communication & Real-Time Sync Client
- *
- * Implements:
- * - Happy Eyeballs parallel gateway health racing with winner caching
- * - Bearer token lifecycle management
- * - Synchronous 0ms SWR cache with LRU eviction, HTTP 304 & afterSeq delta merging
- * - Resumable fetch-based SSE client with Authorization: Bearer + Last-Event-ID + resync callback
- * - Approvals, Group Rooms, Kanban / TaskDock, and Memory v3 TypeScript APIs
- */
-
-// ============================================================================
-// Frozen Contract Types
-// ============================================================================
+/** W9Bots v3 Frontend Communication & Real-Time Sync Client */
 
 export interface V3ApprovalCard {
   approvalId: string;
@@ -146,10 +133,6 @@ export interface V3DeltaSyncResult {
   updatedMessages: unknown[];
 }
 
-// ============================================================================
-// Auxiliary & Memory Types
-// ============================================================================
-
 export interface V3MemoryFact {
   factId: string;
   namespace: string;
@@ -239,6 +222,7 @@ export interface V3PostRoomMessageResult {
   relayPaused: boolean;
 }
 
+// oxlint-disable-next-line effecttsgo/extends-native-error -- plain browser/Node gateway client error outside Effect failure channel
 export class V3GatewayError extends Error {
   status: number;
   code: string;
@@ -252,10 +236,6 @@ export class V3GatewayError extends Error {
     this.details = details;
   }
 }
-
-// ============================================================================
-// Environment & Storage Helpers
-// ============================================================================
 
 const GATEWAY_OVERRIDE_KEY = "w9bots:gateway-url";
 const V3_AUTH_TOKEN_KEY = "w9bots:v3-auth-token";
@@ -296,12 +276,10 @@ function getStorageSafe(): Storage | null {
 }
 
 function normalizeBaseUrl(raw: string): string {
-  return String(raw ?? "").trim().replace(/\/+$/, "");
+  return String(raw ?? "")
+    .trim()
+    .replace(/\/+$/, "");
 }
-
-// ============================================================================
-// Token Management
-// ============================================================================
 
 let memoryAuthToken: string | null = null;
 let authTokenExplicitlySet = false;
@@ -348,17 +326,13 @@ export function setV3AuthToken(token: string | null): void {
 }
 
 function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
-  const headers: Record<string, string> = { ...(extra ?? {}) };
+  const headers: Record<string, string> = { ...extra };
   const token = getV3AuthToken();
   if (token && !headers.Authorization && !headers.authorization) {
     headers.Authorization = `Bearer ${token}`;
   }
   return headers;
 }
-
-// ============================================================================
-// Happy Eyeballs Parallel Gateway Racing & Route Caching
-// ============================================================================
 
 interface GatewayRaceCacheEntry {
   url: string;
@@ -385,7 +359,7 @@ export function resetV3GatewayCache(): void {
   }
 }
 
-export function getCandidateGatewayUrls(): string[] {
+function getCandidateGatewayUrls(): string[] {
   const seen = new Set<string>();
   const list: string[] = [];
   const add = (raw: string | null | undefined) => {
@@ -536,7 +510,7 @@ export async function raceFastestGatewayUrl(
   }
 }
 
-export async function resolveV3GatewayBaseUrl(opts?: V3RequestOptions): Promise<string> {
+async function resolveV3GatewayBaseUrl(opts?: V3RequestOptions): Promise<string> {
   if (opts?.baseUrl) {
     return normalizeBaseUrl(opts.baseUrl);
   }
@@ -557,10 +531,6 @@ export async function resolveV3GatewayBaseUrl(opts?: V3RequestOptions): Promise<
     ...(opts?.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
   });
 }
-
-// ============================================================================
-// Core HTTP Request Helper
-// ============================================================================
 
 async function v3Request(
   path: string,
@@ -696,10 +666,6 @@ async function v3JsonMaybeEmpty<T>(
   }
 }
 
-// ============================================================================
-// SWR 0ms Cache with LRU Eviction & Delta / HTTP 304 Merging
-// ============================================================================
-
 function getMessageIdentity(item: unknown): string | null {
   if (!item || typeof item !== "object") return null;
   const rec = item as Record<string, unknown>;
@@ -753,7 +719,10 @@ function mergeMessageArrays(
         typeof item === "object" &&
         !Array.isArray(item)
       ) {
-        result[idx] = { ...(prev as Record<string, unknown>), ...(item as Record<string, unknown>) };
+        result[idx] = {
+          ...(prev as Record<string, unknown>),
+          ...(item as Record<string, unknown>),
+        };
       } else {
         result[idx] = item;
       }
@@ -869,7 +838,11 @@ export function createBotSwrCache<T>(opts?: {
     }
 
     if (!existing) {
-      const merged = mergeMessageArrays([], normalizedDelta.messages, normalizedDelta.updatedMessages);
+      const merged = mergeMessageArrays(
+        [],
+        normalizedDelta.messages,
+        normalizedDelta.updatedMessages,
+      );
       const nextEntry: V3SwrCacheEntry<T> = {
         data: merged.items as unknown as T,
         etag: normalizedDelta.etag,
@@ -947,10 +920,6 @@ export function createBotSwrCache<T>(opts?: {
   };
 }
 
-// ============================================================================
-// Incremental Bot Messages Sync (afterSeq / updatedSinceMs / ETag 304)
-// ============================================================================
-
 export async function fetchIncrementalBotMessages(
   botKey: string,
   opts?: {
@@ -1003,7 +972,9 @@ export async function fetchIncrementalBotMessages(
   const body = (await response.json()) as Record<string, unknown>;
   const rawMessages = Array.isArray(body.messages)
     ? body.messages
-    : body.bot && typeof body.bot === "object" && Array.isArray((body.bot as Record<string, unknown>).messages)
+    : body.bot &&
+        typeof body.bot === "object" &&
+        Array.isArray((body.bot as Record<string, unknown>).messages)
       ? ((body.bot as Record<string, unknown>).messages as unknown[])
       : [];
   const rawUpdated = Array.isArray(body.updatedMessages)
@@ -1035,10 +1006,6 @@ export async function fetchIncrementalBotMessages(
     updatedMessages: rawUpdated,
   };
 }
-
-// ============================================================================
-// Resumable Fetch-Based SSE Client (Bearer Auth + Last-Event-ID + Resync)
-// ============================================================================
 
 const V3_SSE_READ_IDLE_TIMEOUT_MS = 65_000;
 const V3_SSE_VISIBILITY_STALE_MS = 30_000;
@@ -1083,10 +1050,7 @@ async function readV3ChunkWithIdleTimeout<T>(
   }
 }
 
-export function subscribeResumableSse(
-  path: string,
-  opts: V3ResumableSseOptions,
-): () => void {
+export function subscribeResumableSse(path: string, opts: V3ResumableSseOptions): () => void {
   const internalCtrl = new AbortController();
   const externalSignal = opts.signal;
 
@@ -1116,8 +1080,7 @@ export function subscribeResumableSse(
   let backoffMs = initialBackoffMs;
   let immediateReconnect = false;
   let lastByteAtMs = Date.now();
-  let wasHidden =
-    typeof document !== "undefined" && document.visibilityState === "hidden";
+  let wasHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
 
   const triggerWakeReconnect = () => {
     if (internalCtrl.signal.aborted) return;
@@ -1230,7 +1193,9 @@ export function subscribeResumableSse(
                 fetchImpl,
                 ...(opts.baseUrl === undefined ? {} : { baseUrl: opts.baseUrl }),
               });
-          const fullUrl = isAbsolute ? path : `${baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
+          const fullUrl = isAbsolute
+            ? path
+            : `${baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
 
           const headers = buildAuthHeaders({
             Accept: "text/event-stream",
@@ -1457,10 +1422,6 @@ export function subscribeResumableSse(
 
   return unsubscribe;
 }
-
-// ============================================================================
-// Payload Normalizers (camelCase / snake_case Resilient)
-// ============================================================================
 
 function safeParseJson<T>(value: unknown, fallback: T): T {
   if (typeof value !== "string") return (value as T) ?? fallback;
@@ -1729,10 +1690,6 @@ function normalizeKanbanBoard(raw: unknown): V3KanbanBoard {
   };
 }
 
-// ============================================================================
-// Approvals API
-// ============================================================================
-
 export async function listPendingApprovals(
   sessionKey?: string,
   opts?: V3RequestOptions,
@@ -1741,7 +1698,11 @@ export async function listPendingApprovals(
   if (sessionKey) {
     params.set("sessionKey", sessionKey);
   }
-  const data = await v3Json<unknown>(`/api/v3/approvals?${params.toString()}`, { method: "GET" }, opts);
+  const data = await v3Json<unknown>(
+    `/api/v3/approvals?${params.toString()}`,
+    { method: "GET" },
+    opts,
+  );
   const rawList = Array.isArray(data)
     ? data
     : data && typeof data === "object"
@@ -1754,26 +1715,31 @@ export async function listPendingApprovals(
   return rawList.map(normalizeApprovalCard);
 }
 
-export async function createV3Approval(input: { kind: string; botKey: string; sourceSessionKey: string; taskId?: string; actionPayload?: Record<string, unknown>; presentation?: Record<string, unknown>; ttlMs?: number }, opts?: V3RequestOptions): Promise<V3ApprovalCard> {
-  const data = await v3Json<unknown>("/api/v3/approvals", { method: "POST", body: JSON.stringify(input) }, opts);
-  const payload = data && typeof data === "object" && "approval" in (data as Record<string, unknown>) ? (data as Record<string, unknown>).approval : data;
+async function createV3Approval(
+  input: {
+    kind: string;
+    botKey: string;
+    sourceSessionKey: string;
+    taskId?: string;
+    actionPayload?: Record<string, unknown>;
+    presentation?: Record<string, unknown>;
+    ttlMs?: number;
+  },
+  opts?: V3RequestOptions,
+): Promise<V3ApprovalCard> {
+  const data = await v3Json<unknown>(
+    "/api/v3/approvals",
+    { method: "POST", body: JSON.stringify(input) },
+    opts,
+  );
+  const payload =
+    data && typeof data === "object" && "approval" in (data as Record<string, unknown>)
+      ? (data as Record<string, unknown>).approval
+      : data;
   return normalizeApprovalCard(payload);
 }
 
-/**
- * High-level approval request used by the Mission board.
- *
- * Wire contract (gateway `POST /api/v3/approvals` → `approvals.createApproval`):
- *   - `kind`, `botKey`, `sourceSessionKey` MUST be non-empty strings (400 otherwise);
- *   - `taskId` is a nullable string; `actionPayload` and `presentation` MUST be plain objects
- *     (they are JSON-serialized and `actionPayload` is hashed into the request binding);
- *   - `ttlMs` (if given) MUST be a positive number;
- *   - `allowedDecisions` defaults to `[allow-once, deny]` server-side.
- *
- * Rich UI fields (`actionType`, `targetId`, `summary`, `riskLevel`) are folded into
- * `actionPayload` / `presentation` so the gateway never sees unexpected top-level shapes
- * and no request is rejected with 400.
- */
+/** High-level approval request used by the Mission board. */
 export async function requestV3Approval(
   input: {
     kind: string;
@@ -1800,19 +1766,20 @@ export async function requestV3Approval(
       "INVALID_ARGUMENT",
     );
   }
-  const taskId = typeof input.taskId === "string" && input.taskId.trim() ? input.taskId.trim() : null;
+  const taskId =
+    typeof input.taskId === "string" && input.taskId.trim() ? input.taskId.trim() : null;
   const actionType = input.actionType?.trim();
   const targetId = input.targetId?.trim();
   const actionPayload: Record<string, unknown> = {
     ...(actionType ? { actionType } : {}),
     ...(targetId ? { targetId } : {}),
     ...(taskId ? { taskId } : {}),
-    ...(input.actionPayload ?? {}),
+    ...input.actionPayload,
   };
   const presentation: Record<string, unknown> = {
     ...(input.summary ? { summary: input.summary } : {}),
     ...(input.riskLevel ? { riskLevel: input.riskLevel } : {}),
-    ...(input.presentation ?? {}),
+    ...input.presentation,
   };
   return createV3Approval(
     {
@@ -1913,7 +1880,9 @@ export function subscribeApprovalCards(
         }
       : {}),
     ...(opts?.onError ? { onError: opts.onError } : {}),
-    ...(opts?.initialLastEventId !== undefined ? { initialLastEventId: opts.initialLastEventId } : {}),
+    ...(opts?.initialLastEventId !== undefined
+      ? { initialLastEventId: opts.initialLastEventId }
+      : {}),
     ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
     ...(opts?.fetchImpl !== undefined ? { fetchImpl: opts.fetchImpl } : {}),
     ...(opts?.baseUrl !== undefined ? { baseUrl: opts.baseUrl } : {}),
@@ -1924,7 +1893,10 @@ export function subscribeApprovalCards(
         rec.payload && typeof rec.payload === "object"
           ? (rec.payload as Record<string, unknown>)
           : rec;
-      const rawApproval = nested.approval ?? rec.approval ?? (nested.approvalId || nested.approval_id ? nested : null);
+      const rawApproval =
+        nested.approval ??
+        rec.approval ??
+        (nested.approvalId || nested.approval_id ? nested : null);
       if (!rawApproval) return;
       const action = asString(nested.action ?? rec.action ?? ev.event, "updated");
       onEvent({
@@ -1934,10 +1906,6 @@ export function subscribeApprovalCards(
     },
   });
 }
-
-// ============================================================================
-// Group Rooms API
-// ============================================================================
 
 export async function listV3Rooms(opts?: V3RequestOptions): Promise<V3GroupRoom[]> {
   const data = await v3Json<unknown>("/api/v3/rooms", { method: "GET" }, opts);
@@ -1953,10 +1921,7 @@ export async function listV3Rooms(opts?: V3RequestOptions): Promise<V3GroupRoom[
   return rawList.map((item) => normalizeGroupRoom(item));
 }
 
-export async function getV3Room(
-  roomId: string,
-  opts?: V3RequestOptions,
-): Promise<V3GroupRoom> {
+export async function getV3Room(roomId: string, opts?: V3RequestOptions): Promise<V3GroupRoom> {
   const data = await v3Json<unknown>(
     `/api/v3/rooms/${encodeURIComponent(roomId)}`,
     { method: "GET" },
@@ -1965,7 +1930,8 @@ export async function getV3Room(
   if (data && typeof data === "object") {
     const rec = data as Record<string, unknown>;
     const rawRoom = "room" in rec ? rec.room : data;
-    const roomObj = rawRoom && typeof rawRoom === "object" ? (rawRoom as Record<string, unknown>) : {};
+    const roomObj =
+      rawRoom && typeof rawRoom === "object" ? (rawRoom as Record<string, unknown>) : {};
     const base = normalizeGroupRoom(rawRoom, Array.isArray(rec.members) ? rec.members : undefined);
     const activeWakeups =
       normalizeActiveWakeups(rec.activeWakeups ?? rec.active_wakeups) ??
@@ -2024,11 +1990,7 @@ export async function addV3RoomMember(
   // Gateway `groupRooms.addMember` requires non-empty memberId + threadId + botId
   // (throws TypeError → 400 INVALID_ARGUMENT otherwise), so guard before the network call.
   if (!input.memberId.trim() || !input.threadId.trim() || !input.botId.trim()) {
-    throw new V3GatewayError(
-      "memberId, threadId and botId are required",
-      0,
-      "INVALID_ARGUMENT",
-    );
+    throw new V3GatewayError("memberId, threadId and botId are required", 0, "INVALID_ARGUMENT");
   }
   const payload = {
     memberId: input.memberId.trim(),
@@ -2044,7 +2006,10 @@ export async function addV3RoomMember(
     { method: "POST", body: JSON.stringify(payload) },
     opts,
   );
-  const rec = data && typeof data === "object" && "member" in (data as Record<string, unknown>) ? (data as Record<string, unknown>).member : data;
+  const rec =
+    data && typeof data === "object" && "member" in (data as Record<string, unknown>)
+      ? (data as Record<string, unknown>).member
+      : data;
   return normalizeGroupMember(rec);
 }
 
@@ -2224,10 +2189,6 @@ export async function stopV3RoomRelay(
       : data;
   return normalizeGroupRoom(payload);
 }
-
-// ============================================================================
-// Kanban & TaskDock API
-// ============================================================================
 
 export async function fetchV3KanbanBoard(opts?: V3RequestOptions): Promise<V3KanbanBoard> {
   const data = await v3Json<unknown>("/api/v3/kanban", { method: "GET" }, opts);
@@ -2472,13 +2433,7 @@ export async function unfreezeV3Task(
   return normalizeTaskItem(payload);
 }
 
-/**
- * Pure TaskDock auto-dismiss predicate:
- * - Successful task without result (`status === "success"` and `!hasResult` and no error):
- *   auto-dismisses once >= 3000ms have elapsed since `completedAtMs`.
- * - Tasks with a result (`hasResult === true`), failed/cancelled/in-flight tasks, or tasks
- *   missing `completedAtMs`: always retained (`false`).
- */
+/** Pure TaskDock auto-dismiss predicate: */
 export function shouldAutoDismissDockTask(task: V3DockTask, nowMs?: number): boolean {
   if (!task || task.status !== "success") return false;
   if (task.hasResult === true) return false;
@@ -2486,8 +2441,7 @@ export function shouldAutoDismissDockTask(task: V3DockTask, nowMs?: number): boo
   if (typeof task.completedAtMs !== "number" || !Number.isFinite(task.completedAtMs)) {
     return false;
   }
-  const current =
-    typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const current = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
   return current - task.completedAtMs >= AUTO_DISMISS_DELAY_MS;
 }
 
@@ -2516,10 +2470,6 @@ export function getNextDockAutoDismissAtMs(
   }
   return earliestDismissAt;
 }
-
-// ============================================================================
-// Memory & Dream API
-// ============================================================================
 
 export async function listV3MemoryFacts(
   namespace: string,
